@@ -602,6 +602,9 @@ export function backgroundKind(url, hint) {
   const known = (hint === 'video' || hint === 'gif' || hint === 'image') ? hint : '';
   if (/^data:video\//i.test(text)) return 'video';
   if (/^data:image\/gif/i.test(text)) return 'gif';
+  // data URL 的 MIME 比 bg_media 可靠：皮肤包里存的是静态截图，却常带着旧的 bg_media=video，
+  // 拿它去喂 <video> 只会一片空白 —— 这里按图片处理
+  if (/^data:image\//i.test(text)) return 'image';
   const clean = text.split(/[?#]/)[0].toLowerCase();
   if (/\.(mp4|webm|m4v|ogv|mov)$/.test(clean)) return 'video';
   if (/\.gif$/.test(clean)) return 'gif';
@@ -621,11 +624,65 @@ const bgRun = {url: '', kind: 'none', speed: 1, gifToken: 0, gifFallback: false,
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// 当前窗口是不是竖屏（手机、竖着放的平板、拉窄的桌面窗口都算）
+function isPortraitViewport() {
+  const w = Number(window.innerWidth) || 0;
+  const h = Number(window.innerHeight) || 0;
+  return w > 0 && h > w;
+}
+
+/**
+ * 实际生效的铺放方式。
+ * contain / center 在窄高屏上只会把横图缩成中间一条，上下露出底色（看起来就是黑边），
+ * 所以竖屏一律按 cover 等比放大 + 裁剪，图片不变形也不留边。
+ * @param {string} fit 用户设置里的 bg_fit
+ * @returns {'cover'|'contain'|'fill'|'center'}
+ */
+function resolveFit(fit) {
+  const value = ['cover', 'contain', 'fill', 'center'].indexOf(fit) >= 0 ? fit : 'cover';
+  if (value !== 'cover' && isPortraitViewport()) return 'cover';
+  return value;
+}
+
+// object-fit 用（video / gif canvas / img 兜底）
 function objectFitOf(fit) {
   if (fit === 'contain') return 'contain';
   if (fit === 'fill') return 'fill';
   if (fit === 'center') return 'none';   // 不缩放，居中显示原尺寸
   return 'cover';
+}
+
+/**
+ * background-size 只认 cover / contain / 长度 / auto：
+ * 以前直接把设置值塞进 style，'fill' 和 'center' 是非法值 → 浏览器忽略，
+ * 于是沿用上一次的行内值（从 contain 切回 cover 也可能还停在 contain）。
+ */
+function backgroundSizeOf(fit) {
+  if (fit === 'contain') return 'contain';
+  if (fit === 'fill') return '100% 100%';
+  if (fit === 'center') return 'auto';
+  return 'cover';
+}
+
+// 记住最近一次上屏的外观：横竖屏切换时只改铺放方式，不重建图层（不然视频会从头播）
+let lastBackgroundAp = null;
+
+function applyFitToLayers(fit) {
+  const {layer, video, canvas, fallback} = backgroundLayers();
+  if (layer) layer.style.backgroundSize = backgroundSizeOf(fit);
+  for (const node of [video, canvas, fallback]) {
+    if (node) node.style.objectFit = objectFitOf(fit);
+  }
+}
+
+function refreshBackgroundFit() {
+  if (!lastBackgroundAp) return;
+  applyFitToLayers(resolveFit(lastBackgroundAp.bg_fit));
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('resize', refreshBackgroundFit);
+  window.addEventListener('orientationchange', refreshBackgroundFit);
 }
 
 function backgroundLayers() {
@@ -880,6 +937,7 @@ function applyBackground(ap) {
     box.hidden = true;
     layer.style.backgroundImage = 'none';
     stopDynamicMedia();
+    lastBackgroundAp = null;
     root.dataset.bgimg = '0';
     root.dataset.bgmedia = 'none';
     return;
@@ -889,20 +947,21 @@ function applyBackground(ap) {
   const kind = backgroundKind(url, ap.bg_media);
   const speed = clampBgSpeed(ap.bg_speed);
   bgRun.speed = speed;
-  const fit = objectFitOf(ap.bg_fit);
+  const fit = resolveFit(ap.bg_fit);
+  lastBackgroundAp = ap;
   const filter = ap.bg_blur > 0 ? 'blur(' + ap.bg_blur + 'px) saturate(1.05)' : 'none';
 
   // 静态图与动态图层互斥；GIF 若已降级成 <img>，隐藏 canvas
   layer.style.backgroundImage = kind === 'image'
     ? 'url("' + String(url).replace(/"/g, '%22').replace(/\n/g, '') + '")'
     : 'none';
-  layer.style.backgroundSize = ap.bg_fit;
+  layer.style.backgroundSize = backgroundSizeOf(fit);
   layer.style.backgroundPosition = 'center';
   layer.style.backgroundRepeat = 'no-repeat';
   layer.style.filter = filter;
   for (const node of [video, canvas, fallback]) {
     if (!node) continue;
-    node.style.objectFit = fit;
+    node.style.objectFit = objectFitOf(fit);
     node.style.filter = filter;
   }
   video.hidden = kind !== 'video';

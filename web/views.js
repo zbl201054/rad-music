@@ -24,6 +24,150 @@ function coverMarkup(pic, size = 20) {
   return icon('music', size);
 }
 
+// ---------------------------------------------------------------- 搜索补海报
+// 搜索结果里有的曲目本身没有封面（本地文件、部分在线条目）→ 行内只剩一个音符图标。
+// 这里按「第一个可用在线源」的 platform|id 向宿主补一张：宿主调插件 get_pic 拿远程图，
+// 下载后落 covers/<hash>.<ext>，返回相对路径，下次搜索直接命中本地海报。
+function searchCoverKey(source) {
+  if (!source || !source.platform || !source.id) return '';
+  return source.platform + '|' + String(source.id);
+}
+
+function searchCoverCache() {
+  if (!state.search.covers) state.search.covers = {};
+  return state.search.covers;
+}
+
+// 取不到海报的键记下来，同一首歌不要反复问插件（负缓存只在本次会话有效）
+function searchCoverMisses() {
+  if (!state.search.coverMiss) state.search.coverMiss = new Set();
+  return state.search.coverMiss;
+}
+
+function preferredOnlineSource(entry) {
+  const sources = safeArray(entry && entry.sources)
+    .filter((source) => source.platform && source.platform !== 'local');
+  return sources.find((source) => source.available !== false) || sources[0] || null;
+}
+
+// 补图对象：优先在线音源；纯本地行的曲目也能补——宿主按歌名 + 歌手去音源找封面
+function preferredCoverSource(entry) {
+  const online = preferredOnlineSource(entry);
+  if (online) return online;
+  return safeArray(entry && entry.sources)
+    .find((source) => source.platform === 'local' && source.id) || null;
+}
+
+function patchSearchCover(host, ri, pic) {
+  const box = $('[data-card="' + ri + '"] .track-cover', host);
+  if (!box) return;
+  box.classList.remove('cover-pending');
+  box.innerHTML = coverMarkup(pic);
+}
+
+function markCoverPending(host, ri, pending) {
+  const box = $('[data-card="' + ri + '"] .track-cover', host);
+  if (box) box.classList.toggle('cover-pending', !!pending);
+}
+
+async function requestSearchCovers(tasks) {
+  const result = new Map();
+  if (!tasks.length) return result;
+  const response = await api('POST', '/music/search/covers', {items: tasks});
+  if (response.code !== 0) return result;
+  for (const item of safeArray(response.data && response.data.items)) {
+    if (item && item.pic) result.set(item.platform + '|' + String(item.id), item.pic);
+  }
+  return result;
+}
+
+// 只为「整行都没有封面」的曲目补图；在线行每批 8 条，本地行一次一首
+// （本地行要宿主联网匹配，串行问才不会把单线程宿主堵住）
+async function fillSearchCovers(entries, host) {
+  const cache = searchCoverCache();
+  const misses = searchCoverMisses();
+  const online = [];
+  const local = [];
+  entries.forEach((entry, ri) => {
+    const sources = safeArray(entry && entry.sources);
+    const item = (entry && entry.item) || {};
+    const hasCover = !!item.pic || sources.some((source) =>
+      (source.base && source.base.pic) || (searchCoverKey(source) && cache[searchCoverKey(source)]));
+    if (hasCover) return;
+    const source = preferredCoverSource(entry);
+    const key = searchCoverKey(source);
+    if (!key || cache[key] || misses.has(key)) return;
+    const task = {ri, key, platform: source.platform, id: String(source.id)};
+    if (source.platform === 'local') {
+      task.title = item.title || '';
+      task.artist = safeArray(item.artists).join(' / ');
+      task.duration = Number(item.duration) || 0;
+      if (!task.title) return;
+      local.push(task);
+    } else {
+      online.push(task);
+    }
+  });
+  if (!online.length && !local.length) return;
+  const applyTasks = async (chunk, payloadOf) => {
+    chunk.forEach((task) => markCoverPending(host, task.ri, true));
+    const got = await requestSearchCovers(chunk.map(payloadOf));
+    for (const task of chunk) {
+      const pic = got.get(task.key);
+      if (pic) {
+        cache[task.key] = pic;
+        patchSearchCover(host, task.ri, pic);
+      } else {
+        misses.add(task.key);
+        markCoverPending(host, task.ri, false);
+      }
+    }
+  };
+  for (let i = 0; i < online.length; i += 8) {
+    await applyTasks(online.slice(i, i + 8), (task) => ({platform: task.platform, id: task.id}));
+  }
+  // 本地行每屏最多补 3 首（每首都要联网匹配 + 下图），剩下的滚动/重渲染时再补
+  for (const task of local.slice(0, 3)) {
+    await applyTasks([task], () => ({platform: 'local', id: task.id, title: task.title,
+      artist: task.artist, duration: task.duration}));
+  }
+}
+
+// 远程封面加载失败（换网络 / 防盗链 / 域名被劫持）→ 让宿主下载一份本地副本再换上去
+function bindSearchCoverRetry(host) {
+  if (!host || host.dataset.coverRetry === '1') return;
+  host.dataset.coverRetry = '1';
+  host.addEventListener('error', (event) => {
+    const img = event.target;
+    if (!img || img.tagName !== 'IMG') return;
+    const card = img.closest ? img.closest('.result-card') : null;
+    if (!card) return;
+    const ri = Number(card.dataset.card);
+    const entry = safeArray(state.search.entries)[ri];
+    const source = preferredOnlineSource(entry);
+    const key = searchCoverKey(source);
+    if (!key) return;
+    const cache = searchCoverCache();
+    const misses = searchCoverMisses();
+    if (cache[key] || misses.has(key)) return;
+    misses.add(key);   // 同一首只重试一次，失败也不循环
+    const remote = img.getAttribute('src') || '';
+    const payload = {platform: source.platform, id: String(source.id)};
+    if (/^https?:/i.test(remote)) payload.url = remote;
+    markCoverPending(host, ri, true);
+    requestSearchCovers([payload]).then((got) => {
+      const pic = got.get(key);
+      if (pic && pic !== remote) {
+        cache[key] = pic;
+        patchSearchCover(host, ri, pic);
+      } else {
+        // 宿主也拿不到 → 退回音符图标，别留一个空白方块
+        patchSearchCover(host, ri, '');
+      }
+    });
+  }, true);
+}
+
 function qualityLine(quality) {
   const detail = qualityDetail(quality);
   return esc(qualityLabel(quality)) + (detail ? ' · ' + esc(detail) : '');
@@ -1875,8 +2019,10 @@ function renderSearchResults(root) {
     const available = sources.filter((source) => source.available !== false);
     const best = available[0] || sources[0];
     const bestQuality = bestQualityOf(sources);
-    // 封面：优先折叠行的 pic，其次最佳音源的 base.pic，最后兜底取任一音源的封面
-    const coverPic = item.pic || (best && best.base && best.base.pic) ||
+    // 封面：补图缓存（本地海报）> 折叠行的 pic > 最佳音源的 base.pic > 任一音源封面
+    const coverCache = searchCoverCache();
+    const coverPic = sources.map(searchCoverKey).filter(Boolean).map((key) => coverCache[key]).find(Boolean) ||
+      item.pic || (best && best.base && best.base.pic) ||
       sources.map((source) => (source.base && source.base.pic) || '').find(Boolean) || '';
     const platforms = sources.map((source) =>
       '<span class="mini-tag' + (source.platform === 'local' ? ' local' : '') + (source.available === false ? ' off' : '') + '">' +
@@ -2096,6 +2242,11 @@ function renderSearchResults(root) {
 
   const more = $('#search-more', host);
   if (more) more.addEventListener('click', () => runSearch(root, {append: true}));
+
+  // 缺封面的行懒加载海报（先渲染再补，搜索本身不等待图片）；失败图兜底走同一条链路
+  state.search.entries = entries;
+  bindSearchCoverRetry(host);
+  fillSearchCovers(entries, host);
 }
 
 function bindSearchTabs(root, host) {

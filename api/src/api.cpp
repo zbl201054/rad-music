@@ -230,7 +230,11 @@ ApiResponse ApiDispatcher::handle(const ApiRequest& request_in) {
     if (group == "status") return h_status(request);
     if (group == "info") return h_info(request);
     if (group == "verify") return h_verify(request);
-    if (group == "search") return h_search(request);
+    if (group == "search") {
+        // /music/search/covers：搜索结果缺封面时补海报（不参与搜索主链路，按行懒加载）
+        if (seg.size() >= 3 && seg[2] == "covers") return h_search_covers(request);
+        return h_search(request);
+    }
     if (group == "request") return h_request(request);
     if (group == "lyric") return h_lyric(request);
     if (group == "quality") return h_quality(request);
@@ -428,6 +432,99 @@ ApiResponse ApiDispatcher::h_search(const ApiRequest& request) {
                                  want_local ? std::string("local") : std::string());
     if (!result.ok()) return ApiResponse::from_status(result.status());
     return ApiResponse::success(result.value().to_json());
+}
+
+namespace {
+
+bool is_http_url(const std::string& value) {
+    return value.rfind("http://", 0) == 0 || value.rfind("https://", 0) == 0;
+}
+
+}  // namespace
+
+// 搜索结果补海报：前端只为「没有封面」的行发请求，一次最多 24 条。
+// 每条：有 url 就直接下载；没有就向插件要 get_pic，再落 covers/<hash>.<ext>。
+// 下载成功返回相对路径（走 /music/cover/ 路由），失败退回远程地址，不让行变空白。
+ApiResponse ApiDispatcher::h_search_covers(const ApiRequest& request) {
+    if (request.method != "POST") {
+        return ApiResponse::failure(ErrorCode::InvalidMetadata, "请使用 POST /music/search/covers");
+    }
+    const json::Value* items = request.body.find("items");
+    if (items == nullptr || !items->is_array()) {
+        return ApiResponse::failure(ErrorCode::InvalidMetadata, "items 必须是数组");
+    }
+    constexpr size_t kMaxCovers = 24;   // 单线程宿主：一批下太多会把响应拖长
+    // 没有现成 url 时向插件要 get_pic（和 /music/request 同一条链路），拿到远程封面地址
+    const auto plugin_cover_url = [this](const std::string& platform, const std::string& item_id,
+                                         const std::string& size) -> std::string {
+        if (!plugins_.check_capability(platform, "get_pic").ok()) return std::string();
+        auto plugin = plugins_.source_for_platform(platform);
+        if (!plugin) return std::string();
+        json::Value params = json::Value::object();
+        params.set("id", item_id);
+        params.set("item_id", item_id);
+        if (!size.empty()) params.set("size", size);
+        auto reply = plugin->request("get_pic", params);
+        if (!reply.ok()) return std::string();
+        const json::Value& value = reply.value();
+        if (value.is_object()) return value.get_string("url", value.get_string("pic"));
+        if (value.is_string()) return value.as_string();
+        return std::string();
+    };
+    json::Value out = json::Value::array();
+    size_t handled = 0;
+    size_t local_lookups = 0;   // 本地行要联网匹配，单次请求最多补几条
+    constexpr size_t kMaxLocalLookups = 4;
+    for (const json::Value& raw : items->as_array()) {
+        if (handled >= kMaxCovers) break;
+        if (!raw.is_object()) continue;
+        const std::string platform = raw.get_string("platform");
+        std::string item_id = raw.get_string("id");
+        if (item_id.empty()) item_id = raw.get_string("item_id");
+        if (platform.empty() || item_id.empty()) continue;
+        const std::string title = raw.get_string("title");
+        const std::string artist = raw.get_string("artist");
+        // 本地条目没有在线 id：按歌名 + 歌手去音源里找一张封面（只读，不写回元数据）
+        const bool is_local = platform == "local";
+        if (is_local && (title.empty() || identifier_ == nullptr)) continue;
+        const std::string memo_key = is_local
+            ? "local|" + ascii_lower_ascii(title) + "|" + ascii_lower_ascii(artist)
+            : platform + "|" + item_id;
+        std::string pic;
+        const auto memo = search_cover_memo_.find(memo_key);
+        if (memo != search_cover_memo_.end()) {
+            pic = memo->second;   // 本次运行已补过，直接复用（空串也记，避免反复联网）
+        } else if (is_local) {
+            if (local_lookups >= kMaxLocalLookups) continue;   // 留给下一批，别把响应拖长
+            ++local_lookups;
+            pic = identifier_->find_cover_for(title, artist,
+                                             static_cast<int>(raw.get_int("duration", 0)));
+            search_cover_memo_[memo_key] = pic;
+        } else {
+            std::string url = raw.get_string("url");
+            if (url.empty()) url = plugin_cover_url(platform, item_id, raw.get_string("size"));
+            if (!url.empty()) {
+                // 远程图落盘成 covers/<hash>.<ext>（下载失败就退回远程地址，行不至于空白）
+                pic = is_http_url(url) && identifier_ != nullptr
+                          ? identifier_->cache_cover_from_url(url)
+                          : url;
+                if (pic.empty()) pic = url;
+            }
+            search_cover_memo_[memo_key] = pic;
+        }
+        if (pic.empty()) continue;
+        json::Value item = json::Value::object();
+        item.set("platform", platform);
+        item.set("id", item_id);
+        item.set("pic", pic);
+        out.push_back(item);
+        ++handled;
+    }
+    // 备忘只做本次运行的去重，别无限涨（几千首之后整体清空重建，代价可忽略）
+    if (search_cover_memo_.size() > 4000) search_cover_memo_.clear();
+    json::Value data = json::Value::object();
+    data.set("items", out);
+    return ApiResponse::success(data);
 }
 
 ApiResponse ApiDispatcher::h_request(const ApiRequest& request) {

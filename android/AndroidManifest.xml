@@ -21,6 +21,7 @@
 
     <application
         android:allowBackup="true"
+        android:enableOnBackInvokedCallback="false"
         android:extractNativeLibs="true"
         android:hardwareAccelerated="true"
         android:icon="@mipmap/ic_launcher"
@@ -44,6 +45,12 @@
 
         <service
             android:name=".ServerService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
+
+        <!-- 系统媒体会话 + 媒体通知：锁屏 / 蓝牙按键 / 小米超级岛都读这一条 -->
+        <service
+            android:name=".PlaybackService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
     </application>

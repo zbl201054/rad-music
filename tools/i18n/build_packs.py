@@ -5,7 +5,8 @@
     en.json          { 序号: 英文译文 }，序号对应 strings.json 里的下标
     en_gb.json       { 中文原文: 英式写法 }，只放 en-US 需要改拼写的那几条
     patterns.json    { 带占位符的中文模板: 译文 }，处理「共 12 首」这类运行时拼接
-    moe_rules.json   [[匹配, 替换], ...]，萌猫语的整句改造规则
+    moe_rules.json   [[匹配, 替换], ...]，萌猫语的整句改造规则（只换错别字/语气词，
+                     不写「喵」——喵的位置由 moe.meow 统一在句读处补）
 
 用法: python tools/i18n/build_packs.py
 """
@@ -169,9 +170,17 @@ def main():
     # ---------- 中文（萌猫语）：靠替换规则整体改造，不逐条写词表 ----------
     # 没有词条、没有占位符模式：所有文案都走 rules，这样连以后新加的界面文字也会被猫化。
     moe = base_pack('zh-Moe', '中文（萌猫语）', '喵呜～', 'zh-Moe',
-                    '把界面变成猫娘语气：按替换规则逐句改造，效果覆盖全部文案。')
+                    '把界面变成猫娘语气：错别字 + 句末喵，效果覆盖全部文案。')
+    # 「喵」只出现在逗号前或句末：规则表一股脑替换会把喵塞进词中间（正在喵、全都喵），
+    # 所以规则里不许出现喵，改由 meow 在从句结尾统一补一个。
+    # before 是「允许喵出现的位置」：这些标点之前，以及完整句子的末尾（半句不补）。
+    bad = [rule[0] for rule in moe_rules if any('喵' in str(part) for part in rule)]
+    if bad:
+        print('  萌猫语规则里混进了「喵」，请改成语气词（喵由 meow 统一补）：%s' % '、'.join(bad),
+              file=sys.stderr)
     moe['rules'] = moe_rules
     moe['rules_fallback'] = True
+    moe['meow'] = {'marker': '喵', 'before': '，。！？…；'}
     dump_pack(moe)
 
     print('输出目录:', OUT)

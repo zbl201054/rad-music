@@ -522,4 +522,35 @@ std::string IdentifyService::save_cover_from_url(const std::string& url) {
     return relative;
 }
 
+// 搜索页补海报：按优先级依次问音源，命中就收（最多试 3 个源）。
+// 只读——命中的封面落到 covers/，但绝不写回 base.json（写回是 identify 的职责）。
+std::string IdentifyService::find_cover_for(const std::string& title, const std::string& artist,
+                                            int duration_seconds) {
+    if (trim_ascii(title).empty()) return std::string();
+    BaseInfo base;
+    base.name = title;
+    base.author = artist;
+    base.duration_seconds = duration_seconds;
+
+    IdentifyOptions opt;
+    opt.page_size = 6;
+    int attempts = 0;
+    for (const auto& plugin : plugins_.enabled_sources()) {
+        const std::string platform =
+            plugin->platforms().empty() ? plugin->manifest().id : plugin->platforms().front();
+        if (!plugins_.check_capability(platform, "search").ok()) continue;
+        // 视频源（bilibili）匹配不到歌手名，常常白跑一趟；留 3 次尝试兜住
+        if (++attempts > 3) break;
+        opt.source = platform;
+        const Candidate candidate = find_match(base, opt);
+        RM_LOG_DEBUG("cover", "补图 " + platform + " title=" + title + " matched=" +
+                                  (candidate.matched ? "1" : "0") + " reason=" + candidate.reason +
+                                  " pic=" + (candidate.pic_url.empty() ? "0" : "1"));
+        if (candidate.matched && !candidate.pic_url.empty()) {
+            return save_cover_from_url(candidate.pic_url);
+        }
+    }
+    return std::string();
+}
+
 }  // namespace radmusic

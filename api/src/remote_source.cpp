@@ -5,6 +5,7 @@
 #include <cmath>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "radmusic/crypto.hpp"
 #include "radmusic/groupkey.hpp"
@@ -437,12 +438,67 @@ bool spawn_plugin_process(const std::vector<std::string>& command, const std::st
         line += quote_arg(widen_utf8(command[i]));
     }
     std::wstring workdir = widen_utf8(cwd);
+
+    // 插件一律后台运行，不显示控制台窗口。
+    // 坑：CREATE_NO_WINDOW 与 DETACHED_PROCESS 同时传时，前者会被系统直接忽略
+    //（见 MSDN「Process Creation Flags」），python.exe 于是会闪出/常驻一个黑框。
+    // 这里只用 CREATE_NO_WINDOW，再补 SW_HIDE，并把标准输入输出接到 NUL 与日志文件：
+    // 子进程既不继承宿主控制台，也不会被系统补一个可见控制台。
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    std::vector<HANDLE> owned_handles;
+    auto track = [&owned_handles](HANDLE handle) {
+        if (handle != INVALID_HANDLE_VALUE && handle != nullptr) owned_handles.push_back(handle);
+        return handle;
+    };
+    auto open_null = [&]() {
+        return track(CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr));
+    };
+    auto open_log = [&](const wchar_t* name) -> HANDLE {
+        if (workdir.empty()) return INVALID_HANDLE_VALUE;
+        std::wstring path = workdir;
+        if (path.back() != L'\\' && path.back() != L'/') path += L'\\';
+        path += name;
+        // 插件自己的日志写 plugin.log，这里只接 Python 的 print / traceback，
+        // 追加写、共享读，方便排障时不留一堆黑窗口。
+        return track(CreateFileW(path.c_str(), FILE_APPEND_DATA,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_ALWAYS,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr));
+    };
+
+    const HANDLE nul = open_null();
+    HANDLE out = open_log(L"stdout.log");
+    HANDLE err = open_log(L"stderr.log");
+    // 日志建不出来（目录只读等）也不能退回继承宿主的控制台句柄
+    if (out == INVALID_HANDLE_VALUE) out = nul;
+    if (err == INVALID_HANDLE_VALUE) err = nul;
+
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESHOWWINDOW;
+    startup.wShowWindow = SW_HIDE;
+    const bool redirect = nul != INVALID_HANDLE_VALUE;
+    if (redirect) {
+        startup.dwFlags |= STARTF_USESTDHANDLES;
+        startup.hStdInput = nul;
+        startup.hStdOutput = out;
+        startup.hStdError = err;
+    }
+
     PROCESS_INFORMATION process{};
-    const BOOL ok = CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE,
-                                   CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr,
+    const BOOL ok = CreateProcessW(nullptr, line.data(), nullptr, nullptr,
+                                   redirect ? TRUE : FALSE, CREATE_NO_WINDOW, nullptr,
                                    workdir.empty() ? nullptr : workdir.c_str(), &startup, &process);
+    const DWORD error = ok ? 0 : GetLastError();
+    // 父进程这边已经不需要这些句柄了；子进程拿到的是自己的副本
+    for (HANDLE handle : owned_handles) CloseHandle(handle);
+    if (!ok) {
+        RM_LOG_WARN("plugins", "拉起插件进程失败：CreateProcessW error=" + std::to_string(error) +
+                                   "，command=" + command.front());
+    }
     if (ok) {
         CloseHandle(process.hThread);
         // 句柄要留着（别立刻关）：宿主退出时靠它结束插件进程

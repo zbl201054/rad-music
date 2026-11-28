@@ -40,6 +40,14 @@ public:
     // 请求：{"sha": "..."} 或 {"shas": [...]}，可选 source / fetch_pic / force
     Result<json::Value> identify(const json::Value& request);
 
+    // 搜索页补海报：远程封面 → covers/<hash16>.<ext>，返回相对路径（失败返回空串）
+    std::string cache_cover_from_url(const std::string& url) { return save_cover_from_url(url); }
+
+    // 搜索页补海报（只读）：按「歌名 + 歌手」在单个音源里找一张封面并落盘，
+    // 命中返回 covers/ 相对路径，**不写回元数据**（要写回请走 identify）
+    std::string find_cover_for(const std::string& title, const std::string& artist,
+                               int duration_seconds);
+
 private:
     Result<json::Value> identify_one(const std::string& sha, const IdentifyOptions& opt);
 

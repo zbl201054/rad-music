@@ -9,6 +9,8 @@
 //     2) t() 函数：给新代码用（后端消息、非 DOM 场景）。
 //   语言包是 .rlan（JSON）：{ 中文原文: 译文 }，并可声明 inherit（继承另一个包）
 //   与 rules（逐条替换规则，「萌猫语」这类整体改造语言用规则比逐个词条省事）。
+//   rules 之外还可以声明 meow（{marker, before}）：规则只换词，标记统一由句读位置补，
+//   这样「喵」永远不会跑到词中间去（萌猫语就是这样保证的）。
 //
 // 兜底原则：任何一条查不到译文，就原样保留中文——绝不显示 key 或空白。
 
@@ -23,6 +25,15 @@ export const BUILTIN_PACKS = [
   {id: 'en-GB', file: './langs/en-GB.rlan'},
   {id: 'zh-Moe', file: './langs/zh-Moe.rlan'}
 ];
+
+// 内置语言包在「语言」页里的显示名（包还没加载出来时也要有名字，不能只显示 en-US）
+const BUILTIN_LABELS = {
+  'zh-CN': {name: '中文（简体）', native: '简体中文'},
+  'zh-TW': {name: '中文（繁體）', native: '繁體中文'},
+  'en-US': {name: '英语（美国）', native: 'English (United States)'},
+  'en-GB': {name: '英语（英国）', native: 'English (United Kingdom)'},
+  'zh-Moe': {name: '中文（萌猫语）', native: '喵～'}
+};
 
 const LANG_KEY = 'radmusic.lang';           // 当前语言（同步读，避免首屏闪一下中文）
 const CACHE_PREFIX = 'radmusic.i18n.';      // 已解析词表的本地缓存
@@ -59,7 +70,7 @@ const attrState = new WeakMap();  // Element -> {attr: {src, out}}
 let applying = false;             // 正在整树重刷（期间忽略自身改动）
 
 function emptyDictionary() {
-  return {exact: new Map(), patterns: [], rules: [], rulesFallback: false, id: 'zh-CN', name: '中文（简体）'};
+  return {exact: new Map(), patterns: [], rules: [], rulesFallback: false, meow: null, id: 'zh-CN', name: '中文（简体）'};
 }
 
 const isPlainObject = (value) => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -93,7 +104,7 @@ export function normalizePack(raw) {
     description: String(raw.description || '').slice(0, 300),
     direction: raw.direction === 'rtl' ? 'rtl' : 'ltr',
     inherit: typeof raw.inherit === 'string' ? raw.inherit.trim() : '',
-    strings: {}, patterns: [], rules: [], rules_fallback: !!raw.rules_fallback
+    strings: {}, patterns: [], rules: [], rules_fallback: !!raw.rules_fallback, meow: null
   };
   if (isPlainObject(raw.strings)) {
     for (const [key, value] of Object.entries(raw.strings)) {
@@ -118,6 +129,13 @@ export function normalizePack(raw) {
       if (!from || from.length > 40) continue;
       pack.rules.push([from, String(entry[1] == null ? '' : entry[1])]);
     }
+  }
+  // meow：句读位置补标记的开关。marker 是补什么（一般就是「喵」），
+  // before 是允许标记出现的位置（出现在这些字符之前，或整段末尾）。
+  if (isPlainObject(raw.meow)) {
+    const marker = String(raw.meow.marker || '').slice(0, 4);
+    const before = String(raw.meow.before || '').slice(0, 24);
+    if (marker && before) pack.meow = {marker, before};
   }
   return pack;
 }
@@ -157,6 +175,7 @@ function buildDictionary(pack) {
     // 长规则优先：单遍扫描时先试「正在播放」再试「正在」，避免整词被拆成两段
     .sort((a, b) => b[0].length - a[0].length);
   dict.rulesFallback = !!pack.rules_fallback;
+  dict.meow = pack.meow ? {marker: pack.meow.marker, before: pack.meow.before} : null;
   return dict;
 }
 
@@ -176,6 +195,7 @@ function resolveDictionary(id, seen = new Set()) {
   merged.patterns = base.patterns.concat(own.patterns);
   merged.rules = base.rules.concat(own.rules);
   merged.rulesFallback = own.rulesFallback || base.rulesFallback;
+  merged.meow = own.meow || base.meow;
   return merged;
 }
 
@@ -186,8 +206,9 @@ export function translate(text) {
   if (!enabled || !text) return text;
   const hit = lookup(text);
   if (hit != null) return hit;
-  if (dictionary.rulesFallback && dictionary.rules.length) {
-    return applyRules(text, dictionary.rules);
+  if (dictionary.rulesFallback && (dictionary.rules.length || dictionary.meow)) {
+    const ruleOut = dictionary.rules.length ? applyRules(text, dictionary.rules) : text;
+    return dictionary.meow ? applyMeow(ruleOut, dictionary.meow) : ruleOut;
   }
   // 长段落兜底：设置页的长提示是「一句话一句话」拼起来的，词表按句收录。
   // 整段匹配不上（中间夹了数字、路径之类）时，拆成句子逐句翻，能翻的都翻掉，
@@ -286,6 +307,57 @@ function applyRules(text, rules) {
       i += 1;
     }
   }
+  return out;
+}
+
+// 句读位置补标记（萌猫语）：规则表只负责错别字与语气词，绝不产出「喵」；
+// 「喵」统一在这里补——落在逗号/分号/句末标点之前，或完整句子的末尾。
+// 这样任何界面文字都不会出现「喵 + 汉字」这种夹在词中间的喵：
+//   「正在下载」→「正在下载喵」    「搜索失败，请重试」→「搜索失败喵，请再试喵」
+// 顺带把从句里已有的标记清掉（防御：万一以后规则里误写了喵），
+// 所以「好喵好喵」这种重复也只会留下句末那一个。
+const CJK_RE = /[\u3400-\u9fff]/;
+// 只有以「实词 / 收尾括号 / 英文词」结束、且括号成对的才算一句话。
+// 像「删除「」「无法开始播放：」「（最多 」这种后面还要接歌名、错误码、数字的半句，
+// 末尾补喵就会戳在句子中间，索性不补。
+const TAIL_OK_RE = /[\u3400-\u9fff）」』】》”’\)\]\}A-Za-z0-9]$/;
+const BRACKETS = [['「', '」'], ['『', '』'], ['（', '）'], ['《', '》'], ['【', '】'],
+  ['(', ')'], ['[', ']'], ['“', '”'], ['‘', '’']];
+
+function balanced(text) {
+  return BRACKETS.every(([open, close]) => {
+    let depth = 0;
+    for (const ch of text) {
+      if (ch === open) depth += 1;
+      else if (ch === close) depth -= 1;
+    }
+    return depth <= 0;
+  });
+}
+
+function applyMeow(text, config) {
+  const marker = config.marker || '喵';
+  const before = config.before || '，。！？…';
+  const isBoundary = (ch) => before.indexOf(ch) >= 0;
+  let out = '';
+  let clause = '';
+
+  // 从句收尾：去掉多余标记 → 判断这句是否已经说完 → 补一个 → 原有空白留在标记之后。
+  const flush = (punct) => {
+    const raw = clause;
+    clause = '';
+    const body = raw.split(marker).join('');
+    const trimmed = body.replace(/\s+$/, '');
+    const rest = body.slice(trimmed.length);
+    const tail = CJK_RE.test(trimmed) && TAIL_OK_RE.test(trimmed) && balanced(trimmed) ? marker : '';
+    out += trimmed + tail + rest + (punct || '');
+  };
+
+  for (const ch of text) {
+    if (isBoundary(ch)) flush(ch);
+    else clause += ch;
+  }
+  flush('');
   return out;
 }
 
@@ -439,11 +511,20 @@ async function fetchBuiltin(id) {
   if (!entry) return null;
   try {
     const response = await fetch(new URL(entry.file, location.href).toString(), {cache: 'no-cache'});
-    if (!response.ok) return null;
-    return normalizePack(await response.json());
+    if (response.ok) return normalizePack(await response.json());
   } catch (error) {
-    return null;
+    /* 页面来源没有这个文件（例如连接了旧版电脑端）：走安卓壳的 assets 兜底 */
   }
+  try {
+    const native = window.RadMusicNative;
+    if (native && typeof native.languagePack === 'function') {
+      const text = native.languagePack(id);
+      if (text) return normalizePack(JSON.parse(text));
+    }
+  } catch (error) {
+    /* 兜底也失败：保持中文 */
+  }
+  return null;
 }
 
 // 服务端导入的语言包优先于内置同名包
@@ -493,13 +574,14 @@ function packMeta(pack) {
 // 已解析词表的本地缓存：首屏要同步拿到词表，否则刷新时会先闪一帧中文
 function cacheDictionary(id, dict) {
   const payload = {
-    v: 1,
+    v: 2,
     id: dict.id,
     name: dict.name,
     exact: Array.from(dict.exact.entries()),
     patterns: dict.patterns.map((item) => [item.re.source, item.to]),
     rules: dict.rules,
-    rulesFallback: dict.rulesFallback
+    rulesFallback: dict.rulesFallback,
+    meow: dict.meow
   };
   storageSet(CACHE_PREFIX + id, JSON.stringify(payload));
 }
@@ -509,7 +591,8 @@ function hydrateFromCache(id) {
   if (!raw) return false;
   try {
     const payload = JSON.parse(raw);
-    if (!payload || payload.v !== 1 || payload.id !== id) return false;
+    // v2：多了 meow（喵位置约束）。旧缓存没有这个字段，直接丢掉重取，避免升级后行为不一致
+    if (!payload || payload.v !== 2 || payload.id !== id) return false;
     const dict = emptyDictionary();
     dict.id = payload.id;
     dict.name = payload.name || id;
@@ -519,6 +602,7 @@ function hydrateFromCache(id) {
     }).filter(Boolean);
     dict.rules = payload.rules || [];
     dict.rulesFallback = !!payload.rulesFallback;
+    dict.meow = payload.meow || null;
     dictionary = dict;
     return true;
   } catch (error) {
@@ -553,18 +637,27 @@ export async function listLanguages() {
   const items = new Map();
   for (const entry of BUILTIN_PACKS) {
     const pack = packCache.get(entry.id);
+    const label = BUILTIN_LABELS[entry.id] || {name: entry.id, native: ''};
     if (pack) items.set(entry.id, packMeta(pack));
-    else items.set(entry.id, {id: entry.id, name: entry.id, native_name: entry.id, builtin: true, count: 0});
+    else items.set(entry.id, {
+      id: entry.id, name: label.name, native_name: label.native, builtin: true, count: 0
+    });
   }
-  const result = await api('GET', '/music/langs');
+  // 服务端只可能提供「导入的包」。加 2 秒上限：服务端忙 / 播放占着单线程时，
+  // 语言页也要立刻列出内置包，不能等成空白页。
+  const timeout = new Promise((resolve) => setTimeout(() => resolve({code: 1011}), 2000));
+  const result = await Promise.race([api('GET', '/music/langs'), timeout]);
   if (result && result.code === 0 && result.data && Array.isArray(result.data.items)) {
     for (const item of result.data.items) {
       if (!item || !item.id) continue;
       items.set(item.id, Object.assign({builtin: false}, item));
     }
   }
-  // 内置包名以实际包内容为准（列表接口拿不到内置包的语言名）
-  await Promise.all(BUILTIN_PACKS.map((entry) => ensurePack(entry.id).catch(() => null)));
+  // 内置包的语言名 / 词条数：最多等 1.2 秒，等不到就先用上面的静态名（页面先出来最要紧）
+  await Promise.race([
+    Promise.all(BUILTIN_PACKS.map((entry) => ensurePack(entry.id).catch(() => null))),
+    new Promise((resolve) => setTimeout(resolve, 1200))
+  ]);
   for (const entry of BUILTIN_PACKS) {
     const pack = packCache.get(entry.id);
     if (!pack) continue;
@@ -608,7 +701,8 @@ export async function initI18n() {
     if (activeId === 'zh-CN' || !packCache.has(activeId)) return;
     const fresh = resolveDictionary(activeId);
     cacheDictionary(activeId, fresh);
-    if (fresh.exact.size !== dictionary.exact.size) {
+    if (fresh.exact.size !== dictionary.exact.size || fresh.rules.length !== dictionary.rules.length ||
+        !!fresh.meow !== !!dictionary.meow) {
       dictionary = fresh;
       relocalizeDocument();
     }

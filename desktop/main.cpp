@@ -11,8 +11,8 @@
 //   5. WebView2 初始化失败时翻译错误码；用户数据目录被占用会自动换备用目录重试。
 //
 // 构建：见同目录 build_desktop.sh
-//   g++ -std=c++17 -O2 -static -municode -mwindows main.cpp app.res -o radmusic_desktop.exe \
-//       -I<WebView2 头目录> -lws2_32 -lole32 -loleaut32 -luuid -lshell32 -lshlwapi -lgdi32 -luser32
+//   g++ -std=c++17 -O2 -static -municode -mwindows main.cpp smtc.cpp app.res -o radmusic_desktop.exe \
+//       -I<WebView2 头目录> -lws2_32 -lole32 -loleaut32 -luuid -lruntimeobject -lshell32 -lshlwapi -lgdi32 -luser32
 
 #define WIN32_LEAN_AND_MEAN
 #ifndef NOMINMAX
@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "WebView2.h"
+#include "smtc.hpp"
 
 namespace {
 
@@ -628,6 +629,136 @@ struct NewWindowHandler : public ICoreWebView2NewWindowRequestedEventHandler {
     }
 };
 
+// ---------------------------------------------------------------- 系统媒体控件（SMTC）
+// 页面把播放器状态用 "media|has=1&title=...&artist=..." 的形式 postMessage 过来
+// （值经过 encodeURIComponent，UTF-8 百分号编码）。这里解析后交给 smtc_apply。
+std::wstring percent_decode(const std::wstring& text) {
+    std::string bytes;
+    bytes.reserve(text.size());
+    for (size_t i = 0; i < text.size(); ++i) {
+        const wchar_t ch = text[i];
+        if (ch == L'%' && i + 2 < text.size()) {
+            auto hex = [](wchar_t c) -> int {
+                if (c >= L'0' && c <= L'9') return static_cast<int>(c - L'0');
+                if (c >= L'a' && c <= L'f') return static_cast<int>(c - L'a') + 10;
+                if (c >= L'A' && c <= L'F') return static_cast<int>(c - L'A') + 10;
+                return -1;
+            };
+            const int hi = hex(text[i + 1]);
+            const int lo = hex(text[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                bytes.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        if (ch < 128) {
+            bytes.push_back(static_cast<char>(ch));
+            continue;
+        }
+        // 未编码的非 ASCII（理论上不会出现）：单独转成 UTF-8
+        const int need = WideCharToMultiByte(CP_UTF8, 0, &ch, 1, nullptr, 0, nullptr, nullptr);
+        if (need > 0) {
+            const size_t at = bytes.size();
+            bytes.resize(at + static_cast<size_t>(need));
+            WideCharToMultiByte(CP_UTF8, 0, &ch, 1, bytes.data() + at, need, nullptr, nullptr);
+        }
+    }
+    if (bytes.empty()) return std::wstring();
+    const int wide = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
+    if (wide <= 0) return std::wstring();
+    std::wstring out(static_cast<size_t>(wide), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), out.data(), wide);
+    return out;
+}
+
+double parse_number(const std::wstring& text) {
+    try {
+        return std::stod(text);
+    } catch (...) {
+        return 0.0;
+    }
+}
+
+void apply_media_message(const std::wstring& raw) {
+    SmtcState state;
+    size_t begin = 0;
+    while (begin <= raw.size()) {
+        const size_t amp = raw.find(L'&', begin);
+        const std::wstring pair = raw.substr(begin, amp == std::wstring::npos ? std::wstring::npos : amp - begin);
+        const size_t eq = pair.find(L'=');
+        if (eq != std::wstring::npos) {
+            const std::wstring key = pair.substr(0, eq);
+            const std::wstring value = percent_decode(pair.substr(eq + 1));
+            if (key == L"has") state.has_track = value == L"1";
+            else if (key == L"state") {
+                state.playing = value == L"playing";
+                state.stopped = value != L"playing" && value != L"paused";
+            } else if (key == L"title") state.title = value;
+            else if (key == L"artist") state.artist = value;
+            else if (key == L"album") state.album = value;
+            else if (key == L"cover") state.cover_url = value;
+            else if (key == L"duration") state.duration_ms = parse_number(value);
+            else if (key == L"position") state.position_ms = parse_number(value);
+            else if (key == L"canNext") state.can_next = value == L"1";
+            else if (key == L"canPrev") state.can_prev = value == L"1";
+        }
+        if (amp == std::wstring::npos) break;
+        begin = amp + 1;
+    }
+    static std::wstring last_logged_title;
+    if (state.has_track && state.title != last_logged_title) {
+        last_logged_title = state.title;
+        log_line(L"媒体元数据: " + state.title + L" / " + state.artist);
+    } else if (!state.has_track) {
+        last_logged_title.clear();
+    }
+    smtc_apply(state);
+}
+
+bool g_media_message_logged = false;
+
+struct MediaMessageHandler : ICoreWebView2WebMessageReceivedEventHandler {
+    ULONG ref = 1;
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (ppv == nullptr) return E_POINTER;
+        if (IsEqualIID(riid, IID_IUnknown) ||
+            IsEqualIID(riid, IID_ICoreWebView2WebMessageReceivedEventHandler)) {
+            *ppv = this;
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(InterlockedIncrement(&ref)); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG left = static_cast<ULONG>(InterlockedDecrement(&ref));
+        if (left == 0) delete this;
+        return left;
+    }
+
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender,
+                                     ICoreWebView2WebMessageReceivedEventArgs* args) override {
+        (void)sender;
+        if (args == nullptr) return S_OK;
+        LPWSTR raw = nullptr;
+        if (FAILED(args->TryGetWebMessageAsString(&raw)) || raw == nullptr) return S_OK;
+        const std::wstring message(raw);
+        CoTaskMemFree(raw);
+        constexpr wchar_t kPrefix[] = L"media|";
+        if (message.rfind(kPrefix, 0) == 0) {
+            if (!g_media_message_logged) {
+                g_media_message_logged = true;
+                log_line(L"已连通页面媒体状态（SMTC 开始同步播放信息）");
+            }
+            apply_media_message(message.substr(static_cast<size_t>(wcslen(kPrefix))));
+        }
+        return S_OK;
+    }
+};
+
 HRESULT ControllerHandler::Invoke(HRESULT result, ICoreWebView2Controller* controller) {
     if (FAILED(result) || controller == nullptr) {
         log_line(L"WebView2 控制器创建失败 " + hresult_text(result) + L"（" + explain_env_error(result) +
@@ -684,6 +815,15 @@ HRESULT ControllerHandler::Invoke(HRESULT result, ICoreWebView2Controller* contr
     g_webview->add_NavigationCompleted(new NavHandler(), &token);
     EventRegistrationToken new_window_token{};
     g_webview->add_NewWindowRequested(new NewWindowHandler(), &new_window_token);
+    EventRegistrationToken media_token{};
+    g_webview->add_WebMessageReceived(new MediaMessageHandler(), &media_token);
+
+    // 系统媒体控件：窗口句柄关联 SMTC（失败只是没有任务栏媒体浮层，不影响播放）
+    if (smtc_init(g_hwnd)) {
+        log_line(L"SMTC 已启用（任务栏 / 音量浮层媒体控制）");
+    } else {
+        log_line(L"SMTC 初始化失败，已跳过系统媒体控制");
+    }
 
     const std::wstring url = L"http://127.0.0.1:" + std::to_wstring(g_port) + L"/";
     g_webview->Navigate(url.c_str());
@@ -852,7 +992,28 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
             }
             DestroyWindow(hwnd);
             return 0;
+        case kSmtcMessage: {
+            if (g_webview != nullptr) {
+                std::wstring script;
+                switch (wparam) {
+                    case kSmtcToggle: script = L"window.RadMusicMedia&&RadMusicMedia.command('toggle')"; break;
+                    case kSmtcPlay: script = L"window.RadMusicMedia&&RadMusicMedia.command('play')"; break;
+                    case kSmtcPause: script = L"window.RadMusicMedia&&RadMusicMedia.command('pause')"; break;
+                    case kSmtcNext: script = L"window.RadMusicMedia&&RadMusicMedia.command('next')"; break;
+                    case kSmtcPrev: script = L"window.RadMusicMedia&&RadMusicMedia.command('prev')"; break;
+                    case kSmtcStop: script = L"window.RadMusicMedia&&RadMusicMedia.command('stop')"; break;
+                    case kSmtcSeek:
+                        script = L"window.RadMusicMedia&&RadMusicMedia.command('seek'," +
+                                 std::to_wstring(static_cast<long long>(lparam)) + L")";
+                        break;
+                    default: break;
+                }
+                if (!script.empty()) g_webview->ExecuteScript(script.c_str(), nullptr);
+            }
+            return 0;
+        }
         case WM_DESTROY:
+            smtc_shutdown();
             PostQuitMessage(0);
             return 0;
         default:

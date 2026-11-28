@@ -8,6 +8,14 @@
     <string name="notification_text">本地音乐库服务已就绪，点按回到应用</string>
     <string name="action_switch_server">切换服务器</string>
 
+    <string name="channel_playback">正在播放</string>
+    <string name="channel_playback_desc">锁屏、通知栏与小米超级岛的播放控制</string>
+    <string name="notification_playback_unknown">Rad Music</string>
+    <string name="action_previous">上一首</string>
+    <string name="action_play">播放</string>
+    <string name="action_pause">暂停</string>
+    <string name="action_next">下一首</string>
+
     <string name="choose_mode_title">选择使用方式</string>
     <string name="choose_mode_message">本机播放：用手机里的音乐文件，不需要电脑，但无法使用网易云 / 哔哩哔哩在线音源。\n\n连接电脑：连到同一 Wi-Fi 下电脑上运行的 Rad Music，功能与桌面端完全一致。\n\n之后可以随时在通知栏的「切换服务器」里改。</string>
     <string name="mode_local">本机播放</string>
@@ -20,6 +28,9 @@
 
     <string name="err_load_failed">页面加载失败：%1$s</string>
     <string name="err_server_timeout">本地服务启动超时。\n可以点「切换服务器」改用连接电脑的模式，或重启应用再试。</string>
+    <string name="starting_tip">正在启动 Rad Music…</string>
+    <string name="error_title">打不开界面</string>
+    <string name="retry">重试</string>
 
     <string name="pick_file">选择文件</string>
     <string name="no_file_picker">没有可用的文件选择器</string>

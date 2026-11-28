@@ -242,6 +242,9 @@ bool spawn_windows(const std::string& command, DWORD flags, unsigned long* pid =
     wide.push_back(L'\0');
     STARTUPINFOW si{};
     si.cb = sizeof(si);
+    // 更新脚本同样不许在前台露脸：CREATE_NO_WINDOW 之外再补一层 SW_HIDE
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(nullptr, wide.data(), nullptr, nullptr, FALSE, flags, nullptr, nullptr, &si, &pi)) {
         return false;
