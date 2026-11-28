@@ -47,6 +47,7 @@ final class MediaBridge {
     static void command(Context context, String action, long positionMs) {
         final WebView web = webRef.get();
         if (web == null || action == null) return;
+        android.util.Log.i("RadMusicMedia", "系统命令: " + action + " pos=" + positionMs);
         MAIN.post(new Runnable() {
             @Override
             public void run() {
