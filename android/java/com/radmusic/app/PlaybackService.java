@@ -12,8 +12,7 @@ import android.content.IntentFilter;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.drawable.Icon;
-import android.media.AudioAttributes;
-import android.media.AudioFocusRequest;
+import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.media.MediaMetadata;
 import android.media.session.MediaSession;
@@ -45,6 +44,12 @@ import java.util.Map;
  * 系统按钮 → MediaSession.Callback → MediaBridge → window.RadMusicMedia.command(...)。
  *
  * 播放本身仍在 WebView 的 <audio> 里，本服务不碰音频数据，只做「遥控 + 系统展示」。
+ *
+ * 音频焦点：本服务**刻意不申请** AudioManager 焦点。WebView 里的 Chromium 有自己的
+ * AudioFocusDelegate，播放音频时会申请焦点；同一个应用里两边都申请就会互抢 —— 后申请的
+ * 一方赢，输的一方收到焦点丢失：Chromium 直接暂停 <audio>，而我们的回调又会把 pause
+ * 转给页面，表现就是「一点播放就自动暂停」。焦点统一交给真正出声的那一层（WebView），
+ * 来电 / 其他 App 播放时由 Chromium 自己暂停与恢复。
  */
 public class PlaybackService extends Service {
 
@@ -64,8 +69,6 @@ public class PlaybackService extends Service {
 
     private MediaSession session;
     private AudioManager audioManager;
-    private AudioFocusRequest focusRequest;
-    private boolean hasAudioFocus = false;
 
     private boolean playing = false;
     private boolean stopped = true;
@@ -88,20 +91,15 @@ public class PlaybackService extends Service {
     private final BroadcastReceiver noisyReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            if (intent != null && AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
-                MediaBridge.command(PlaybackService.this, "pause", 0);
+            if (intent == null || !AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) return;
+            // 部分 ROM 在音频路由切换（扬声器 ↔ 蓝牙 / 免持）时也会发这条广播，此时耳机还在。
+            // 只有真的没有任何耳机类输出时才当成「拔掉了」，否则会把正在放的歌误停。
+            if (stillHasHeadset()) {
+                Log.i(TAG, "收到 becoming-noisy 但耳机仍在，忽略");
+                return;
             }
-        }
-    };
-
-    private final AudioManager.OnAudioFocusChangeListener focusListener = new AudioManager.OnAudioFocusChangeListener() {
-        @Override
-        public void onAudioFocusChange(int change) {
-            if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
-                // 焦点已经不在我们这里：清掉标记，恢复播放时才会重新申请
-                hasAudioFocus = false;
-                MediaBridge.command(PlaybackService.this, "pause", 0);
-            }
+            Log.i(TAG, "耳机已断开，暂停播放");
+            MediaBridge.command(PlaybackService.this, "pause", 0);
         }
     };
 
@@ -207,7 +205,6 @@ public class PlaybackService extends Service {
         } catch (Throwable ignored) {
             // 没注册成功过
         }
-        abandonFocus();
         if (session != null) {
             session.setActive(false);
             session.release();
@@ -365,45 +362,31 @@ public class PlaybackService extends Service {
                 .setBufferedPosition(Math.max(0, positionMs));
         session.setPlaybackState(playback.build());
 
-        if (playing) requestFocus();
-        else abandonFocus();
-
         updateNotification();
     }
 
 
-    // ------------------------------------------------------------ 焦点 / 通知
+    // ------------------------------------------------------------ 设备 / 通知
 
-    private void requestFocus() {
-        if (audioManager == null || hasAudioFocus) return;
-        int result;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            if (focusRequest == null) {
-                focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                        .setAudioAttributes(new AudioAttributes.Builder()
-                                .setUsage(AudioAttributes.USAGE_MEDIA)
-                                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                                .build())
-                        .setOnAudioFocusChangeListener(focusListener)
-                        .setWillPauseWhenDucked(true)
-                        .build();
+    /** 当前是否还有耳机类输出设备（有线 / USB / 蓝牙）。用来过滤 becoming-noisy 的误报。 */
+    private boolean stillHasHeadset() {
+        if (audioManager == null) return false;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            for (AudioDeviceInfo device : audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+                switch (device.getType()) {
+                    case AudioDeviceInfo.TYPE_WIRED_HEADPHONES:
+                    case AudioDeviceInfo.TYPE_WIRED_HEADSET:
+                    case AudioDeviceInfo.TYPE_USB_HEADSET:
+                    case AudioDeviceInfo.TYPE_BLUETOOTH_A2DP:
+                    case AudioDeviceInfo.TYPE_BLUETOOTH_SCO:
+                        return true;
+                    default:
+                        break;
+                }
             }
-            result = audioManager.requestAudioFocus(focusRequest);
-        } else {
-            result = audioManager.requestAudioFocus(focusListener, AudioManager.STREAM_MUSIC,
-                    AudioManager.AUDIOFOCUS_GAIN);
+            return false;
         }
-        hasAudioFocus = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
-    }
-
-    private void abandonFocus() {
-        if (audioManager == null || !hasAudioFocus) return;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && focusRequest != null) {
-            audioManager.abandonAudioFocusRequest(focusRequest);
-        } else {
-            audioManager.abandonAudioFocus(focusListener);
-        }
-        hasAudioFocus = false;
+        return audioManager.isWiredHeadsetOn() || audioManager.isBluetoothA2dpOn();
     }
 
     private void createChannel() {
@@ -507,7 +490,6 @@ public class PlaybackService extends Service {
     }
 
     private void stopMedia() {
-        abandonFocus();
         if (session != null) {
             session.setPlaybackState(new PlaybackState.Builder()
                     .setState(PlaybackState.STATE_STOPPED, 0, 0f)
