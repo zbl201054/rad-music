@@ -149,10 +149,16 @@ public:
     Result<std::string> plugin_panel_content(const std::string& id) const;
     // 封面文件（covers/<hash>.<ext>）：供 HTTP 传输层直接发送，不做 JSON 路由
     Result<std::string> cover_path_for(std::string_view name) const;
+    // 远程封面代理（GET /music/img?u=...）：把远程图片下载到内存并嗅探 MIME。
+    // 前端直连 CDN 失败（防盗链 / 明文 HTTP 被拦 / UA 被拒）时改走这条同源路由。
+    bool fetch_remote_image(const std::string& url, std::string* bytes, std::string* mime,
+                            std::string* error);
     // v0.13：原始字节导入（.rdl 歌单 / .rdm 音频包 / 普通音频），由 HTTP 层在解析 JSON 之前调用
     // password：加密 .rdm 的密码（可为空；包是加密的又没有密码时会返回提示）
     ApiResponse share_import(std::string_view filename, const std::string& data,
                              const std::string& password = std::string());
+    // v0.17：用户数据备份（.rdmbak）的原始字节导入；dry_run=true 只解析清单不落地
+    ApiResponse backup_import(std::string_view filename, const std::string& data, bool dry_run);
     // 导出产物 <root>/exports/<name> 的绝对路径（供 HTTP 层以附件下载）
     Result<std::string> export_file_for(std::string_view name) const;
     // 皮肤自动备份：.rsk 原始字节落到 <root>/skins/（只保留最近若干份）
@@ -228,6 +234,10 @@ private:
     //   GET  /music/share/playlist?id=  → .rdl 内容
     //   POST /music/share/export        → 导出音频文件或 .rdm 音频包
     ApiResponse h_share(const ApiRequest&);
+    // 用户数据备份 / 迁移（backup.hpp）：
+    //   POST /music/backup/export  {parts:[library|playlists|cookies|settings], cookies?, note?}
+    //   POST /music/backup/import  原始 .rdmbak 字节（?dry_run=1 只预览）
+    ApiResponse h_backup(const ApiRequest&);
     // 原始字节导入（.rdl / .rdm / 普通音频），由 HTTP 层在解析 JSON 之前直接调用
 
     const LibraryPaths& paths_;
@@ -257,6 +267,7 @@ private:
     std::vector<std::string> source_priority_;
     EqState eq_;
     std::vector<std::filesystem::path> plugin_dirs_;   // --plugin-dir 列表（定位插件面板文件）
+    unsigned long long image_seq_ = 0;                 // 远程图片代理的临时文件名序号（单线程递增）
 };
 
 }  // namespace radmusic

@@ -551,13 +551,57 @@ public class PlaybackService extends Service {
     }
 
     private static Bitmap downloadArtwork(String url) {
+        if (url == null || url.isEmpty()) return null;
+        // data:image/... 的封面（皮肤 / 内嵌图）不能走 HttpURLConnection，直接解码 base64
+        if (url.startsWith("data:")) return decodeDataUrl(url);
+        Bitmap direct = fetchArtwork(url);
+        if (direct != null) return direct;
+        // 直连失败（防盗链 / 明文被拦 / UA 被拒）：换本机服务端的同源图片代理再试一次。
+        // 通知栏 / 锁屏 / 超级岛 读的是这里给的 Bitmap，拿不到就只剩一个灰块。
+        if (url.startsWith("http://") || url.startsWith("https://")) {
+            try {
+                String proxied = "http://127.0.0.1:" + LocalServer.PORT + "/music/img?u="
+                        + java.net.URLEncoder.encode(url, "UTF-8");
+                return fetchArtwork(proxied);
+            } catch (Exception ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static Bitmap decodeDataUrl(String url) {
+        try {
+            final int comma = url.indexOf(',');
+            if (comma < 0) return null;
+            final String meta = url.substring(5, comma);
+            final String payload = url.substring(comma + 1);
+            byte[] bytes = meta.contains(";base64")
+                    ? android.util.Base64.decode(payload, android.util.Base64.DEFAULT)
+                    : java.net.URLDecoder.decode(payload, "UTF-8").getBytes("UTF-8");
+            return decodeBitmap(bytes);
+        } catch (Throwable t) {
+            Log.w(TAG, "data: 封面解码失败", t);
+            return null;
+        }
+    }
+
+    private static Bitmap fetchArtwork(String url) {
         HttpURLConnection connection = null;
         try {
             connection = (HttpURLConnection) new URL(url).openConnection();
             connection.setConnectTimeout(4000);
             connection.setReadTimeout(6000);
             connection.setInstanceFollowRedirects(true);
-            connection.setRequestProperty("User-Agent", "RadMusic");
+            // 不少封面 CDN 会看 UA / Referer：用浏览器 UA，B 站与网易云的图带自家 Referer
+            connection.setRequestProperty("User-Agent",
+                    "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) "
+                            + "Chrome/120.0.0.0 Mobile Safari/537.36 RadMusic/1.0");
+            if (url.contains("hdslb.com") || url.contains("bilibili.com")) {
+                connection.setRequestProperty("Referer", "https://www.bilibili.com/");
+            } else if (url.contains("126.net") || url.contains("127.net") || url.contains("music.163.com")) {
+                connection.setRequestProperty("Referer", "https://music.163.com/");
+            }
             byte[] bytes;
             try (InputStream in = connection.getInputStream()) {
                 java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream();
@@ -566,19 +610,24 @@ public class PlaybackService extends Service {
                 while ((read = in.read(chunk)) > 0) buffer.write(chunk, 0, read);
                 bytes = buffer.toByteArray();
             }
-            BitmapFactory.Options options = new BitmapFactory.Options();
-            options.inJustDecodeBounds = true;
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
-            int sample = 1;
-            while (options.outWidth / sample > 512 || options.outHeight / sample > 512) sample *= 2;
-            options.inJustDecodeBounds = false;
-            options.inSampleSize = sample;
-            return BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
+            if (bytes.length == 0) return null;
+            return decodeBitmap(bytes);
         } catch (Throwable t) {
             Log.w(TAG, "封面下载失败: " + url, t);
             return null;
         } finally {
             if (connection != null) connection.disconnect();
         }
+    }
+
+    private static Bitmap decodeBitmap(byte[] bytes) {
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
+        int sample = 1;
+        while (options.outWidth / sample > 512 || options.outHeight / sample > 512) sample *= 2;
+        options.inJustDecodeBounds = false;
+        options.inSampleSize = sample;
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
     }
 }

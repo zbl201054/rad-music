@@ -1,7 +1,7 @@
 // Rad Music - 应用外壳：状态 / 播放器 / 路由 / 通用 UI
 import { API_BASE, api, esc, errText, fmtTime, fmtDuration, toast as apiToast,
   qualityLabel, qualityDetail, qualityBadge, sortQualities, qualityRank,
-  lyricLinesFromData, coverUrl } from './api.js';
+  lyricLinesFromData, coverUrl, coverProxyUrl } from './api.js';
 import { icon } from './icons.js';
 import { VIEWS } from './views.js';
 import { renderSettingsView, THEMES } from './settings.js';
@@ -149,6 +149,29 @@ function audioEl() {
 
 export function audioUrl(sha) {
   return API_BASE + '/music/audio/' + encodeURIComponent(sha);
+}
+
+// 封面 <img>：直连 + 同源代理兜底（见 api.js coverProxyUrl 与下面的全局 error 捕获）。
+// 行内 onerror 只在两次都失败时把图移除，露出底下的音符占位。
+function coverImgTag(pic) {
+  if (!pic) return '';
+  const proxy = coverProxyUrl(pic);
+  return '<img src="' + esc(coverUrl(pic)) + '" alt="" referrerpolicy="no-referrer"' +
+    (proxy ? ' data-cover-fallback="' + esc(proxy) + '"' : '') + ' onerror="this.remove()" />';
+}
+
+// CSS 背景图没有 onerror：预探测一次，直连失败就把背景换成同源代理
+function setCoverBackground(el, pic) {
+  if (!el) return;
+  if (!pic) { el.style.removeProperty('background-image'); return; }
+  const apply = (url) => { el.style.backgroundImage = 'url("' + String(url).replace(/"/g, '%22') + '")'; };
+  const direct = coverUrl(pic);
+  apply(direct);
+  const proxy = coverProxyUrl(pic);
+  if (!proxy) return;
+  const probe = new Image();
+  probe.onerror = () => apply(proxy);
+  probe.src = direct;
 }
 
 // ---------------------------------------------------------------- 均衡器（EQ）音效引擎
@@ -335,6 +358,15 @@ function isLoopbackUrl(url) {
     const host = new URL(url, location.href).hostname;
     return host === 'localhost' || host === '::1' || /^127\./.test(host);
   } catch (e) { return false; }
+}
+
+// 安卓壳（WebView）：window.RadMusicNative 由 MainActivity 注入，普通浏览器没有
+function isAndroidShell() {
+  try {
+    return !!(window.RadMusicNative && typeof window.RadMusicNative.mediaUpdate === 'function');
+  } catch (e) {
+    return false;
+  }
 }
 
 // 探测远端主机是否允许跨域取流（只取 2 字节，按主机缓存，整页生命周期内有效）
@@ -1330,6 +1362,11 @@ async function normalizePlayableUrl(url) {
     // 直连并由 Web Audio 接管（EQ 可用），不放行就退回原生播放（EQ 降级但一定有声音）。
     return {url, corsSafe: await probeMediaCors(url)};
   }
+  // 安卓壳里服务端的 /music/stream 走的是 WinHTTP，Android 上没有等价实现，会直接回 502
+  // "非 Windows 平台暂不支持音频代理" —— <audio> 拿到那段 JSON 就只剩一句
+  // "The element has no supported sources"。跨域地址干脆直接交给元素：no-cors 下照样出声，
+  // 代价只是 Web Audio（EQ / 频谱）不可用，别为了 EQ 把整首歌搞哑。
+  if (isAndroidShell()) return {url, corsSafe: false};
   return {url: '/music/stream?u=' + encodeURIComponent(url), corsSafe: true};
 }
 
@@ -1397,7 +1434,13 @@ export async function playItem(item, {quality = undefined, autoplay = true} = {}
     } catch (error) {
       player.playing = false;
       setAudioGain(targetGain());
-      toast('无法开始播放：' + String(error && error.message || error), 'error');
+      // NotSupportedError 的真实含义是「这个地址给不出可解码的音频」：文件被删、音源没授权、
+      // 或者代理回了一段 JSON/HTML。浏览器原文只有一句 no supported sources，对用户毫无信息量。
+      if (error && error.name === 'NotSupportedError') {
+        toast('无法播放：音频源不可用（文件缺失、音源未授权或格式不支持）', 'error');
+      } else {
+        toast('无法开始播放：' + String(error && error.message || error), 'error');
+      }
     }
   }
   if (token !== player.token) return false;
@@ -1521,9 +1564,7 @@ export function renderPlayer() {
   const current = player.current;
   const title = current ? current.title : i18nText('未在播放');
   const artist = current ? [current.artist, current.sourceLabel].filter(Boolean).join(' · ') : 'Rad Music';
-  const coverHtml = current && current.pic
-    ? '<img src="' + esc(coverUrl(current.pic)) + '" alt="" referrerpolicy="no-referrer" onerror="this.remove()" />'
-    : icon('music', 22);
+  const coverHtml = current && current.pic ? coverImgTag(current.pic) : icon('music', 22);
 
   const pbCover = $('#pb-cover');
   if (pbCover) pbCover.innerHTML = coverHtml;
@@ -1768,23 +1809,17 @@ export function renderPlayerPage() {
   page.dataset.ppMode = player.pageMode;
   const cover = $('#pp-cover');
   if (cover) {
-    cover.innerHTML = current && current.pic
-      ? '<img src="' + esc(coverUrl(current.pic)) + '" alt="" referrerpolicy="no-referrer" onerror="this.remove()" />'
-      : icon('music', 56);
+    cover.innerHTML = current && current.pic ? coverImgTag(current.pic) : icon('music', 56);
   }
   // 相对路径的封面（covers/xxx）必须走宿主 /music/cover/ 路由，否则浏览器会 404
   const bgUrl = current && current.pic ? coverUrl(current.pic) : '';
   const bg = $('#pp-bg');
-  if (bg) {
-    if (bgUrl) bg.style.backgroundImage = 'url("' + bgUrl.replace(/"/g, '%22') + '")';
-    else bg.style.removeProperty('background-image');
-  }
+  setCoverBackground(bg, current && current.pic);
+  if (bg && !bgUrl) bg.style.removeProperty('background-image');
   // 壁纸层：清晰原图铺满（壁纸模式可见），没有封面时留空让毛玻璃渐变兜底
   const wall = $('#pp-wall');
-  if (wall) {
-    if (bgUrl) wall.style.backgroundImage = 'url("' + bgUrl.replace(/"/g, '%22') + '")';
-    else wall.style.removeProperty('background-image');
-  }
+  setCoverBackground(wall, current && current.pic);
+  if (wall && !bgUrl) wall.style.removeProperty('background-image');
   renderSingleLyric();
   const title = $('#pp-title');
   if (title) title.textContent = current ? current.title : i18nText('未在播放');
@@ -3332,6 +3367,19 @@ function bindPlayerUi() {
   }
   const pbVolIcon = $('#pb-vol-icon');
   if (pbVolIcon) pbVolIcon.addEventListener('click', toggleMute);
+
+  // 封面兜底：直连失败 → 同源 /music/img 代理重试一次 → 再失败才交给行内 onerror 收尾。
+  // error 事件不冒泡，只能在捕获阶段拦；捕获里 stopPropagation 能顺带阻止行内 onerror
+  // 在第一次失败时就把图删掉（否则「换源重试」永远没机会执行）。
+  document.addEventListener('error', (event) => {
+    const img = event.target;
+    if (!img || img.tagName !== 'IMG') return;
+    const fallback = img.getAttribute('data-cover-fallback');
+    if (!fallback || img.getAttribute('data-cover-retried') === '1') return;
+    img.setAttribute('data-cover-retried', '1');
+    event.stopPropagation();
+    img.src = fallback;
+  }, true);
 
   document.addEventListener('click', (event) => {
     if (!event.target.closest('#quality-menu') && !event.target.closest('#pb-quality') && !event.target.closest('#pp-quality-btn')) closeQualityMenu();

@@ -737,6 +737,32 @@ textarea { resize: vertical; min-height: 96px; font-family: var(--mono); font-si
   color: var(--text);
 }
 .ps-cookie:focus { outline: 2px solid rgba(251, 114, 153, .25); border-color: var(--accent); }
+/* 插件设置：扫码登录（二维码必须白底黑码，别跟随主题） */
+.ps-qr {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 14px;
+  margin-top: 14px; padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--shape-md);
+  background: var(--surface-2, #fbfcfd);
+}
+.ps-qr-canvas {
+  flex: 0 0 auto;
+  padding: 8px;
+  border-radius: 12px;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .08);
+  line-height: 0;
+}
+.ps-qr-canvas canvas { display: block; }
+.ps-qr-side { flex: 1 1 150px; min-width: 140px; display: flex; flex-direction: column; gap: 8px; }
+.ps-qr-side strong { font-size: 13px; font-weight: 600; color: var(--md-on-surface); }
+.ps-qr-side .state { margin: 0; }
+.ps-qr-side .btn { align-self: flex-start; }
+@media (max-width: 520px) {
+  .ps-qr { justify-content: center; }
+  .ps-qr-side { flex-basis: 100%; align-items: center; text-align: center; }
+  .ps-qr-side .btn { align-self: center; }
+}
 /* 插件设置：导出 Cookie 结果面板 */
 .ps-export {
   margin-top: 12px;
@@ -1544,11 +1570,15 @@ textarea { resize: vertical; min-height: 96px; font-family: var(--mono); font-si
     pointer-events: none;
   }
   html[data-appearance="on"] body::after { background: var(--c-bg, var(--md-surface)); }
-  /* 有背景图时不能用实色（会切断图片），改毛玻璃：既盖住内容又不破坏整体观感 */
-  html[data-bgimg="1"] body::after {
-    background: color-mix(in srgb, var(--md-surface) 82%, transparent);
-    -webkit-backdrop-filter: blur(14px);
-    backdrop-filter: blur(14px);
+  /* 有自定义壁纸时必须整块让路：这一层是实色 / 毛玻璃，会把屏幕最下方（dock 下面那条
+     安全区与两侧 12px 边距）整片盖成深色，看起来就是「壁纸没铺满、dock 下面是黑条」。 */
+  html[data-bgimg="1"] body::after { display: none; }
+  /* 让滚动区域止于播放栏顶边：没有这层实色遮罩以后，列表内容会在 dock / 播放栏
+     下面露出半行（尤其屏幕最下沿那条缝）。收窄 .main 而不是给 .view 加内边距 ——
+     内边距只在滚到底时生效，滚动过程中内容照样会画到卡片底下。 */
+  html[data-bgimg="1"] .view { padding-bottom: 8px; }
+  html[data-bgimg="1"] .main {
+    padding-bottom: calc(var(--safe-bottom) + 10px + var(--tabbar-h) + 14px + 80px);
   }
 
   .mv-stage-head { padding: calc(12px + var(--safe-top)) 16px 6px; }

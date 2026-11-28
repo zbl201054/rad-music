@@ -239,12 +239,30 @@ export function pluginCategory(plugin) {
 // ---------------- 封面 ----------------
 // 曲库条目的 pic 可能是：在线 URL（http/https）、data: URL、或相对路径 covers/<hash>.<ext>。
 // 相对路径需要经宿主 /music/cover/ 路由读取，否则浏览器会 404。
+const HTTPS_COVER_HOSTS = /(^|\.)(126\.net|127\.net|music\.163\.com|hdslb\.com|bilibili\.com)$/i;
+
 export function coverUrl(pic) {
-  const value = String(pic || '');
+  let value = String(pic || '');
   if (!value) return '';
+  // 网易云这类 CDN 常给 http:// 的封面：安卓 WebView 对明文资源更严格（个别 ROM 直接拦掉），
+  // 这些域名全都支持 https，统一升级，省掉一类「整片没封面」的成因。
+  if (/^http:\/\//i.test(value)) {
+    try {
+      const parsed = new URL(value);
+      if (HTTPS_COVER_HOSTS.test(parsed.hostname)) value = 'https://' + value.slice('http://'.length);
+    } catch (error) { /* 解析失败就按原样用 */ }
+  }
   if (/^(https?:|data:|blob:)/i.test(value)) return value;
   if (value.indexOf('covers/') === 0) return API_BASE + '/music/cover/' + value;
   return value;
+}
+
+// 远程封面直连失败时的同源兜底：/music/img 由服务端带正常 UA 取图并回正确的 Content-Type。
+// 只对 http(s) 地址有效（本地 covers/<hash> 与 data: 不需要、也不该经过代理）。
+export function coverProxyUrl(pic) {
+  const value = String(pic || '');
+  if (!/^https?:\/\//i.test(value)) return '';
+  return API_BASE + '/music/img?u=' + encodeURIComponent(value);
 }
 
 // ---------------- LRC ----------------

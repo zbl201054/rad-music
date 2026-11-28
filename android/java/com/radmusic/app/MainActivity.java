@@ -178,6 +178,10 @@ public class MainActivity extends Activity {
         settings.setDatabaseEnabled(true);
         settings.setMediaPlaybackRequiresUserGesture(false);   // 播放页自动续播
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        // 封面全是远程图：显式打开图片加载 / 关闭「省流不载图」，避免个别 ROM 的 WebView
+        // 记住上一次的省流开关后整片封面空白
+        settings.setLoadsImagesAutomatically(true);
+        settings.setBlockNetworkImage(false);
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(true);
         settings.setSupportZoom(false);
@@ -784,6 +788,21 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public String systemLanguage() {
             return java.util.Locale.getDefault().toString().replace('_', '-');
+        }
+
+        /**
+         * 导出备份用：把内置插件的 Cookie 读成 JSON（{netease:"…", bilibili:"…"}）。
+         * 页面的「数据 → 备份与迁移」勾了 Cookie 时先调它，再把结果一起交给 /music/backup/export。
+         */
+        @JavascriptInterface
+        public String readCookies() {
+            return com.radmusic.app.plugin.PluginBridge.readCookies(MainActivity.this);
+        }
+
+        /** 导入备份后让插件重新读 Cookie 文件（否则内存里还是旧登录态） */
+        @JavascriptInterface
+        public void reloadCookies() {
+            com.radmusic.app.plugin.PluginBridge.reloadCookies();
         }
 
         /**

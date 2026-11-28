@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -567,14 +568,53 @@ void load_declarative_plugins(const LibraryPaths& paths, PluginRegistry& plugins
     if (loaded > 0) RM_LOG_INFO("plugins", "已加载声明式插件 " + std::to_string(loaded) + " 个");
 }
 
-// 外部插件目录：<root>/plugins + --plugin-dir + 常见相对目录（源码仓库里的 plugins/）
+// 进程可执行文件所在目录（拿不到就返回空）
+std::filesystem::path executable_directory() {
+#if defined(_WIN32)
+    std::wstring buffer(32768, L'\0');
+    const DWORD size = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (size == 0 || size >= buffer.size()) return {};
+    buffer.resize(size);
+    return std::filesystem::path(buffer).parent_path();
+#elif defined(__linux__)
+    std::error_code ec;
+    const std::filesystem::path self = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (ec) return {};
+    return self.parent_path();
+#else
+    return {};
+#endif
+}
+
+// 外部插件目录：<root>/plugins + --plugin-dir + 常见相对目录（源码仓库里的 plugins/）。
+//
+// 相对目录必须同时以「当前工作目录」和「可执行文件所在目录」为基准去解析：
+// 桌面壳会把工作目录切到数据目录（%LOCALAPPDATA%\RadMusic），那里往往残留着一份
+// 只同步了 plugin.json、没有 panel.html 的旧插件目录；以前只按 CWD 找，命中的正是这份
+// 残目录 —— 插件列表里有「均衡器音效」，点开面板却是 404「未找到面板文件」。
+// 以 exe 为基准才能命中随程序发布/仓库里那份完整的插件目录。
 std::vector<std::filesystem::path> plugin_search_dirs(const Options& options, const LibraryPaths& paths) {
     std::vector<std::filesystem::path> dirs;
     dirs.push_back(paths.plugins());
     for (const std::string& dir : options.plugin_dirs) dirs.emplace_back(dir);
     const char* candidates[] = {"plugins", "../plugins", "../../plugins"};
     for (const char* candidate : candidates) dirs.emplace_back(candidate);
-    return dirs;
+    const std::filesystem::path exe_dir = executable_directory();
+    if (!exe_dir.empty()) {
+        for (const char* candidate : candidates) dirs.push_back(exe_dir / candidate);
+    }
+    // 去重（同一个目录被 CWD 与 exe 两种基准同时命中时只扫一次），并保留顺序
+    std::vector<std::filesystem::path> unique;
+    std::vector<std::string> seen;
+    for (const auto& dir : dirs) {
+        std::error_code ec;
+        const std::filesystem::path normalized = std::filesystem::weakly_canonical(dir, ec);
+        const std::string key = ec ? dir.u8string() : normalized.u8string();
+        if (std::find(seen.begin(), seen.end(), key) != seen.end()) continue;
+        seen.push_back(key);
+        unique.push_back(dir);
+    }
+    return unique;
 }
 
 // 待就绪的外部插件：启动时只登记，探活 / 拉起放到 serve_forever 之后逐轮推进。
@@ -906,9 +946,9 @@ int main(int argc, char** argv) {
     dispatcher.set_merge(&merges);
     dispatcher.set_source_priority({"radish", "netease", "demo"});
     {
-        std::vector<std::filesystem::path> plugin_dirs;
-        for (const std::string& d : options.plugin_dirs) plugin_dirs.emplace_back(d);
-        dispatcher.set_plugin_dirs(std::move(plugin_dirs));
+        // 与 load_remote_plugins 用同一份目录清单（<root>/plugins + --plugin-dir + exe/cwd 相对的 plugins/）：
+        // 面板文件、Cookie 备份都按这份清单定位，少一处就会「插件列表有、面板打不开」。
+        dispatcher.set_plugin_dirs(plugin_search_dirs(options, paths));
     }
     // 检查更新：下载包与替换脚本都放在可执行文件同级的 updates/ 下
     // （Windows 的替换脚本要在本进程退出后覆盖安装目录，路径必须跟着程序走，而不是数据根）

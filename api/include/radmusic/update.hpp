@@ -139,6 +139,12 @@ const char* update_package_id(UpdatePackage package);
 // 从资源文件名判断形态（"-setup.exe" → 安装包）
 UpdatePackage update_package_of(const std::string& asset_name);
 
+// 下载落盘文件名：沿用发布资源自己的文件名（安装包保持 .exe，归档保持 .zip/.tar.gz），
+// 只把路径分隔符 / Windows 非法字符换成 '-'。以前统一拼成 ".zip"，setup.exe 被改名后
+// Start-Process 只会把它当压缩包「打开」，拿不到退出码 —— 表现为每次更新都失败并无限续装。
+std::string update_download_file_name(const std::string& asset_name, const std::string& tag,
+                                      const std::string& slug);
+
 // 从一条 Release 的 assets 里挑本平台安装包：
 //   desktop_shell=true（Windows 桌面端）优先 *-<slug>-desktop-setup.exe，其次旧版便携包
 //   *-<slug>-desktop.zip（还没出安装包的旧发布），绝不退到 web 版归档（那会让桌面端

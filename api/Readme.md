@@ -951,7 +951,7 @@ Content-Type: application/json
 | 参数 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
 | `source` | string | 是 | 目标播放源（platform），必须由某个已启用的播放源类插件提供 |
-| `op` | string | 是 | 操作名，由插件在 `capabilities` 中声明：`search` / `get_song` / `get_url` / `get_qualities` / `get_lyric` / `get_pic` / `get_playlist` / `check_login` 等 |
+| `op` | string | 是 | 操作名，由插件在 `capabilities` 中声明：`search` / `get_song` / `get_url` / `get_qualities` / `get_lyric` / `get_pic` / `get_playlist` / `check_login` / `login_qr_start` / `login_qr_check` 等（后两个是扫码登录：返回二维码内容与轮询状态，拿到 Cookie 后由宿主落盘并调 `login_cookie`） |
 | `params` | object | 否 | 操作参数，结构由 `op` 决定 |
 | `session` | string | 否 | 登录态/会话引用；Cookie、Token 由宿主托管，禁止调用方直接传递凭据 |
 | `timeout_ms` | int | 否 | 超时，默认 5000 |
@@ -1710,6 +1710,44 @@ Content-Type: application/json
 
 ---
 
+### 2.25 用户数据备份 / 迁移 API（backup） ###
+
+**目的**：把「换设备 / 重装」要带走的东西打成一个 `.rdmbak`（普通 zip，stored），并支持**合并式**导回。类别可选，互不依赖：
+
+| part | 内容 | 说明 |
+| --- | --- | --- |
+| `library` | `library/tracks.json` + `library/covers/<name>` | 曲目元数据（`base.json` 全字段）与封面；**不含音频文件**（音频迁移用 `.rdm` 音频包） |
+| `playlists` | `playlists/playlists.json` + `playlists/albums.json` | 自建歌单、收藏专辑（含曲目引用） |
+| `cookies` | `cookies/cookies.json` | 各音源 Cookie，`[{plugin, platform, cookie, file}]` |
+| `settings` | `settings/settings.json` | 宿主设置（主题 / 语言 / 播放偏好 / 插件开关） |
+
+| 接口 | HTTP | 说明 |
+| --- | --- | --- |
+| `backup_export` | `POST /music/backup/export` | body `{parts:[...], cookies?:[...], note?}`；返回 `{name, bytes, download_url, tracks, covers, playlists, albums, cookies, settings, parts}`，产物落 `<曲库>/exports/`，下载复用 `GET /music/share/download?name=` |
+| `backup_import` | `POST /music/backup/import` | **原始字节**（`application/octet-stream`）；`?dry_run=1` 只解析 `backup.json` 并回报数量，不写任何文件 |
+
+清单 `backup.json`：
+
+```json
+{
+  "format": "radmusic-backup",
+  "version": 1,
+  "generator": "Rad Music 0.17.1",
+  "created_at": 1795835293,
+  "parts": ["library", "playlists", "cookies", "settings"],
+  "counts": {"tracks": 60, "covers": 9, "playlists": 3, "albums": 4, "cookies": 2}
+}
+```
+
+- **导入是合并**：曲目走 `MetaCache::put(..., Skip)`（`sha` / `(song,quality)` 去重，重复计 `tracks_skipped`）；歌单 / 专辑同 id 已存在则跳过；封面只补缺失文件；设置按字段 `merge_json`。不会删除目标设备上的任何数据。
+- 本地曲目（`platform=local`）在备份里没有音频：导入时只有 `location` 仍指向可读文件才保留，否则跳过并计入 `tracks_skipped`（避免曲库出现点了报错的死条目）。
+- Cookie 落点用 `root:<相对曲库根>`（安卓壳的 `plugin-cookies/<platform>.txt`）或 `plugin:<插件目录>/cookie.txt`（桌面端）；写文件后会调对应插件的 `login_cookie` 让它立刻生效，插件拒绝（例如 Cookie 已过期）时在 `messages` 里给出原因，**不回滚**文件。
+- 安卓壳：`RadMusicNative.readCookies()` 把 Java 插件的 Cookie 交给页面一起提交；导入后 `RadMusicNative.reloadCookies()` 让插件重读文件。Cookie 目录已从 `<files>/plugin-cookies/` 迁到 `<files>/radmusic-data/plugin-cookies/`（首次启动自动搬），服务端才能读到。
+
+**远程封面代理**（2.5 补海报 / 前端兜底用）：`GET /music/img?u=<url-encoded>` —— 服务端带浏览器 UA 取图（跟随 3xx），按魔数回 `image/jpeg|png|gif|webp|bmp|avif`，`Cache-Control: public, max-age=86400`；只允许公网 http(s)（拒绝回环 / `10.` / `192.168.` / `172.16-31.`），单张上限 12 MiB，非图片内容直接 502。
+
+---
+
 ## 3. 错误码（补充） ##
 
 | code | 标识 | 含义 | 处理建议 |
@@ -2049,3 +2087,5 @@ v0.10 是**纯增量**版本：老数据、老客户端、老插件都不需要�
 | v0.17 | 2026-11-07 | 检查更新（2.20）仓库地址可在运行时修改：新增设置项 `update_repo`（GitHub `owner/name`，默认取 `RADMUSIC_UPDATE_REPO`）与 `UpdateService::set_repo()`（值变更才作废旧检查结果），`status` 新增 `repo` / `repo_default` / `gitee_repo` / `gitee_repo_default`；`GET /music/update` 与所有 `POST /music/update/*` 统一先把设置同步给服务对象；设置页「版本」最下方新增**可折叠的「仓库配置」**（修改 GitHub / Gitee 仓库地址、保存并重新检查、恢复默认），下载源卡片里的临时输入框已移除 |
 | v0.18 | 2026-11-15 | 检查更新（2.20）支持**安装包形态**：`UpdateService` 按安装目录里有没有 `radmusic_desktop.exe` 判断宿主是不是桌面端，是就优先挑 `-<slug>-desktop-setup.exe`（其次旧的 `-<slug>-desktop.zip`，绝不退到 web 版归档），`apply` 改为等旧进程退出后静默跑安装程序；`status` 新增 `package` / `desktop_bundle`，`updates/apply.pending` 增加 `mode` / `installer` 字段（续装据此重跑安装包）；插件生命周期（5.5）新增「宿主退出时关闭插件进程」：自己拉起的保留句柄强杀、认领来的走 `POST /shutdown`，三个内置 Python 插件已实现该端点 |
 | v0.19 | 2026-11-22 | 搜索新增**补海报接口**（2.5）：`POST /music/search/covers` 给没有封面的搜索行补图——有现成 `url` 就直接下载，没有就向插件要 `get_pic`，统一落 `covers/<hash16>.<ext>` 并返回相对路径；本地行按「歌名 + 歌手 + 时长」走 identify 的匹配规则去音源找（只读，不写 `base.json`）；单次上限 24 条（本地 4 条），同一首歌本次运行内只处理一次 |
+| v0.20 | 2026-11-28 | 新增**用户数据备份 / 迁移 API（2.25）**：`POST /music/backup/export` 按类别（曲库信息 / 歌单专辑 / Cookie / 设置）打包 `.rdmbak`，`POST /music/backup/import`（`?dry_run=1` 预览）合并导入；新增**远程封面代理** `GET /music/img?u=`（带 UA 取图、魔数定类型、拒绝内网、12 MiB 上限）。同时修复：更新包下载**保留资源真实扩展名**（安装包不再被存成 `.zip` 导致 `Start-Process` 拿不到退出码、无限续装）、插件目录按**可执行文件所在目录**同步解析（面板文件 404）。 |
+| v0.21 | 2026-11-28 | 插件能力新增**扫码登录**（`login_qr_start` / `login_qr_check`，5.x 能力表）：插件返回二维码内容与轮询状态，宿主持久化 Cookie 后回调 `login_cookie`；安卓端哔哩哔哩插件已实现。插件 `status` 统一暴露 `cookie_present` / `cookie_masked` 供设置面板显示登录态。版本号推进到 `0.17.1`（正式版）。 |

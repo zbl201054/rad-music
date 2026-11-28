@@ -344,6 +344,23 @@ TEST_CASE(update_pick_asset) {
 #endif
 }
 
+TEST_CASE(update_download_file_name_keeps_extension) {
+    // 安装包必须保持 .exe：以前统一存成 .zip，Start-Process 只会拿系统关联去「打开压缩包」，
+    // 取不到退出码 → 每次都判安装失败并无限续装（真实事故）。
+    CHECK_EQ(update_download_file_name("rad-music-v0.16.0-win64-desktop-setup.exe", "v0.16.0", "win64"),
+             std::string("rad-music-v0.16.0-win64-desktop-setup.exe"));
+    CHECK_EQ(update_download_file_name("rad-music-v0.16.0-win64.zip", "v0.16.0", "win64"),
+             std::string("rad-music-v0.16.0-win64.zip"));
+    CHECK_EQ(update_download_file_name("rad-music-v0.16.0-linux-x86_64.tar.gz", "v0.16.0", "linux-x86_64"),
+             std::string("rad-music-v0.16.0-linux-x86_64.tar.gz"));
+    // 路径分隔符 / 非法字符不能带进安装目录
+    CHECK_EQ(update_download_file_name("../evil\\x.exe", "v1", "win64"), std::string("..-evil-x.exe"));
+    // 没有可识别的后缀：按 tag + slug 生成归档名
+    CHECK_EQ(update_download_file_name("weird-name", "v0.16.0", "win64"),
+             std::string("radmusic-v0.16.0-win64.zip"));
+    CHECK_EQ(update_download_file_name("", "", "win64"), std::string("radmusic-latest-win64.zip"));
+}
+
 TEST_CASE(update_channel_classify) {
     // 正式版：无预发布后缀且 GitHub 没标 prerelease
     CHECK_EQ(classify_update_channel("v0.12.0", false), std::string("release"));

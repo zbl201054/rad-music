@@ -65,6 +65,12 @@ final class BiliSource implements Source {
         this.cookieFile = cookieFile;
     }
 
+    /** 丢掉内存里的 Cookie，下次用到时重新读文件（导入备份 / 切换账号后用） */
+    public void reloadCookie() {
+        cookie = "";
+        cookieLoaded = false;
+    }
+
     private String cookie() {
         if (!cookieLoaded) {
             cookieLoaded = true;
@@ -359,13 +365,33 @@ final class BiliSource implements Source {
         return entries;
     }
 
+    /**
+     * 取音频地址：从 baseUrl + backupUrl 里挑一个最稳的。
+     *
+     * bilibili 会把 baseUrl 指到 PCDN 边缘节点（*.mcdn.bilivideo.cn:8082、mountaintoys.cn:4483），
+     * 这类节点在部分网络 / 部分运营商下连不上或只给很慢的分片，表现为「点了播放一直转圈最后失败」。
+     * backupUrl 里通常带主站 CDN（*.bilivideo.com），优先用它。
+     */
     private static String audioUrl(JSONObject entry) {
-        String url = entry.optString("baseUrl", entry.optString("base_url", ""));
-        if (!url.isEmpty()) return url;
+        java.util.List<String> candidates = new java.util.ArrayList<>();
+        String primary = entry.optString("baseUrl", entry.optString("base_url", ""));
+        if (!primary.isEmpty()) candidates.add(primary);
         JSONArray backups = entry.optJSONArray("backupUrl");
         if (backups == null) backups = entry.optJSONArray("backup_url");
-        if (backups != null && backups.length() > 0) return backups.optString(0, "");
-        return "";
+        if (backups != null) {
+            for (int i = 0; i < backups.length(); i++) {
+                String value = backups.optString(i, "");
+                if (!value.isEmpty()) candidates.add(value);
+            }
+        }
+        if (candidates.isEmpty()) return "";
+        for (String candidate : candidates) {
+            if (candidate.contains(".bilivideo.com")) return candidate;
+        }
+        for (String candidate : candidates) {
+            if (candidate.contains("bilivideo.cn") && !candidate.contains(".mcdn.")) return candidate;
+        }
+        return candidates.get(0);
     }
 
     private static String qualityOf(JSONObject entry) {
@@ -403,6 +429,8 @@ final class BiliSource implements Source {
             case "get_pic": return getPic(params);
             case "check_login": return checkLogin();
             case "login_cookie": return loginCookie(params);
+            case "login_qr_start": return loginQrStart();
+            case "login_qr_check": return loginQrCheck(params);
             case "logout": return logout();
             case "settings": return settings();
             case "get_playlist": return getPlaylist(params);
@@ -510,7 +538,9 @@ final class BiliSource implements Source {
         } catch (PluginError e) {
             if (e.code == 1004 || e.code == 1021) throw e;
         }
-        JSONObject best = qualityJson(audios.isEmpty() ? "a64" : qualityOf(audios.get(0)), null);
+        JSONObject bestAudio = pickAudio(audios, null);
+        JSONObject best = qualityJson(audios.isEmpty() ? "a64"
+                : qualityOf(bestAudio == null ? audios.get(0) : bestAudio), null);
 
         JSONObject out = new JSONObject();
         out.put("platform", "bilibili");
@@ -620,7 +650,21 @@ final class BiliSource implements Source {
                 if (wanted.equals(qualityOf(audio))) return audio;
             }
         }
-        return audios.get(0);
+        // 没指定音质时挑码率最高的「常规」音轨。dash.audio 的顺序不保证，实测会把 30216(64K)
+        // 排在最前，直接取 get(0) 会一直播最低档。Hi-Res / 杜比挂在 dash.flac / dash.dolby 下，
+        // 多数 WebView 解不了 ec-3 / flac，只在用户明确要求时才选。
+        JSONObject best = null;
+        long bestBandwidth = -1;
+        for (JSONObject audio : audios) {
+            String quality = qualityOf(audio);
+            if ("hires".equals(quality) || "dolby".equals(quality)) continue;
+            long bandwidth = audio.optLong("bandwidth", 0);
+            if (bandwidth > bestBandwidth) {
+                bestBandwidth = bandwidth;
+                best = audio;
+            }
+        }
+        return best != null ? best : audios.get(0);
     }
 
     private static String normalizeQuality(String value) {
@@ -752,13 +796,38 @@ final class BiliSource implements Source {
         return accountState();
     }
 
+    /**
+     * bilibili 的 isLogin 在不同接口里可能是布尔（nav 返回 true/false）、
+     * 数字 0/1 或字符串 "true"/"1"，统一转成布尔。
+     *
+     * 注意：这里不能用 optInt("isLogin") —— org.json 对 Boolean 值返回默认值 0，
+     * 会永远判定未登录（安卓端粘贴正确 SESSDATA 也登不进去的根因）。
+     */
+    private static boolean truthy(Object value) {
+        if (value == null || value == JSONObject.NULL) return false;
+        if (value instanceof Boolean) return (Boolean) value;
+        if (value instanceof Number) return ((Number) value).intValue() != 0;
+        String text = String.valueOf(value).trim();
+        return "true".equalsIgnoreCase(text) || "1".equals(text);
+    }
+
+    /** 脱敏：只留 SESSDATA 前 6 位（与 Python 插件 mask_cookie 一致） */
+    private static String maskCookie(String text) {
+        String source = text == null ? "" : text;
+        java.util.regex.Matcher matcher = java.util.regex.Pattern
+                .compile("SESSDATA=([^;]+)").matcher(source);
+        if (!matcher.find()) return "(未配置)";
+        String value = matcher.group(1);
+        return "SESSDATA=" + value.substring(0, Math.min(6, value.length())) + "…";
+    }
+
     /** /x/web-interface/nav：登录态、昵称、头像、会员状态 */
     private JSONObject accountState() throws JSONException {
         JSONObject out = new JSONObject();
         out.put("platform", "bilibili");
         try {
             JSONObject data = api("/x/web-interface/nav", null, false);
-            boolean loggedIn = data.optInt("isLogin", 0) == 1;
+            boolean loggedIn = truthy(data.opt("isLogin"));
             int vipType = data.optInt("vipType", 0);
             out.put("logged_in", loggedIn);
             out.put("uname", data.optString("uname", ""));
@@ -766,7 +835,6 @@ final class BiliSource implements Source {
             out.put("face", normalizeCover(data.optString("face", "")));
             out.put("vip", vipType != 0);
             out.put("vip_label", vipType == 1 ? "大会员" : (vipType == 2 ? "年度大会员" : "普通用户"));
-            out.put("cookie_configured", !cookie().isEmpty());
         } catch (PluginError e) {
             // 未登录时 nav 也可能报错，按未登录处理
             out.put("logged_in", false);
@@ -774,6 +842,11 @@ final class BiliSource implements Source {
             out.put("vip_label", "未登录");
             out.put("note", e.getMessage());
         }
+        String stored = cookie();
+        out.put("cookie_configured", !stored.isEmpty());
+        // 宿主设置面板读的是 cookie_present / cookie_masked（与 Python 插件字段对齐）
+        out.put("cookie_present", !stored.isEmpty());
+        out.put("cookie_masked", maskCookie(stored));
         return out;
     }
 
@@ -799,14 +872,191 @@ final class BiliSource implements Source {
         return state;
     }
 
+    // ------------------------------------------------------------ 扫码登录
+
+    /** 登录二维码走 passport 域名（不是 api.bilibili.com） */
+    private static final String PASSPORT = "https://passport.bilibili.com";
+    /** 扫码成功后从 Set-Cookie / 回跳 URL 里挑出来的字段 */
+    private static final String[] BILI_COOKIE_KEYS = {
+            "SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5", "sid"
+    };
+
+    private String qrKey = "";
+
+    private static boolean isBiliCookie(String name) {
+        for (String key : BILI_COOKIE_KEYS) {
+            if (key.equals(name)) return true;
+        }
+        return false;
+    }
+
+    private static String urlEncode(String text) {
+        try {
+            return java.net.URLEncoder.encode(text == null ? "" : text, "UTF-8");
+        } catch (Exception e) {
+            return text;
+        }
+    }
+
+    /** Set-Cookie → "SESSDATA=…; bili_jct=…"，同名只留第一个 */
+    private static String cookiesFromHeaders(Map<String, java.util.List<String>> headers) {
+        StringBuilder out = new StringBuilder();
+        if (headers == null) return "";
+        for (Map.Entry<String, java.util.List<String>> entry : headers.entrySet()) {
+            String name = entry.getKey();
+            if (name == null || !"set-cookie".equalsIgnoreCase(name) || entry.getValue() == null) continue;
+            for (String value : entry.getValue()) {
+                if (value == null) continue;
+                int semi = value.indexOf(';');
+                String pair = (semi >= 0 ? value.substring(0, semi) : value).trim();
+                int eq = pair.indexOf('=');
+                if (eq <= 0) continue;
+                String key = pair.substring(0, eq).trim();
+                if (!isBiliCookie(key)) continue;
+                if (out.indexOf(key + "=") >= 0) continue;
+                if (out.length() > 0) out.append("; ");
+                out.append(pair);
+            }
+        }
+        return out.toString();
+    }
+
+    /** 少数机型拿不到 Set-Cookie，用 poll 返回的 crossDomain 回跳地址里的查询参数兜底 */
+    private static String cookiesFromQuery(String url) {
+        if (url == null || url.isEmpty()) return "";
+        int question = url.indexOf('?');
+        if (question < 0) return "";
+        StringBuilder out = new StringBuilder();
+        for (String pair : url.substring(question + 1).split("&")) {
+            int eq = pair.indexOf('=');
+            if (eq <= 0) continue;
+            String name = pair.substring(0, eq);
+            if (!isBiliCookie(name)) continue;
+            if (out.indexOf(name + "=") >= 0) continue;
+            if (out.length() > 0) out.append("; ");
+            out.append(pair);   // 值本身是 URL 编码的，原样保留
+        }
+        return out.toString();
+    }
+
+    private Http.Raw passportRaw(String path, Map<String, String> params) throws PluginError {
+        StringBuilder url = new StringBuilder(PASSPORT).append(path);
+        if (params != null && !params.isEmpty()) {
+            url.append(path.contains("?") ? "&" : "?").append(plainQuery(params));
+        }
+        try {
+            return Http.getRaw(url.toString(), headers());
+        } catch (Exception e) {
+            throw new PluginError(1011, "无法访问 bilibili 登录服务：" + e.getMessage());
+        }
+    }
+
+    private JSONObject passport(String path, Map<String, String> params) throws PluginError, JSONException {
+        Http.Raw raw = passportRaw(path, params);
+        if (raw.body == null || raw.body.trim().isEmpty()) {
+            throw new PluginError(1011, "bilibili 登录服务无响应（HTTP " + raw.code + "）");
+        }
+        JSONObject payload = new JSONObject(raw.body);
+        int code = payload.optInt("code", -1);
+        if (code != 0) {
+            throw new PluginError(1011, "bilibili 登录服务返回错误：" +
+                    payload.optString("message", "code " + code));
+        }
+        JSONObject data = payload.optJSONObject("data");
+        return data == null ? new JSONObject() : data;
+    }
+
+    /** 生成登录二维码：{url, key, status, expires_in} */
+    private JSONObject loginQrStart() throws JSONException, PluginError {
+        JSONObject data = passport("/x/passport-login/web/qrcode/generate", null);
+        String url = data.optString("url", "");
+        String key = data.optString("qrcode_key", "");
+        if (url.isEmpty() || key.isEmpty()) throw new PluginError(1011, "bilibili 未返回二维码内容");
+        qrKey = key;
+        JSONObject out = new JSONObject();
+        out.put("platform", "bilibili");
+        out.put("url", url);
+        out.put("key", key);
+        out.put("status", "waiting");
+        out.put("expires_in", 180);
+        out.put("hint", "用哔哩哔哩 App 扫码，并在手机上点确认");
+        return out;
+    }
+
+    /** 轮询扫码结果：waiting / scanned / expired / success */
+    private JSONObject loginQrCheck(JSONObject params) throws JSONException, PluginError {
+        String key = params.optString("key", qrKey).trim();
+        if (key.isEmpty()) throw new PluginError(1007, "缺少二维码 key，请重新生成二维码");
+        Http.Raw raw = passportRaw("/x/passport-login/web/qrcode/poll?qrcode_key=" + urlEncode(key), null);
+
+        JSONObject data = new JSONObject();
+        if (raw.body != null && !raw.body.trim().isEmpty()) {
+            JSONObject payload;
+            try {
+                payload = new JSONObject(raw.body);
+            } catch (JSONException e) {
+                throw new PluginError(1011, "扫码状态返回的不是合法 JSON");
+            }
+            int top = payload.optInt("code", -1);
+            if (top != 0) {
+                throw new PluginError(1011, "扫码状态查询失败：" + payload.optString("message", "code " + top));
+            }
+            JSONObject body = payload.optJSONObject("data");
+            if (body != null) data = body;
+        }
+
+        JSONObject out = new JSONObject();
+        out.put("platform", "bilibili");
+        out.put("key", key);
+        int state = data.optInt("code", -1);
+        if (state == 86101) {
+            out.put("status", "waiting");
+            out.put("hint", "等待扫码");
+            return out;
+        }
+        if (state == 86090) {
+            out.put("status", "scanned");
+            out.put("hint", "已扫码，请在手机上确认登录");
+            return out;
+        }
+        if (state == 86038) {
+            qrKey = "";
+            out.put("status", "expired");
+            out.put("hint", "二维码已过期，请刷新");
+            return out;
+        }
+        boolean hasCookie = cookiesFromHeaders(raw.headers).contains("SESSDATA=");
+        if (state != 0 && !(state == -1 && hasCookie)) {
+            throw new PluginError(1011, "未知扫码状态 " + state);
+        }
+
+        String cookies = cookiesFromHeaders(raw.headers);
+        if (!cookies.contains("SESSDATA=")) cookies = cookiesFromQuery(data.optString("url", ""));
+        if (!cookies.contains("SESSDATA=")) {
+            throw new PluginError(1011, "扫码成功但没拿到登录 Cookie，请改用粘贴 Cookie 登录");
+        }
+        saveCookie(cookies);
+        qrKey = "";
+        mixinKey = "";
+        JSONObject login = accountState();
+        out.put("status", "success");
+        out.put("login", login);
+        out.put("hint", login.optBoolean("logged_in", false)
+                ? "登录成功" : "Cookie 已保存，但账号校验未通过（可能被风控，稍后再试）");
+        Http.log("bilibili 扫码登录成功：" + login.optString("uname", ""));
+        return out;
+    }
+
     private JSONObject logout() throws JSONException {
         saveCookie("");
         mixinKey = "";
         buvid = "";
+        qrKey = "";
         JSONObject out = new JSONObject();
         out.put("platform", "bilibili");
         out.put("logged_in", false);
         out.put("cookie_configured", false);
+        out.put("cookie_present", false);
         return out;
     }
 
@@ -814,12 +1064,12 @@ final class BiliSource implements Source {
         JSONObject out = new JSONObject();
         out.put("platform", "bilibili");
         out.put("plugin_id", "bilibili.source");
-        out.put("version", "1.2.0-java");
+        out.put("version", "1.2.2-java");
         out.put("endpoint", "http://127.0.0.1:" + port);
         out.put("login", accountState());
         out.put("values", new JSONObject());
         out.put("schema", new JSONArray());
-        out.put("note", "Android 版插件：登录态通过粘贴 Cookie 导入，其余配置项固定");
+        out.put("note", "Android 版插件：支持扫码登录（哔哩哔哩 App）或粘贴 SESSDATA");
         return out;
     }
 
