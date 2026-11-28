@@ -286,8 +286,8 @@ jobs:
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           CHANNEL="${CHANNEL:-release}"
-          cat > notes.md <<EOF
-          频道：\`${CHANNEL}\`（客户端「设置 → 版本」可按频道检查更新）
+          cat > notes.md <<'EOF'
+          频道：`__CHANNEL__`（客户端「设置 → 版本」可按频道检查更新）
 
           多平台发布：
 
@@ -307,6 +307,8 @@ jobs:
           在线音源插件需自行按 plugins/*/README.md 生成 cookie.txt（安卓本机模式没有在线音源，插件是 Python 进程）。
           桌面端与安卓端都是未签名程序，部分安全软件会拦截，把目录加入信任列表即可。
           EOF
+          # 说明正文用单引号 heredoc：反引号包住的产物名不能被当命令执行（以前会把表格里的文件名吃空）。
+          sed -i "s/__CHANNEL__/${CHANNEL}/" notes.md
           ls -lh dist
           if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "${TAG}" dist/* --clobber --repo "${GITHUB_REPOSITORY}"
