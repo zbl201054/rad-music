@@ -60,10 +60,11 @@
 | 下载 | 任务队列、同曲同质去重、校验后落盘 `tracks/` 并入索引（网络取流需宿主注入，见「已知限制」） |
 | 导入 | 扫描本地音乐，解析 ID3v2 / FLAC / MP4 / APE / WAV / Ogg 标签与音频参数，失败回退文件名；冲突检测、dry-run 报告 |
 | 缓存 | meta/audio/stream/lyric/cover/tmp 分层统计，分层限额、LRU 淘汰、按条目重建，清理不碰用户数据 |
-| 调音 | 10 段 EQ、前置增益、预设保存；参数层已实现，音频处理链由宿主或音效插件接入 |
+| 调音 | 10 段 EQ、前置增益、预设保存；浏览器 Web Audio 实时处理，桌面与安卓同一套链路 |
 | 智能推荐 | 每日推荐、漫游（发现）、探索、相似歌曲、心情电台、推荐流、偏好与反馈（由 `recommend` 插件提供） |
-| 系统集成 | SMTC 元数据/状态/时间轴上报接口；运行日志分级分类、文件轮转与内存环形缓冲 |
+| 系统集成 | Windows SMTC（任务栏 / 音量浮层 / 锁屏的曲目信息、封面、上一首/播放/下一首、进度拖动）；安卓 MediaSession + MediaStyle 媒体通知（小米 HyperOS 自动上超级岛）；运行日志分级分类、文件轮转与内存环形缓冲 |
 | 设置 | 6 套主题 × 深浅色、播放器圆角/紧凑模式、默认音质、折叠/隐藏不可用、插件启停、缓存、日志、API 文档 |
+| 多语言 | 中文（简体/繁体）、英语（英国/美国）、中文（萌猫语）五套内置语言包，设置页一键切换；语言包是 `.rlan`（JSON：中文原文 → 译文），可导入导出、可继承、可用替换规则整句改造；未收录的文案自动回落中文 |
 | 更新 | 设置页「版本」从 **GitHub / Gitee** 双源拉取版本号与发布历史（下载源可切换，仓库地址在页面最下方「仓库配置」里可改），支持 `release` / `dev` / `canary` 频道检查；**可选择任意版本安装**（含低于当前版本的降级回退、同版本重装）；多线程分段下载本平台安装包（线程数可调 1–16）。桌面端走 **安装包**（`*-win64-desktop-setup.exe`，静默安装后自动重启，外壳与服务端一起换），其余平台走归档解压覆盖；数据与设置不受影响 |
 
 ### 架构
@@ -104,9 +105,11 @@ Rad music/
 │  ├─ tools/radmusic_server.cpp  # HTTP 服务端入口
 │  ├─ build/                 # 构建产物（radmusic_server / radmusic_server.exe）
 │  └─ radmusic-data/         # 开发用曲库数据（可换成任意目录）
-├─ web/                      # 静态前端（index.html / app.js / views.js / settings.js / api.js / icons.js / styles.css）
+├─ web/                      # 静态前端（index.html / app.js / views.js / settings.js / api.js / i18n.js / styles.css）
+│  └─ langs/                 # 内置语言包 *.rlan（.rlan 就是 JSON，可直接编辑）
 ├─ desktop/                  # 桌面端原生窗口壳（Win32 + WebView2，复用 web/ 与服务端）
 ├─ android/                  # 安卓端（WebView 壳 + NDK 交叉编译的 arm64 服务端 → APK）
+├─ tools/i18n/               # 语言包维护脚本：抽词表 → 填译文 → 编译 .rlan
 └─ plugins/
    ├─ netease/               # 网易云音乐播放源插件（main.py + plugin.json + README.md）
    ├─ bilibili/              # 哔哩哔哩播放源插件（main.py + plugin.json + README.md）
@@ -217,6 +220,7 @@ api/build/radmusic_server --demo --root api/radmusic-data --web web
 | 曲库 | `GET /music/library` | 列出已入库曲目（可按 `platform` 过滤） |
 | 曲库 | `DELETE /music/library/{sha}` | 从曲库移除：`delete_file=false` 只删记录（默认 `true`，连带删除 `tracks/<sha>/` 下的音频）；`all=true` 连同同一首歌的其它音质版本；歌单 / 专辑引用与失效的下载任务一并清理 |
 | 搜索 | `GET\|POST /music/search` | 多源聚合搜索、折叠、筛选、分页 |
+| 搜索补海报 | `POST /music/search/covers` | 给搜索结果里没有封面的曲目补一张：插件 `get_pic` / 给定 `url` → 下载到 `covers/`，返回相对路径；本地条目按歌名 + 歌手联网匹配（只读） |
 | 多源请求 | `POST /music/request` | 统一路由到具备对应能力的播放源插件 |
 | 歌词 | `GET /music/lyric` | 归一化歌词（原文/翻译/罗马音） |
 | 音质 | `GET /music/quality` | 各音源声明的音质定义与曲目可用音质 |
@@ -234,6 +238,7 @@ api/build/radmusic_server --demo --root api/radmusic-data --web web
 | 设置 | `GET\|POST /music/settings` | 读写 `settings.json` |
 | 数据 | `GET /music/data`、`POST /music/data/purge` | 按分类统计占用 / 清除全部数据（需 `confirm: "PURGE"`） |
 | 检查更新 | `GET /music/update`、`POST /music/update/{check\|select\|download\|apply}` | 从 GitHub 或 Gitee 拉取版本信息与发布历史、按频道（`release`/`dev`/`canary`）比对版本、**指定任意版本安装（可降级回退）**、分片下载本平台安装包、解压覆盖并重启（需 `confirm: "UPDATE"`）；下载支持多线程（`threads` 1–16）；返回里的 `mode` 说明由谁执行更新（`self` 服务端自更新 / `external` 壳程序负责 / `manual` 只能手动下载）；详见 [`api/Readme.md` 2.20](api/Readme.md) |
+| 多语言 | `GET /music/langs`、`GET /music/langs/content?id=`、`POST /music/langs/import`、`POST /music/langs/remove` | 列出 / 读取 / 导入 / 删除数据目录 `langs/` 下的 `.rlan` 语言包（内置包是 `web/langs/` 静态文件，同名时以导入的为准）；导入 body 为 `{filename, pack}`，`pack` 就是 `.rlan` 的 JSON 内容 |
 | 分享 / 导出 | `GET /music/share/playlist`、`POST /music/share/export`、`POST /music/share/import`、`GET /music/share/download` | 歌单分享（`.rdl`，JSON）与曲库导出（常规音频文件 / `.rdm` 音频包，zip 封装 `base.json` + 音频 + 封面），并支持这两种文件的导入；详见 [`api/Readme.md` 2.22](api/Readme.md) |
 
 示例：
@@ -285,6 +290,50 @@ curl -X POST http://127.0.0.1:8765/music/search \
 - **`base.json` 放在缓存里，不在音频目录**。路径本身即唯一键：`song_key`（歌曲）+ `quality_key`（音源+音质），不同音质天然落在不同目录，结构上不可能互相覆写。
 - **写入前读-比较-再写**：内容相同 → `skipped`，可补全字段 → `merged`，同曲同质但内容不同 → `1023 base conflict` 且默认拒绝覆写；提交时先写同目录 `.tmp` 再同卷原子替换。
 - **缓存可清理，用户数据不可清理**：`tracks/`、`library/`、`mv/`、`presets/`、`logs/` 不会被 `cache clear` 或 LRU 淘汰删除；`base.json` 可由索引 + 音频/在线源重建到同一路径。
+
+### 多语言
+
+界面文案全部以**中文原文为键**，语言包只提供「中文原文 → 译文」的映射；代码里不用写任何 `t('key')`
+调用，渲染出来的中文会被一个 DOM 翻译层（`web/i18n.js`）按文本节点替换，切语言就是把整棵树重翻一遍。
+好处是不管文案写在哪个文件、是模板拼出来的还是 `innerHTML` 生成的都能翻；代价是同一个中文词只能对应一个译文
+（比如「播放」既是按钮也是标签页，所以标签页改叫「播放体验」）。
+
+内置语言：中文（简体，即界面原文）、中文（繁體，opencc 由简体自动转换）、英语（美国）、英语（英国，继承美式只覆盖拼写）、
+中文（萌猫语，靠替换规则逐句改造：错别字 + 句末喵，连以后新加的文案也会被猫化）。
+
+`.rlan` 就是一个 JSON 文件：
+
+```json
+{
+  "format": "rlan",
+  "format_version": 1,
+  "id": "en-US",
+  "name": "英语（美国）",
+  "native_name": "English (United States)",
+  "locale": "en-US",
+  "author": "Rad Music",
+  "version": "1.0.0",
+  "inherit": "",
+  "direction": "ltr",
+  "strings": { "设置": "Settings", "曲库": "Library" },
+  "patterns": [["已加入歌单（共 {0} 首）", "Added to playlist ({0} tracks)"]],
+  "rules": [],
+  "rules_fallback": false
+}
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `strings` | 精确词条，`中文原文` → `译文`；查不到就回落中文，绝不显示 key |
+| `patterns` | 带变量的句子。`{0}` / `{1}` 是通配捕获组，译文里用同名占位符回填；`{^0}` 表示「捕获到的内容也是界面词，一并翻译」（只给确定不是用户数据的场景用） |
+| `rules` + `rules_fallback` | 逐条替换规则，做「萌猫语」这类整句改造的语言；单遍扫描、长规则优先，不会叠加重复替换 |
+| `meow` | 把语气标记固定在句读处：`{"marker": "喵", "before": "，。！？…；"}` 表示「喵」只补在这些标点之前或完整句子末尾，规则表里不用自己写喵（萌猫语就是这样做的，喵绝不会出现在词中间） |
+| `inherit` | 继承另一个语言包，只写差异（`en-GB` 就继承了 `en-US`） |
+
+- 内置包放在 `web/langs/*.rlan`，随客户端一起发布；导入的包落到数据目录 `langs/`，两者同名时以导入的为准（官方包可以不发版就更新）。
+- 设置页「语言」里可以切换、导入、导出、删除；切换会写进 `settings.json`（`language`）并同步到其它设备。
+- 维护流程：`python tools/i18n/extract.py --json tools/i18n/strings.json` 抽出界面文案 → 在 `tools/i18n/en*.json` 补译文 → `python tools/i18n/build_packs.py` 重新编译五套包（繁中用 opencc 自动转换，萌猫语用 `moe_rules.json`）。
+- 未加载语言包（`zh-CN`）时翻译层完全关闭，DOM 一个字节都不碰，行为和加多语言之前完全一致。
 
 ### 插件机制
 
@@ -339,9 +388,9 @@ build/radmusic_tests -v           # 列出每个用例名（Windows 为 radmusic
 
 1. **单用户、无鉴权**：默认只监听 `127.0.0.1`。对外提供服务请放在反向代理后并自行加认证。
 2. **传输层保持极简**：每个连接只服务一次请求（固定 `Connection: close`），不支持 chunked（411），不做 TLS。
-3. **结构播放与 SMTC 是接口**：C++ 引擎维护加载/播放状态机，实际解码在浏览器；`SmtcSink` 需桌面端用 WinRT 实现后注入。
+3. **结构播放与 SMTC**：C++ 引擎维护加载/播放状态机，实际解码在浏览器；SMTC 由桌面壳（`desktop/smtc.cpp`，WinRT ABI）实现，安卓由 `PlaybackService` 提供 MediaSession。
 4. **在线下载需要宿主注入取流器**：下载队列、校验、落盘、索引都已实现，但内置 `default_fetch` 只支持本地与 `file://`；`http(s)` 需注入 `fetch` 才能真正下载网络音频。
-5. **调音只有参数层**：EQ 参数、预设与持久化已实现，真正的滤波/限幅处理链需要宿主或音效插件提供。
+5. **调音依赖 Web Audio**：EQ 的滤波链在浏览器端（`web/app.js` 的 `window.radmusicEQ`），参数同时存服务端与 localStorage；极少数不支持 Web Audio 的内核会退化为原生播放（声音正常，EQ 不生效）。
 6. **依赖平台账号与版权**：部分音质、VIP 曲目、MV 需要登录；接口与音质会随平台策略变化。
 7. **插件依赖 Python 3**：未安装 Python 或插件进程未启动时，对应音源在设置页显示未就绪，搜索会跳过该源（不会导致整体失败）。
 8. **桌面端用安装包更新，安装程序本身未签名**：应用内更新下载的是 `-win64-desktop-setup.exe`，静默安装后自动重启，外壳与服务端一起换（旧的免安装版可以手动下载该安装包、把安装目录选成原目录来原地升级）。安装包未签名，安全软件可能拦一次；另外**别把安装包放在带「低完整性（Low）」标记的目录里**（某些沙箱 / 受保护目录会给里面新建的文件套上这个标签，Windows 随后会把进程一起降权，连 `%TEMP%` 都写不了，表现为 `Setup was unable to create the directory …\is-XXXX.tmp，Error 5: 拒绝访问`、或静默 exit 4 且没有任何日志）。这两种情况客户端都有兜底：下次启动读到安装程序退出码非 0 就自动切到「免安装包覆盖」并提示一句，重新「检查更新 → 下载」即可继续。想用安装包本身（含快捷方式/卸载项），把 setup.exe 复制到桌面（或 `icacls <文件> /setintegritylevel Medium`）再双击即可；长期正解是给安装包做代码签名。安卓仍然由应用自己下载、安装必须经用户确认系统安装器。
@@ -392,6 +441,26 @@ build/radmusic_tests -v           # 列出每个用例名（Windows 为 radmusic
 
 ## 更新日志
 
+### v0.16.0-canary（`canary` 频道 / prerelease）
+
+这一版把三块「系统级」能力补齐——Windows SMTC、安卓媒体通知、真正出声的调音，顺手修掉安卓返回键卡启动页、竖屏壁纸黑边和插件弹控制台窗口。
+
+- **桌面端接上 Windows SMTC**：任务栏缩略图、音量浮层、锁屏统一显示曲名 / 歌手 / 封面，上一首 / 播放 / 下一首可点，进度条可拖（松手回写播放器）。实现放在新增的 `desktop/smtc.cpp`，直接用 MinGW 自带的 WinRT ABI 头（`ISystemMediaTransportControlsInterop`），不引 C++/WinRT；播放状态由 `web/media.js` 每 700 ms 采样后经 `chrome.webview.postMessage` 上报，按钮事件再 `ExecuteScript` 回到 `RadMusicMedia.command()`，两端共用一套消息格式。
+- **安卓接入 MediaSession + 媒体通知**：新增 `PlaybackService`（前台服务 `mediaPlayback` + MediaStyle 通知，带封面、进度与上一首 / 播放 / 下一首）和 `MediaBridge`（弱引用 WebView → `evaluateJavascript`）。锁屏、通知栏、蓝牙耳机与线控都能直接驱动网页播放器，另外处理了 AudioFocus 抢占与耳机拔出自动暂停；小米 HyperOS 的「超级岛」由系统按媒体通知自动上岛，不用私有字段。
+- **调音从「只存参数」变成真的滤波**：10 段 EQ + 前置增益改由浏览器 Web Audio 实时处理（`window.radmusicEQ`），预设仍存服务端；EQ 状态另存一份 `localStorage`（`radmusic.eq`），服务端忙或连的是旧版电脑端时照样能调。调音面板改成纯 HTML 插件（`plugins/equalizer/`），随 APK 一起打包，手机上不再需要 Python。
+- **搜索结果自动补海报**：新增 `POST /music/search/covers`。在线条目用给定 `url` 或插件的 `get_pic` 取图，落到 `covers/<hash>.<ext>`；本地条目按「歌名 + 歌手 + 时长」联网匹配（最多试 3 个源，时长差 > 15 s、歌手不符一律拒绝），命中才下载，**只读**、不写回元数据。前端只处理「整行都没封面」的卡片：在线行每批 8 条，本地行一次一首、每屏最多 3 首；远程图加载失败会让宿主下一份本地副本，仍失败才退回音符图标。
+- **设置页竖屏改成「分类主页 + 子页」**：≤900 宽时先看到三组入口（个性化 / 内容与来源 / 系统），点进去是子页、左上角返回；新增「语言」「调音」两个入口，原来挤在一页里的十几块内容各归其位。
+- **萌猫语重做**：规则表只做错别字与谐音（我→偶、是→系、非常→肥肠……），「喵」不再写进规则，改由 `.rlan` 新字段 `meow: {marker, before}` 在句读处统一补——只补在逗号 / 句号 / 问号 / 叹号 / 省略号 / 分号前或整句末尾，半句（以冒号、引号、括号收尾或括号未闭合）不补，纯英文与数字不补。词表缓存升到 v2，升级后自动重建，不会新旧行为混杂。
+- **安卓返回键 / 侧滑不再卡在「正在启动」**：启动页与错误页改成原生覆盖层，不再用 `loadDataWithBaseURL` 压进 WebView 历史；返回统一走 `handleBack()`——覆盖层可见时两次返回退出，否则才 `goBack()`；切换服务器 / 重试后清空历史，退出后也不再碰已销毁的 WebView。
+- **安卓全面屏（edge-to-edge）**：系统栏透明、内容延伸到状态栏与导航栏下方，栏高通过 `--safe-top` / `--safe-bottom` 喂给网页；键盘弹出时用 insets 给 WebView 垫 `padding-bottom`（edge-to-edge 下 `adjustResize` 失效）。
+- **竖屏壁纸不再留黑边**：竖屏时 contain / center 一律按 cover 铺；`fill` / `center` 转成合法的 `background-size`（以前直接塞非法值，会被忽略并沿用旧值）；转屏只重算铺放方式，视频壁纸不会重头播。老皮肤包里 `bg_media` 停在 `video`、实际只有静态图时按图片处理，壁纸不再空白；竖屏底部悬浮卡圆角统一取皮肤 `--r-bar`。
+- **插件在 Windows 上彻底后台运行**：`CREATE_NO_WINDOW` 与 `DETACHED_PROCESS` 同时传时前者会被忽略，于是每个插件都带出一个控制台窗口。现在只用 `CREATE_NO_WINDOW` + `SW_HIDE`，stdin 接 `NUL`、stdout / stderr 落到插件目录的 `stdout.log` / `stderr.log`，更新脚本同样隐藏；`start_radmusic.bat` 一并改成隐藏启动。
+- **安卓语言跟随系统**：首次启动（还没手动设过语言）按系统语言自动选 en-US / en-GB / zh-TW；语言包优先从 APK assets 读，连的是旧版电脑端、`/langs/` 404 时仍能切换。
+- **卡顿时不再整页转圈**：`api.js` 的 GET 加 12 s 超时，语言列表 2 s、调音页三个请求 2.5 s、内置语言包 1.2 s 上限，超时就用缓存 / 内置数据渲染。
+- **版本号**：回落值统一为 `0.16.0-canary`（`version.hpp` / `Makefile` / `CMakeLists.txt` / 安卓 `BuildConfigVersion`，versionCode `1600050`；发布流水线仍以 tag 为准）。
+
+> 应用内「设置 → 版本」需要切到 `金丝雀` 频道才会收到这一版；本发版不含用户曲库与 cookie。
+
 ### v0.15.1（`release` 频道 / latest，正式稳定版）
 
 这一版把上一轮预览改动转为正式版：修掉「安卓端插件整体不可用」，并把更新流程按客户端拆开，服务端不再假装自己能更新一切。
@@ -419,6 +488,14 @@ build/radmusic_tests -v           # 列出每个用例名（Windows 为 radmusic
 - **插件登录 / 设置页不再另开系统浏览器窗口**：以前点「打开登录页」是 `window.open(..., '_blank')`，桌面壳没人处理 `NewWindowRequested`，WebView2 就把它丢给默认浏览器 —— 关掉 Rad Music 之后浏览器里还留着一个插件窗口，而背后的插件进程已经跟着程序退出了，只剩一张死页面。现在：
   - 前端改成**应用内弹窗 + iframe**（`openPluginPage()`），关弹窗或关程序一起消失；插件页面里留了「在浏览器中打开」当退路（万一某天插件加了 `X-Frame-Options`）。实测网易云 `/login` 没有 `X-Frame-Options` / CSP，可以正常嵌。
   - 桌面壳补了 `NewWindowRequested` 处理器：凡是 `127.0.0.1` / `localhost` 的新窗口一律拦下并写日志，防止任何漏网的 `window.open` 再往系统浏览器甩窗口；外部链接（发布页等）仍然交给默认浏览器。
+- **安装包支持中英双语、安装位置可改**：安装向导开头是「选择安装语言」（简体中文 / English，静默安装不弹、按系统语言自动匹配），界面与提示、桌面快捷方式任务、卸载时的「是否删曲库」提问都跟着切换。默认安装位置改用 `{autopf}\RadMusic` —— 普通权限下还是 `%LOCALAPPDATA%\Programs\RadMusic`，选「为所有用户安装」时自动变成 `Program Files`；**目录页始终显示**（`DisableDirPage=no`），可以装到任意盘任意目录，客户端自更新会沿用 `install_dir` 不变。中文语言文件取自 Inno Setup 6.7.4 官方仓库的 `Files/Languages/Unofficial/ChineseSimplified.isl`，放在 `desktop/installer/` 里随仓库走（Inno 6 本体不自带中文）。
+- **多语言**：新增 `web/i18n.js` 与 `.rlan` 语言包机制，内置中文（简体 / 繁体）、英语（英国 / 美国）、中文（萌猫语）五套。
+  - 界面文案以**中文原文为键**，靠 DOM 翻译层按文本节点替换，代码里不用写 `t('key')`；切语言整棵树重翻一遍并重渲染当前页（音质标签这类代码拼出来的文案也能跟着变）。
+  - 语言包是 JSON，支持 `strings`（精确词条）、`patterns`（带 `{0}` 的句子）、`rules` + `rules_fallback`（逐句替换，萌猫语用）、`inherit`（继承只写差异，`en-GB` 继承 `en-US`）。
+  - 设置页新增「语言」标签页：切换 / 导入（`.rlan`）/ 导出 / 删除；当前语言写进 `settings.json` 的 `language`，跨设备同步，另外在本机 `localStorage` 存一份词表缓存，刷新时不会先闪一帧中文。
+  - 后端新增 `GET /music/langs`、`GET /music/langs/content?id=`、`POST /music/langs/import`、`POST /music/langs/remove`，导入的包落在数据目录 `langs/`；静态服务放行 `/langs/<name>.rlan` 一级子目录。
+  - 繁中由 opencc（`s2twp`）从简体自动转换，萌猫语靠 70 条替换规则（单遍扫描、长规则优先），两者都随词表更新而重新生成。
+  - 维护脚本在 `tools/i18n/`：`extract.py` 抽界面文案（自动合并相邻字面量、剥 HTML）、`build_packs.py` 编译五套包；未收录的句子回落中文，并支持按句兜底翻译。
 - **版本号**：回落值统一为 `0.15.1`（`version.hpp` / `Makefile` / `CMakeLists.txt` / 安卓 `BuildConfigVersion`；发布流水线仍以 tag 为准）。
 
 > 应用内「设置 → 版本」保持默认 `release` 频道即可收到这一版；GitHub 网络不通时可把下载源切到 **Gitee**。本发版不含用户曲库与 cookie。
@@ -526,6 +603,8 @@ build/radmusic_tests -v           # 列出每个用例名（Windows 为 radmusic
 
 ### Highlights
 
+- **Five built-in languages** (Simplified / Traditional Chinese, UK / US English, and a "moe-cat" variant), switchable in Settings → Language. Language packs are plain JSON files with the `.rlan` extension that you can import, export and share; anything not covered falls back to Chinese.
+
 - Multi-source library with automatic same-song folding; filter & sort by source, quality, title/artist/album/duration.
 - Aggregated cross-source search with ±3s duration tolerance folding and pagination.
 - HTML5 `<audio>` streaming with HTTP Range seek; quality selection; queue, prev/next, volume.
@@ -533,9 +612,9 @@ build/radmusic_tests -v           # 列出每个用例名（Windows 为 radmusic
 - Reference-based playlists & albums (no audio duplication), atomic writes, idempotent dedupe.
 - MV support, downloads with dedupe + verification, local import with tag parsing (ID3v2/FLAC/MP4/APE/WAV/Ogg).
 - Tiered cache (meta/audio/stream/lyric/cover/tmp) with quotas and LRU eviction that never touches user data.
-- 10-band EQ parameters + presets (processing chain is injected by host/plugin).
+- 10-band EQ with presets, processed in real time by Web Audio (desktop and Android share the same chain).
 - Auto-update from GitHub Releases (multi-threaded, resumable per-thread, 1–16 threads).
-- SMTC metadata/status/timeline hooks (desktop-side WinRT implementation required).
+- Windows SMTC integration (desktop shell, WinRT ABI): title/artist/cover, playback status, timeline and buttons.
 
 ### Quick start
 

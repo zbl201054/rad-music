@@ -5,6 +5,7 @@
 #pragma once
 
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -179,6 +180,10 @@ private:
     ApiResponse h_info(const ApiRequest&);
     ApiResponse h_verify(const ApiRequest&);
     ApiResponse h_search(const ApiRequest&);
+    // POST /music/search/covers：给搜索结果里缺封面的曲目补海报
+    // 请求 {items:[{platform,id,url?}]} → data.items[{platform,id,pic}]
+    // 没有 url 时向插件要 get_pic，取到的远程图落 covers/<hash>.<ext>，返回相对路径
+    ApiResponse h_search_covers(const ApiRequest&);
     ApiResponse h_request(const ApiRequest&);
     ApiResponse h_lyric(const ApiRequest&);
     ApiResponse h_quality(const ApiRequest&);
@@ -242,6 +247,8 @@ private:
     MergeStore* merge_ = nullptr;
     DataMigrator* migrator_ = nullptr;
     UpdateService* update_ = nullptr;
+    // 搜索补海报的内存备忘（platform|id → covers/ 相对路径）：同一首歌不重复下载
+    std::map<std::string, std::string> search_cover_memo_;
     std::string data_config_path_;   // 保存所选数据根的文件（宿主注入）
     std::string default_root_;       // 内置默认数据根（宿主注入）
     std::function<Status(const std::string& new_root)> restart_callback_;   // 由宿主注入：触发 radmusic_server 重启

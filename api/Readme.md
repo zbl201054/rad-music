@@ -929,6 +929,19 @@ Content-Type: application/json
 5. 搜索本身的实现即 `request(source, op = "search")`，字段必须满足本节与 2.7 的归一化要求。
 6. **音质维度**：每个源条目用 `quality`（最高可用，见 1.1.1）与 `qualities[]`（该源可用音质列表）表达，**不得**把同一源的不同音质拆成多个源条目；`qualities[]` 由插件定义（见 5.4）。
 
+**搜索结果补海报（`POST /music/search/covers`）**
+
+搜索本身不等待图片：某一行的所有音源都没给封面时，前端再单独来要一张。宿主会向插件要 `get_pic`（或直接用请求里的 `url`），把远程图**下载到 `covers/<hash16>.<ext>`** 后返回相对路径（走 `/music/cover/` 路由，离线也还能显示）。
+
+请求：`{"items": [{"platform": "netease", "id": "509781651", "url": "可选，已有远程封面地址"}]}`；
+本地行没有在线 id，改为传歌名 / 歌手 / 时长，宿主按 2.7 的同一套匹配规则去音源里找封面（**只读**，不写回 `base.json`）：
+
+```json
+{ "items": [ { "platform": "local", "id": "<sha>", "title": "晴天", "artist": "周杰伦", "duration": 269 } ] }
+```
+
+响应的 `data.items[]` 只有补到的条目：`{"platform", "id", "pic"}`，`pic` 为 `covers/...` 相对路径（下载失败时退回远程地址）。单次最多 24 条、本地行最多 4 条；同一首歌在本次运行内只处理一次（内存备忘，取不到也记）。
+
 ### 2.6 request API（多源请求）（补充） ###
 
 **定位**：播放源类 Function 插件除提供 `platform` 支持外，还通过统一的 `request` API 对外暴露该源的请求能力——**播放源类 function 越多，可用的 request 源就越多**。调用方不需要了解各平台的协议、签名、Cookie、加密与限流细节，由宿主统一代理。
@@ -2035,3 +2048,4 @@ v0.10 是**纯增量**版本：老数据、老客户端、老插件都不需要�
 | v0.16 | 2026-11-07 | 检查更新（2.20）新增**下载源**与**选择性更新**：`source`（`github` / `gitee`）+ 设置项 `update_source` / `update_gitee_repo`，`status` 新增 `source` / `source_label` / `source_repo` / `sources`；新增 `POST /music/update/select`（`tag`）把发布列表里任意版本设为安装目标，**允许低于当前版本（降级回退）与同版本重装**，`status` 新增 `manual` / `downgrade` / `same_version` / `selected_tag`，`releases[]` 新增 `relation` / `selected` / `has_asset`；版本号推进到 `0.13.1-dev`；设置页「版本」新增下载源卡片、发布列表每条「安装此版本 / 回退到此版本 / 重装此版本」按钮与「取消指定版本」 |
 | v0.17 | 2026-11-07 | 检查更新（2.20）仓库地址可在运行时修改：新增设置项 `update_repo`（GitHub `owner/name`，默认取 `RADMUSIC_UPDATE_REPO`）与 `UpdateService::set_repo()`（值变更才作废旧检查结果），`status` 新增 `repo` / `repo_default` / `gitee_repo` / `gitee_repo_default`；`GET /music/update` 与所有 `POST /music/update/*` 统一先把设置同步给服务对象；设置页「版本」最下方新增**可折叠的「仓库配置」**（修改 GitHub / Gitee 仓库地址、保存并重新检查、恢复默认），下载源卡片里的临时输入框已移除 |
 | v0.18 | 2026-11-15 | 检查更新（2.20）支持**安装包形态**：`UpdateService` 按安装目录里有没有 `radmusic_desktop.exe` 判断宿主是不是桌面端，是就优先挑 `-<slug>-desktop-setup.exe`（其次旧的 `-<slug>-desktop.zip`，绝不退到 web 版归档），`apply` 改为等旧进程退出后静默跑安装程序；`status` 新增 `package` / `desktop_bundle`，`updates/apply.pending` 增加 `mode` / `installer` 字段（续装据此重跑安装包）；插件生命周期（5.5）新增「宿主退出时关闭插件进程」：自己拉起的保留句柄强杀、认领来的走 `POST /shutdown`，三个内置 Python 插件已实现该端点 |
+| v0.19 | 2026-11-22 | 搜索新增**补海报接口**（2.5）：`POST /music/search/covers` 给没有封面的搜索行补图——有现成 `url` 就直接下载，没有就向插件要 `get_pic`，统一落 `covers/<hash16>.<ext>` 并返回相对路径；本地行按「歌名 + 歌手 + 时长」走 identify 的匹配规则去音源找（只读，不写 `base.json`）；单次上限 24 条（本地 4 条），同一首歌本次运行内只处理一次 |

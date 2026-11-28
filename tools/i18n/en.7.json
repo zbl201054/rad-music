@@ -1,0 +1,17 @@
+{
+ "个性化": "Personalisation",
+ "内容与来源": "Content & sources",
+ "系统": "System",
+ "主题、皮肤与自定义配色": "Themes, skins and custom colours",
+ "界面语言与语言包": "Interface language and language packs",
+ "音量、淡入淡出与循环": "Volume, crossfade and repeat",
+ "均衡器与音效": "Equaliser and audio effects",
+ "音源平台与可选音质": "Music sources and available quality",
+ "安装、启用与插件登录": "Install, enable and sign in to plugins",
+ "下载目录与缓存清理": "Download folder and cache cleanup",
+ "曲库迁移、备份与重置": "Library migration, backup and reset",
+ "运行记录与问题诊断": "Logs and diagnostics",
+ "检查更新与更新日志": "Updates and changelog",
+ "接口说明与项目信息": "API reference and project info",
+ "返回设置": "Back to settings"
+}

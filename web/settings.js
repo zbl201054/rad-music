@@ -5,7 +5,7 @@ import { icon } from './icons.js';
 import {
   state, player, $, $$, openModal, closeModal, confirmDialog, promptDialog,
   saveSettings, loadSettings, applySettings, refreshConnection, loadLibrary,
-  stop as stopPlayback, NAV_ITEMS, ROUTE_META, animateContentSwap
+  stop as stopPlayback, NAV_ITEMS, ROUTE_META, animateContentSwap, isHandheld
 } from './app.js';
 import {
   DEFAULT_APPEARANCE, APPEARANCE_PRESETS, RAINBOW_SPEED_OPTIONS, normalizeAppearance, applyAppearance,
@@ -37,21 +37,31 @@ export const THEMES = [
   {id: 'custom', name: '自定义', colors: ['#9a7bff', '#191820', '#1e1c25'], custom: true}
 ];
 
+// 竖屏（≤900）把设置拆成「分类主页 → 子页」两页，按 group 分区。
+// desc 只用在竖屏分类列表里（安卓设置那种「标题 + 一行说明」），桌面侧栏仍只显示 name。
+const SETTINGS_GROUPS = [
+  {id: 'personal', name: '个性化'},
+  {id: 'content', name: '内容与来源'},
+  {id: 'system', name: '系统'}
+];
+
 const TABS = [
-  {id: 'appearance', name: '外观', icon: 'palette'},
-  {id: 'language', name: '语言', icon: 'globe'},
-  {id: 'playback', name: '播放体验', icon: 'play'},
-  {id: 'sources', name: '音源', icon: 'globe'},
-  {id: 'plugins', name: '插件', icon: 'plugin'},
-  {id: 'audio', name: '调音', icon: 'equalizer'},
-  {id: 'cache', name: '缓存', icon: 'folder'},
-  {id: 'logs', name: '日志', icon: 'list'},
-  {id: 'data', name: '数据', icon: 'trash'},
-  {id: 'version', name: '版本', icon: 'sparkles'},
-  {id: 'about', name: '关于 / API', icon: 'info'}
+  {id: 'appearance', name: '外观', icon: 'palette', desc: '主题、皮肤与自定义配色', group: 'personal'},
+  {id: 'language', name: '语言', icon: 'globe', desc: '界面语言与语言包', group: 'personal'},
+  {id: 'playback', name: '播放体验', icon: 'play', desc: '音量、淡入淡出与循环', group: 'personal'},
+  {id: 'audio', name: '调音', icon: 'equalizer', desc: '均衡器与音效', group: 'personal'},
+  {id: 'sources', name: '音源', icon: 'globe', desc: '音源平台与可选音质', group: 'content'},
+  {id: 'plugins', name: '插件', icon: 'plugin', desc: '安装、启用与插件登录', group: 'content'},
+  {id: 'cache', name: '缓存', icon: 'folder', desc: '下载目录与缓存清理', group: 'content'},
+  {id: 'data', name: '数据', icon: 'trash', desc: '曲库迁移、备份与重置', group: 'system'},
+  {id: 'logs', name: '日志', icon: 'list', desc: '运行记录与问题诊断', group: 'system'},
+  {id: 'version', name: '版本', icon: 'sparkles', desc: '检查更新与更新日志', group: 'system'},
+  {id: 'about', name: '关于 / API', icon: 'info', desc: '接口说明与项目信息', group: 'system'}
 ];
 
 let activeTab = 'appearance';
+// 子页是不是从设置主页点进来的（是才 history.back()，深链直接进子页时退回 #settings）
+let mobileFromHome = false;
 let migrateTimer = null;   // 迁移进度轮询定时器
 
 function card(title, hint, content) {
@@ -141,20 +151,87 @@ function skinManager() {
   }).join('') + '</div>';
 }
 
-export async function renderSettingsView(root) {
-  root.innerHTML = '<div class="settings-layout">' +
-    '<div class="settings-tabs" id="settings-tabs">' + TABS.map((tab) =>
+// 竖屏分类主页：按分组拼「图标 + 名称 + 说明 + 右箭头」的列表（安卓设置那种行）。
+// 分组标题、说明、箭头在桌面由 CSS 藏掉，桌面仍是原来的窄侧栏。
+function settingsTabsHtml() {
+  let lastGroup = '';
+  return TABS.map((tab) => {
+    const group = SETTINGS_GROUPS.find((entry) => entry.id === tab.group);
+    const head = tab.group !== lastGroup
+      ? '<div class="set-group-label">' + esc(group ? group.name : '') + '</div>'
+      : '';
+    lastGroup = tab.group;
+    return head +
       '<button class="settings-tab' + (tab.id === activeTab ? ' active' : '') + '" data-tab="' + tab.id + '">' +
-      icon(tab.icon, 18) + '<span>' + esc(tab.name) + '</span></button>').join('') + '</div>' +
+      '<span class="set-tab-ico">' + icon(tab.icon, 20) + '</span>' +
+      '<span class="set-tab-text"><span class="set-tab-name">' + esc(tab.name) + '</span>' +
+      '<span class="set-tab-desc">' + esc(tab.desc) + '</span></span>' +
+      '<span class="set-tab-arrow">' + icon('chevronRight', 18) + '</span></button>';
+  }).join('');
+}
+
+export async function renderSettingsView(root, params = {}) {
+  // 子页用 #settings/<tab>：能刷新、能深链，安卓物理返回键也能从子页退回设置主页。
+  // 语言切换 / 语言包导入后会不带参数重渲染，这时从 state.routeParams 把子页找回来。
+  const subId = (params && params.id) || (state.routeParams && state.routeParams.id) || '';
+  const tab = TABS.find((entry) => entry.id === subId);
+  if (tab) activeTab = tab.id;
+  const handheld = isHandheld();
+  const mobileDetail = handheld && !!tab;
+  if (handheld && !mobileDetail) mobileFromHome = false;
+
+  // 重建 DOM 前先停掉上个页面的轮询，否则定时器还攥着已经移除的节点
+  stopMigratePoll();
+  stopUpdatePoll();
+  updateHost = null;
+
+  root.innerHTML = '<div class="settings-layout" data-mobile-detail="' + (mobileDetail ? '1' : '0') + '">' +
+    '<div class="settings-mobile-head">' +
+      '<button class="icon-btn" data-settings-back title="返回设置">' + icon('chevronLeft', 22) + '</button>' +
+      '<div class="sm-head-text"><span class="eyebrow">设置</span>' +
+      '<strong>' + esc(tab ? tab.name : '') + '</strong>' +
+      '<span class="sm-head-desc">' + esc(tab ? tab.desc : '') + '</span></div>' +
+    '</div>' +
+    '<div class="settings-tabs" id="settings-tabs">' + settingsTabsHtml() + '</div>' +
     '<div class="settings-panel" id="settings-panel"></div></div>';
   $$('[data-tab]', root).forEach((button) => {
-    button.addEventListener('click', () => {
-      activeTab = button.dataset.tab;
-      $$('[data-tab]', root).forEach((entry) => entry.classList.toggle('active', entry.dataset.tab === activeTab));
-      renderTab(root);
-    });
+    button.addEventListener('click', () => openSettingsTab(root, button.dataset.tab));
   });
+  const back = $('[data-settings-back]', root);
+  if (back) back.addEventListener('click', goSettingsHome);
+  // 竖屏分类主页不渲染面板：一进设置就并发拉数据 / 起轮询没必要
+  if (!handheld || mobileDetail) renderTab(root);
+}
+
+// 切分类：桌面原地换面板；竖屏走 hash 子路由，由 app.js 的 hashchange 重渲染出子页
+function openSettingsTab(root, id) {
+  if (!TABS.some((entry) => entry.id === id)) return;
+  if (isHandheld()) {
+    const target = '#settings/' + id;
+    if (location.hash === target) {
+      activeTab = id;
+      renderTab(root);
+      return;
+    }
+    // 只有从分类主页进来时，历史里才压了一条可返回的记录；
+    // 深链直接落在子页、或从别的子页跳过来，返回时得直接换回 #settings
+    mobileFromHome = location.hash === '#settings' || location.hash === '#settings/' || !location.hash;
+    location.hash = target;
+    return;
+  }
+  activeTab = id;
+  $$('[data-tab]', root).forEach((entry) => entry.classList.toggle('active', entry.dataset.tab === id));
   renderTab(root);
+}
+
+function goSettingsHome() {
+  if (mobileFromHome) {
+    mobileFromHome = false;
+    history.back();      // 回 #settings；安卓物理返回键走 back 也会触发 hashchange
+    return;
+  }
+  // 深链直接落在子页（或刷新）时前面没有设置主页可退
+  location.hash = '#settings';
 }
 
 function renderTab(root) {
@@ -187,12 +264,11 @@ function renderTab(root) {
   else playPanelIn();
 }
 
-// 从「关于」跳到别的标签页（关于页里的「打开版本页」用）
+// 从「关于」跳到别的标签页（关于页里的「打开版本页」用）；
+// 竖屏下这会切到对应子页，而不是让当前子页顶着别的标题显示别的内容
 function switchTab(root, id) {
   if (!root) return;
-  activeTab = id;
-  $$('[data-tab]', root).forEach((entry) => entry.classList.toggle('active', entry.dataset.tab === id));
-  renderTab(root);
+  openSettingsTab(root, id);
 }
 
 // ---------------------------------------------------------------- 外观
@@ -762,6 +838,9 @@ async function applySkinById(id, host) {
     if (writeLocalBg(skin.wallpaper)) {
       next.bg_use_local = true;
       next.bg_image = '';
+      // 皮肤包里存的是静态截图（动态壁纸也只留一张），别沿用原来的 bg_media=video/gif，
+      // 否则会拿一张 jpg 去喂 <video>，壁纸直接空白
+      next.bg_media = 'image';
     } else {
       toast('皮肤壁纸太大，存不进本机缓存（其余设置已应用）', 'error');
     }
@@ -1353,7 +1432,7 @@ async function renderLanguage(host) {
       '"name": "语言名", "strings": { "中文原文": "译文" } }</code>。</p>' +
       '<p class="note" style="margin:6px 0 0">可选字段：<code>inherit</code> 继承另一个语言包（只写差异）、' +
       '<code>patterns</code> 处理「共 12 首」这类带数字的句子、<code>rules</code> + ' +
-      '<code>rules_fallback</code> 用替换规则整句改造（萌猫语就是这么做的）。</p>' +
+      '<code>rules_fallback</code> 用替换规则整句改造，<code>meow</code> 把「喵」固定在逗号前或句末（萌猫语就是这么做的）。</p>' +
       '<p class="note" style="margin:6px 0 0">导入的包保存在曲库目录的 <code>langs/</code> 下；内置包与它同名时以导入的为准。</p>');
 
   const pick = async (id) => {
@@ -1598,10 +1677,8 @@ async function renderSources(host) {
   $('#set-mv-source', host).addEventListener('change', (event) => saveSettings({mv_source: event.target.value}));
   $('#set-refresh-sources', host).addEventListener('click', () => renderSources(host));
   $('#set-goto-plugins', host).addEventListener('click', () => {
-    activeTab = 'plugins';
     const root = $('#view-root');
-    $$('#settings-tabs [data-tab]', document).forEach((entry) => entry.classList.toggle('active', entry.dataset.tab === 'plugins'));
-    if (root) renderTab(root);
+    if (root) switchTab(root, 'plugins');
   });
 }
 
@@ -1786,10 +1863,17 @@ function drawEqCurve(canvas) {
 }
 
 async function renderAudio(host) {
+  // 服务端是单线程的，播放 / 代理音频时这些接口可能排队很久。给每个请求一个上限，
+  // 超时就用本机缓存的 EQ 状态渲染（app.js 里已把上次的 EQ 存进 localStorage）——
+  // 调音页永远能打开、滑块永远能拖，不会再因为「一直加载」看起来像没有这个功能。
+  const withTimeout = (promise, ms) => Promise.race([
+    promise,
+    new Promise((resolve) => setTimeout(() => resolve({code: 1011, message: '超时'}), ms))
+  ]);
   const [eqResult, presetsResult, dspResult] = await Promise.all([
-    api('GET', '/music/eq'),
-    api('GET', '/music/eq/presets'),
-    api('GET', '/music/dsp/nodes')
+    withTimeout(api('GET', '/music/eq'), 2500),
+    withTimeout(api('GET', '/music/eq/presets'), 2500),
+    withTimeout(api('GET', '/music/dsp/nodes'), 2500)
   ]);
   const serverEq = (eqResult.code === 0 && eqResult.data) || null;
   const serverPresets = (presetsResult.code === 0 && presetsResult.data && presetsResult.data.presets) || [];

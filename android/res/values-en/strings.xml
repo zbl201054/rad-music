@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Rad Music</string>
+
+    <string name="channel_server">Local service</string>
+    <string name="channel_server_desc">Keep the music library service running in the background</string>
+    <string name="notification_title">Rad Music is running</string>
+    <string name="notification_text">Local music library is ready. Tap to open.</string>
+    <string name="action_switch_server">Switch server</string>
+
+    <string name="channel_playback">Now playing</string>
+    <string name="channel_playback_desc">Playback controls on the lock screen, notification shade and Xiaomi Super Island</string>
+    <string name="notification_playback_unknown">Rad Music</string>
+    <string name="action_previous">Previous</string>
+    <string name="action_play">Play</string>
+    <string name="action_pause">Pause</string>
+    <string name="action_next">Next</string>
+
+    <string name="choose_mode_title">Choose how to use Rad Music</string>
+    <string name="choose_mode_message">Play on this phone: use music files stored on the phone. No computer needed, but NetEase / Bilibili online sources are unavailable.\n\nConnect to PC: connect to Rad Music running on a computer on the same Wi-Fi. Everything works exactly like the desktop app.\n\nYou can change this later from \"Switch server\" in the notification.</string>
+    <string name="mode_local">Play on this phone</string>
+    <string name="mode_remote">Connect to PC</string>
+
+    <string name="remote_title">Connect to Rad Music on your PC</string>
+    <string name="remote_message">Enter the computer\'s LAN address, for example 192.168.1.10:8765.\nStart Rad Music on the computer and make sure both devices are on the same Wi-Fi.</string>
+    <string name="remote_hint">192.168.1.10:8765</string>
+    <string name="remote_invalid">Invalid address</string>
+
+    <string name="err_load_failed">Page failed to load: %1$s</string>
+    <string name="err_server_timeout">The local service did not start in time.\nTry \"Switch server\" to connect to a PC, or restart the app.</string>
+    <string name="starting_tip">Starting Rad Music…</string>
+    <string name="error_title">Cannot open the interface</string>
+    <string name="retry">Retry</string>
+
+    <string name="pick_file">Choose file</string>
+    <string name="no_file_picker">No file picker available</string>
+    <string name="download_started">Downloading: %1$s</string>
+    <string name="download_failed">Download failed</string>
+    <string name="back_to_exit">Press back again to exit</string>
+    <string name="crash_title">Rad Music closed unexpectedly</string>
+    <string name="crash_dismiss">Got it</string>
+
+    <string name="update_need_install_permission">Installing the new version requires permission to install unknown apps.\nThe system settings will open next; allow it for this app, then come back.</string>
+    <string name="update_go_settings">Open settings</string>
+    <string name="update_install_not_ready">The package is not downloaded yet. Please wait.</string>
+    <string name="update_open_settings_failed">Could not open settings. Please allow it manually under Settings → Apps → Special access.</string>
+</resources>

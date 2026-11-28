@@ -46,17 +46,29 @@ export const CODE_MESSAGES = {
   1032: 'MV 不存在'
 };
 
-export async function api(method, path, body) {
+export async function api(method, path, body, options = {}) {
+  // 服务端是单线程的：播放 / 代理音频期间，普通接口可能排队很久。
+  // GET 默认 12 秒超时，避免「设置页一直转圈」被当成功能缺失；上传（POST）不设超时。
+  const verb = method || 'GET';
+  const timeoutMs = options && options.timeoutMs != null
+    ? options.timeoutMs
+    : (verb === 'GET' ? 12000 : 0);
+  const controller = timeoutMs > 0 && typeof AbortController !== 'undefined' ? new AbortController() : null;
+  let timer = null;
   try {
-    const options = {method: method || 'GET', headers: {}};
+    const request = {method: verb, headers: {}};
     if (body instanceof Uint8Array || body instanceof Blob) {
-      options.body = body;
-      options.headers['Content-Type'] = 'application/octet-stream';
+      request.body = body;
+      request.headers['Content-Type'] = 'application/octet-stream';
     } else if (body !== undefined && body !== null) {
-      options.body = JSON.stringify(body);
-      options.headers['Content-Type'] = 'application/json';
+      request.body = JSON.stringify(body);
+      request.headers['Content-Type'] = 'application/json';
     }
-    const response = await fetch(API_BASE + path, options);
+    if (controller) {
+      request.signal = controller.signal;
+      timer = setTimeout(() => { try { controller.abort(); } catch (e) { /* 忽略 */ } }, timeoutMs);
+    }
+    const response = await fetch(API_BASE + path, request);
     const text = await response.text();
     if (!text) return {code: 1011, message: `空响应 (${response.status})`, data: {}};
     try {
@@ -65,7 +77,14 @@ export async function api(method, path, body) {
       return {code: 1011, message: `响应不是 JSON (${response.status})`, data: {}};
     }
   } catch (error) {
-    return {code: 1011, message: '网络错误：' + (error && error.message ? error.message : String(error)), data: {}};
+    const aborted = error && (error.name === 'AbortError' || /abort/i.test(String(error.message || '')));
+    return {
+      code: 1011,
+      message: aborted ? '请求超时（服务端正忙）' : '网络错误：' + (error && error.message ? error.message : String(error)),
+      data: {}
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 

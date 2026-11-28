@@ -108,13 +108,20 @@ adb install -r dist/android/radmusic-<版本>-arm64.apk
 
 | 文件 | 职责 |
 | --- | --- |
-| `MainActivity.java` | WebView 外壳、模式选择、文件选择、下载、返回键、权限、更新桥（`RadMusicNative.update*`） |
+| `MainActivity.java` | WebView 外壳、启动 / 错误遮罩、模式选择、文件选择、下载、返回键、权限、更新桥（`RadMusicNative.update*`） |
 | `LocalServer.java` | 拉起 / 停止原生服务端进程、解压 `assets/web` 与插件清单、端口探活、失败自诊断 |
 | `ServerService.java` | 前台服务 + 常驻通知（带「切换服务器」入口），保证后台不被回收 |
+| `PlaybackService.java` | 系统媒体服务：MediaSession + MediaStyle 媒体通知（锁屏 / 蓝牙按键 / 小米超级岛），封面、进度与播放控制 |
+| `MediaBridge.java` | 系统按钮 → `window.RadMusicMedia.command(...)` 的窄桥（只持有 WebView 弱引用） |
 | `UpdateClient.java` | 查 GitHub / Gitee Releases、版本比较、系统下载器下载 APK、拉起系统安装器 |
 
 几个和桌面端不同的地方：
 
+- **启动 / 错误遮罩必须是原生 View**（`loadingOverlay` / `errorOverlay`，代码里 `buildOverlays()` 搭的），
+  **不要**图省事改成 `web.loadData` 一段 HTML：那张「正在启动 Rad Music…」会被 WebView 当成
+  一次页面访问压进历史栈，用户从应用页面侧滑返回就退到它上面 —— 没有按钮、没有脚本，
+  本地服务其实在后面跑着，界面却永远停住，只能杀进程。覆盖层不进历史，返回键才落得到
+  「回退 / 两次退出」的正常分支；
 - **数据目录**：`/data/user/0/com.radmusic.app/files/radmusic-data/`，卸载即清理，不需要存储权限；
 - **日志**：`…/files/logs/server.log`，服务端 stdout/stderr 都重定向到这里；
 - **服务端参数**：`--root <私有目录> --web <私有目录>/web --port 8765 --no-plugin-autostart --no-log-console`；
@@ -138,12 +145,17 @@ adb install -r dist/android/radmusic-<版本>-arm64.apk
 1. **内置音源的能力边界**：网易云只走公开接口（不登录、无 weapi/eapi 加密），最高 128K 标准音质，
    VIP / 版权受限曲目拿不到地址；B 站可拿 64K / 132K / 192K 三档，Hi-Res 与杜比需要大会员。
    想要无损和登录态，请用「连接电脑」模式（电脑上跑的是完整 Python 插件）。
-2. **后台播放**：WebView 的 `<audio>` 在 App 切后台时通常能继续播（已刻意不调 `web.onPause()`），
-   但没有 MediaSession，锁屏 / 通知栏没有播放控制，部分 ROM 仍可能在一段时间后冻结进程。
+2. **后台播放**：WebView 的 `<audio>` 在 App 切后台时通常能继续播（已刻意不调 `web.onPause()`）。
+   现在由 `PlaybackService` 提供 MediaSession + MediaStyle 媒体通知：锁屏、蓝牙耳机按键、通知栏
+   和**小米 HyperOS 超级岛**都能看到曲目并控制播放；部分 ROM 仍可能在一段时间后冻结进程。
 3. **划掉最近任务**会结束本地服务（音乐停止），这是当前的设计。
 4. 只提供 **arm64-v8a**（近五年的手机都是这个架构；x86 设备与模拟器暂不支持）。
 5. MV 播放能力取决于 WebView 内核，B 站 mp4 正常；部分 HLS 流可能不支持。
-6. 插件日志在 `…/files/logs/`（服务端）与 logcat 的 `RadMusicPlugin` tag（Java 插件）。
+6. **语言**：内置语言包随 `web/langs/` 打包；首次启动会按系统语言自动选（英文系统 → English，
+   繁体系统 → 繁體中文），设置页「语言」可随时改，导入的 `.rlan` 存在 `<曲库>/langs/`。
+7. **调音**：10 段 EQ 由 Web Audio 实时处理；随 APK 一起带上了 `equalizer` 功能插件，
+   「设置 → 调音 → 音效插件」里可以打开独立的均衡器面板（纯 HTML，不需要 Python）。
+8. 插件日志在 `…/files/logs/`（服务端）与 logcat 的 `RadMusicPlugin` tag（Java 插件）。
 
 
 ## 排错

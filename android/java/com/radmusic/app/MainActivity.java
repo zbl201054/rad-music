@@ -19,10 +19,14 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
+import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
 import android.webkit.JavascriptInterface;
@@ -33,8 +37,13 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import org.json.JSONObject;
@@ -72,6 +81,12 @@ public class MainActivity extends Activity {
     private long lastBackPressed = 0L;
     private boolean booting = false;
 
+    private FrameLayout contentRoot;
+    private View loadingOverlay;            // 「正在启动…」（原生层，不进 WebView 历史）
+    private View errorOverlay;              // 「打不开界面」
+    private TextView errorMessageView;
+    private boolean clearHistoryOnFinish = false;   // 重启/重试后清掉旧历史
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -83,11 +98,14 @@ public class MainActivity extends Activity {
         window.setNavigationBarColor(Color.parseColor("#0F0F12"));
 
         web = new WebView(this);
-        FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(Color.parseColor("#0F0F12"));
-        root.addView(web, new FrameLayout.LayoutParams(
+        contentRoot = new FrameLayout(this);
+        contentRoot.setBackgroundColor(Color.parseColor("#0F0F12"));
+        contentRoot.addView(web, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        setContentView(root);
+        buildOverlays();
+        setContentView(contentRoot);
+        // 壁纸要铺到状态栏 / 手势条后面，否则竖屏时上下各留一条系统栏的底色（看着就是黑边）
+        applyEdgeToEdge();
 
         configureWebView();
 
@@ -200,13 +218,26 @@ public class MainActivity extends Activity {
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                 if (request.isForMainFrame()) {
-                    showErrorPage(getString(R.string.err_load_failed, String.valueOf(error.getDescription())));
+                    showErrorOverlay(getString(R.string.err_load_failed, String.valueOf(error.getDescription())));
                 }
             }
 
             @Override
             public void onPageFinished(WebView view, String url) {
                 booting = false;
+                hideLoadingOverlay();
+                // 每次导航完都推一次：新文档的行内 CSS 变量是空的（首帧会顶到状态栏下面）
+                pushSafeInsets();
+                // 切换服务器 / 重试之后，历史里还留着上一次的页面和失败页。
+                // 这里只在页面真正加载完成时清一次，正常首次启动不碰历史。
+                if (clearHistoryOnFinish) {
+                    clearHistoryOnFinish = false;
+                    try {
+                        view.clearHistory();
+                    } catch (Exception ignored) {
+                        // 个别 ROM 的 WebView 在加载完成瞬间清历史会抛，忽略即可
+                    }
+                }
             }
         });
 
@@ -238,6 +269,7 @@ public class MainActivity extends Activity {
         });
 
         web.addJavascriptInterface(new NativeBridge(), "RadMusicNative");
+        MediaBridge.attach(web);
 
         // 导出音频包 / 歌单文件时走系统下载器，落到「下载」目录
         web.setDownloadListener(new DownloadListener() {
@@ -261,6 +293,102 @@ public class MainActivity extends Activity {
                 }
             }
         });
+    }
+
+    // ------------------------------------------------------------ 全面屏（edge-to-edge）
+    //
+    // 默认「decor 装下系统栏」时，WebView 只占状态栏与导航栏之间那一块：竖屏下壁纸按 cover
+    // 铺满的其实只有中间这段，屏幕最上/最下各留一条系统栏底色 —— 用户看到的就是「壁纸
+    // 上下有黑边」。这里把窗口改成 edge-to-edge，壁纸层（position:fixed; inset:0）就能
+    // 一直铺到屏幕边缘；系统栏的实际高度通过 CSS 变量 --safe-top / --safe-bottom 交给网页，
+    // 让顶栏、底部 tab bar / 播放栏自己躲开状态栏和手势条（见 styles.css 的 :root）。
+    private int safeTopDp = -1;
+    private int safeBottomDp = -1;
+
+    private void applyEdgeToEdge() {
+        Window window = getWindow();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false);
+        } else {
+            window.getDecorView().setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+        }
+        window.setStatusBarColor(Color.TRANSPARENT);
+        window.setNavigationBarColor(Color.TRANSPARENT);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            // 透明系统栏在浅色壁纸上会被系统加一层半透明遮罩（scrim），关掉才是真透明
+            window.setStatusBarContrastEnforced(false);
+            window.setNavigationBarContrastEnforced(false);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            WindowManager.LayoutParams attrs = window.getAttributes();
+            attrs.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            window.setAttributes(attrs);
+        }
+        // 深色壳 + 彩色壁纸：状态栏 / 导航栏图标固定用浅色，不跟页面主题走
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            WindowInsetsController controller = window.getInsetsController();
+            if (controller != null) {
+                controller.setSystemBarsAppearance(0,
+                        WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+            }
+        }
+
+        contentRoot.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+            @Override
+            public WindowInsets onApplyWindowInsets(View view, WindowInsets insets) {
+                int top;
+                int bottom;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    android.graphics.Insets bars = insets.getInsets(
+                            WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                    top = bars.top;
+                    bottom = bars.bottom;
+                } else {
+                    // 30 以下没有分类型 API；stableInset 不会被输入法弹起撑大
+                    top = insets.getStableInsetTop();
+                    bottom = insets.getStableInsetBottom();
+                }
+                float density = getResources().getDisplayMetrics().density;
+                int topDp = density > 0 ? Math.round(top / density) : 0;
+                int bottomDp = density > 0 ? Math.round(bottom / density) : 0;
+                if (topDp != safeTopDp || bottomDp != safeBottomDp) {
+                    safeTopDp = topDp;
+                    safeBottomDp = bottomDp;
+                    pushSafeInsets();
+                }
+                applyImeInset(insets);
+                return insets;
+            }
+        });
+        contentRoot.requestApplyInsets();
+    }
+
+    /** 系统栏高度写进网页的 CSS 变量（安卓 dp 就是 CSS px，不用再换算） */
+    private void pushSafeInsets() {
+        if (web == null || safeTopDp < 0) return;
+        String js = "(function(){var r=document.documentElement;if(!r)return;"
+                + "r.style.setProperty('--safe-top','" + safeTopDp + "px');"
+                + "r.style.setProperty('--safe-bottom','" + safeBottomDp + "px');})();";
+        try {
+            web.evaluateJavascript(js, null);
+        } catch (Exception ignored) {
+            // 页面还没起来 / WebView 已销毁：onPageFinished 里会再推一次
+        }
+    }
+
+    /**
+     * edge-to-edge 之后 windowSoftInputMode="adjustResize" 不再自动生效，
+     * 这里手动把输入法高度垫到 WebView 底部，等价于原来的「软键盘顶起页面」。
+     */
+    private void applyImeInset(WindowInsets insets) {
+        if (web == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return;
+        int ime = insets.getInsets(WindowInsets.Type.ime()).bottom;
+        if (web.getPaddingBottom() != ime) web.setPadding(0, 0, 0, Math.max(0, ime));
     }
 
     private String guessFileName(String contentDisposition, String url) {
@@ -296,7 +424,7 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------ 启动流程
 
     private void showStartupTip() {
-        showLoadingPage();
+        showLoadingOverlay();
         new AlertDialog.Builder(this)
                 .setTitle(R.string.choose_mode_title)
                 .setMessage(R.string.choose_mode_message)
@@ -394,6 +522,8 @@ public class MainActivity extends Activity {
     }
 
     private void rebootWebView() {
+        booting = false;                 // 上一次启动可能还没收尾，允许重新走一遍
+        clearHistoryOnFinish = true;     // 旧服务器/失败页的历史不再有意义
         if ("local".equals(prefs.getString(KEY_MODE, "local"))) {
             boot();
         } else {
@@ -402,7 +532,7 @@ public class MainActivity extends Activity {
                 showSwitchDialog();
                 return;
             }
-            showLoadingPage();
+            showLoadingOverlay();
             web.loadUrl(url);
         }
     }
@@ -419,16 +549,21 @@ public class MainActivity extends Activity {
                 booting = false;
                 return;
             }
-            showLoadingPage();
+            showLoadingOverlay();
             web.loadUrl(url);
             return;
         }
 
-        showLoadingPage();
+        showLoadingOverlay();
         startServerService();
 
         final long deadline = System.currentTimeMillis() + 25_000;
         waitForPort(deadline);
+    }
+
+    /** Activity 已经销毁时别再碰视图（启动线程可能在退出之后才回调） */
+    private boolean alive() {
+        return !isFinishing() && !isDestroyed();
     }
 
     /**
@@ -445,6 +580,7 @@ public class MainActivity extends Activity {
                         handler.post(new Runnable() {
                             @Override
                             public void run() {
+                                if (!alive() || web == null) return;
                                 web.loadUrl("http://127.0.0.1:" + LocalServer.PORT + "/");
                             }
                         });
@@ -459,8 +595,9 @@ public class MainActivity extends Activity {
                 handler.post(new Runnable() {
                     @Override
                     public void run() {
+                        if (!alive()) return;
                         // 把进程状态与日志末尾一起显示，真机上排查不用连电脑
-                        showErrorPage(getString(R.string.err_server_timeout) + "\n\n"
+                        showErrorOverlay(getString(R.string.err_server_timeout) + "\n\n"
                                 + LocalServer.diagnose(MainActivity.this));
                     }
                 });
@@ -484,43 +621,138 @@ public class MainActivity extends Activity {
         startService(intent);
     }
 
-    // ------------------------------------------------------------ 页面
+    // ------------------------------------------------------------ 启动 / 错误覆盖层
+    //
+    // 这两屏刻意用原生 View，而不是像以前那样往 WebView 里 loadData 一段 HTML：
+    // loadData 会被当成一次「页面访问」压进 WebView 的历史栈，用户从应用页面侧滑返回
+    // 就退回到这张静态的「正在启动 Rad Music…」图 —— 没有按钮、没有脚本，本地服务其实
+    // 已经在后面跑着，界面却永远停在那里，只能杀进程。改成覆盖层之后 WebView 的历史里
+    // 只有真正的应用页面，侧滑/返回键才会落到该有的分支上。
 
-    private void showLoadingPage() {
-        web.loadDataWithBaseURL(null, "<!doctype html><html><head><meta name='viewport' "
-                + "content='width=device-width,initial-scale=1'><style>"
-                + "html,body{height:100%;margin:0;background:#0F0F12;color:#c9c6d6;"
-                + "font-family:system-ui,-apple-system,'Noto Sans SC',sans-serif}"
-                + ".wrap{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px}"
-                + ".dot{width:54px;height:54px;border-radius:16px;background:#9a7bff;position:relative;"
-                + "animation:pulse 1.4s ease-in-out infinite}"
-                + ".dot:after{content:'';position:absolute;inset:0;margin:auto;width:22px;height:22px;"
-                + "border:3px solid #fff;border-radius:50%;border-top-color:transparent;"
-                + "animation:spin .9s linear infinite}"
-                + "@keyframes spin{to{transform:rotate(360deg)}}"
-                + "@keyframes pulse{0%,100%{transform:scale(1);opacity:.9}50%{transform:scale(1.06);opacity:1}}"
-                + "p{margin:0;font-size:14px;color:#8b87a0}</style></head><body><div class='wrap'>"
-                + "<div class='dot'></div><p>正在启动 Rad Music…</p></div></body></html>",
-                "text/html", "UTF-8", null);
+    private int dp(float value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
-    private void showErrorPage(String message) {
-        String escaped = message == null ? "" : message.replace("&", "&amp;")
-                .replace("<", "&lt;").replace(">", "&gt;").replace("\n", "<br>");
-        web.loadDataWithBaseURL(null, "<!doctype html><html><head><meta name='viewport' "
-                + "content='width=device-width,initial-scale=1'><style>"
-                + "html,body{height:100%;margin:0;background:#0F0F12;color:#e8e6f0;"
-                + "font-family:system-ui,-apple-system,'Noto Sans SC',sans-serif}"
-                + ".wrap{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;"
-                + "padding:28px 22px;box-sizing:border-box;text-align:center;gap:14px}"
-                + "h2{font-size:18px;margin:0}p{font-size:13px;line-height:1.7;color:#9d99b3;margin:0;max-width:560px;"
-                + "text-align:left;white-space:pre-wrap;word-break:break-all}"
-                + "button{margin-top:8px;padding:11px 22px;border-radius:999px;border:0;background:#9a7bff;"
-                + "color:#fff;font-size:14px}button.ghost{background:#26242e;color:#c9c6d6}"
-                + "</style></head><body><div class='wrap'><h2>打不开界面</h2><p>" + escaped + "</p>"
-                + "<button onclick=\"RadMusicNative.switchServer()\">切换服务器</button>"
-                + "<button class='ghost' onclick=\"location.reload()\">重试</button>"
-                + "</div></body></html>", "text/html", "UTF-8", null);
+    private static boolean isShown(View v) {
+        return v != null && v.getVisibility() == View.VISIBLE;
+    }
+
+    private void buildOverlays() {
+        final int bg = Color.parseColor("#0F0F12");
+
+        // ---- 正在启动
+        LinearLayout loading = new LinearLayout(this);
+        loading.setOrientation(LinearLayout.VERTICAL);
+        loading.setGravity(Gravity.CENTER);
+        loading.setBackgroundColor(bg);
+        loading.setClickable(true);      // 吃掉触摸，别透传到下面的 WebView
+        loading.setFocusable(true);
+
+        ProgressBar spinner = new ProgressBar(this);
+        loading.addView(spinner, new LinearLayout.LayoutParams(dp(44), dp(44)));
+
+        TextView tip = new TextView(this);
+        tip.setText(R.string.starting_tip);
+        tip.setTextSize(14f);
+        tip.setTextColor(Color.parseColor("#8B87A0"));
+        LinearLayout.LayoutParams tipParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tipParams.topMargin = dp(18);
+        loading.addView(tip, tipParams);
+        loading.setVisibility(View.GONE);
+        contentRoot.addView(loading, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        loadingOverlay = loading;
+
+        // ---- 打不开界面（标题在上、信息可滚动、按钮固定在底部）
+        LinearLayout error = new LinearLayout(this);
+        error.setOrientation(LinearLayout.VERTICAL);
+        error.setBackgroundColor(bg);
+        error.setPadding(dp(22), dp(30), dp(22), dp(24));
+        error.setClickable(true);
+        error.setFocusable(true);
+
+        TextView title = new TextView(this);
+        title.setText(R.string.error_title);
+        title.setTextSize(18f);
+        title.setTextColor(Color.parseColor("#E8E6F0"));
+        title.setGravity(Gravity.CENTER);
+        error.addView(title, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        errorMessageView = new TextView(this);
+        errorMessageView.setTextSize(13f);
+        errorMessageView.setTextColor(Color.parseColor("#9D99B3"));
+        errorMessageView.setLineSpacing(dp(3), 1f);
+
+        ScrollView textScroll = new ScrollView(this);
+        textScroll.addView(errorMessageView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams textParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        textParams.topMargin = dp(14);
+        error.addView(textScroll, textParams);
+
+        Button retry = new Button(this);
+        retry.setText(R.string.retry);
+        retry.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                retryBoot();
+            }
+        });
+        LinearLayout.LayoutParams retryParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        retryParams.topMargin = dp(16);
+        retryParams.gravity = Gravity.CENTER_HORIZONTAL;
+        error.addView(retry, retryParams);
+
+        Button switchButton = new Button(this);
+        switchButton.setText(R.string.action_switch_server);
+        switchButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showSwitchDialog();
+            }
+        });
+        LinearLayout.LayoutParams switchParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        switchParams.topMargin = dp(4);
+        switchParams.gravity = Gravity.CENTER_HORIZONTAL;
+        error.addView(switchButton, switchParams);
+
+        error.setVisibility(View.GONE);
+        contentRoot.addView(error, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        errorOverlay = error;
+    }
+
+    private void showLoadingOverlay() {
+        hideErrorOverlay();
+        if (loadingOverlay != null) loadingOverlay.setVisibility(View.VISIBLE);
+    }
+
+    private void hideLoadingOverlay() {
+        if (isShown(loadingOverlay)) loadingOverlay.setVisibility(View.GONE);
+    }
+
+    private void hideErrorOverlay() {
+        if (isShown(errorOverlay)) errorOverlay.setVisibility(View.GONE);
+    }
+
+    private void showErrorOverlay(String message) {
+        booting = false;                 // 否则「重试」会被 boot() 里的 booting 挡掉
+        hideLoadingOverlay();
+        if (errorMessageView != null) errorMessageView.setText(message == null ? "" : message);
+        if (errorOverlay != null) errorOverlay.setVisibility(View.VISIBLE);
+    }
+
+    /** 错误页的「重试」：清掉失败那次留下的历史，再走一遍启动流程 */
+    private void retryBoot() {
+        booting = false;
+        hideErrorOverlay();
+        clearHistoryOnFinish = true;
+        boot();
     }
 
     public class NativeBridge {
@@ -537,6 +769,40 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public String appVersion() {
             return BuildConfigVersion.NAME;
+        }
+
+        /**
+         * 系统媒体控制：页面每秒钟把播放状态推过来（k=v&…，值已 encodeURIComponent）。
+         * 这里只做转发，真正的 MediaSession / 通知在 PlaybackService 里。
+         */
+        @JavascriptInterface
+        public void mediaUpdate(String payload) {
+            PlaybackService.update(MainActivity.this, payload);
+        }
+
+        /** 系统语言（用于首次启动自动选择界面语言；用户手动选过以后以用户选择为准） */
+        @JavascriptInterface
+        public String systemLanguage() {
+            return java.util.Locale.getDefault().toString().replace('_', '-');
+        }
+
+        /**
+         * 读取随 APK 打包的内置语言包。
+         * 「连接电脑」模式下页面来自电脑端，如果那边版本较旧、没有 /langs/ 静态路由，
+         * 语言切换就会失败；这里从 assets 里兜底，保证手机端始终能切语言。
+         */
+        @JavascriptInterface
+        public String languagePack(String id) {
+            if (id == null || !id.matches("[A-Za-z0-9_-]{1,24}")) return "";
+            try (java.io.InputStream in = getAssets().open("web/langs/" + id + ".rlan")) {
+                java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream();
+                byte[] chunk = new byte[8192];
+                int read;
+                while ((read = in.read(chunk)) > 0) buffer.write(chunk, 0, read);
+                return new String(buffer.toByteArray(), "UTF-8");
+            } catch (Exception e) {
+                return "";
+            }
         }
 
         // -------------------------------------------------------- 应用内更新
@@ -719,20 +985,44 @@ public class MainActivity extends Activity {
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
-            if (web.canGoBack()) {
-                web.goBack();
-                return true;
-            }
-            long now = System.currentTimeMillis();
-            if (now - lastBackPressed < 2000) {
-                finish();
-            } else {
-                lastBackPressed = now;
-                Toast.makeText(this, R.string.back_to_exit, Toast.LENGTH_SHORT).show();
-            }
+            handleBack();
             return true;
         }
         return super.onKeyDown(keyCode, event);
+    }
+
+    /** 侧滑手势在某些 ROM 上直接走 onBackPressed，这里兜住，行为与返回键一致 */
+    @Override
+    public void onBackPressed() {
+        handleBack();
+    }
+
+    /**
+     * 返回（返回键 / 侧滑手势）统一入口。
+     *
+     * 启动中或出错时，下面那张 WebView 里不是可用的应用页面，回退只会退到空白或
+     * 上层覆盖着的旧内容 —— 直接当「要离开」处理，让用户两下退出，而不是卡住。
+     */
+    private void handleBack() {
+        if (isShown(loadingOverlay) || isShown(errorOverlay)) {
+            confirmExit();
+            return;
+        }
+        if (web != null && web.canGoBack()) {
+            web.goBack();
+            return;
+        }
+        confirmExit();
+    }
+
+    private void confirmExit() {
+        long now = System.currentTimeMillis();
+        if (now - lastBackPressed < 2000) {
+            finish();
+        } else {
+            lastBackPressed = now;
+            Toast.makeText(this, R.string.back_to_exit, Toast.LENGTH_SHORT).show();
+        }
     }
 
     @Override
@@ -774,6 +1064,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         handler.removeCallbacksAndMessages(null);
+        MediaBridge.detach();
+        PlaybackService.stop(this);
         if (web != null) {
             web.loadUrl("about:blank");
             web.destroy();

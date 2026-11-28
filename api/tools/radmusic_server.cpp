@@ -312,12 +312,15 @@ Status trigger_restart(const std::vector<std::string>& saved_argv, const std::st
     const std::string line = build_command_line(argv);
 #if defined(_WIN32)
     std::wstring wline(line.begin(), line.end());
-    const DWORD base_flags = CREATE_NO_WINDOW | DETACHED_PROCESS;
+    // 只用 CREATE_NO_WINDOW：与 DETACHED_PROCESS 同时传会被系统忽略，重启时会弹出黑框。
+    const DWORD base_flags = CREATE_NO_WINDOW;
     PROCESS_INFORMATION pi{};
     // 先尝试脱离父进程所在的 Job：被安装器 / 守护脚本 / 终端任务托管时，
     // 不脱离的话父进程一退出，新进程会被一起回收（表现为「点了重启就再也没起来」）。
     STARTUPINFOW si{};
     si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
     BOOL ok = CreateProcessW(nullptr, wline.data(), nullptr, nullptr, FALSE,
                              base_flags | CREATE_BREAKAWAY_FROM_JOB, nullptr, nullptr, &si, &pi);
     if (!ok) {
@@ -330,6 +333,8 @@ Status trigger_restart(const std::vector<std::string>& saved_argv, const std::st
         // 其他错误（如路径问题）退回普通方式
         STARTUPINFOW si2{};
         si2.cb = sizeof(si2);
+        si2.dwFlags = STARTF_USESHOWWINDOW;
+        si2.wShowWindow = SW_HIDE;
         PROCESS_INFORMATION pi2{};
         ok = CreateProcessW(nullptr, wline.data(), nullptr, nullptr, FALSE,
                             base_flags, nullptr, nullptr, &si2, &pi2);

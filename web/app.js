@@ -9,6 +9,7 @@ import { DEFAULT_APPEARANCE, applyAppearance, normalizeAppearance, readSkinCache
   startRainbow, stopRainbow } from './appearance.js';
 import { queueAutoBackup } from './skinbackup.js';
 import { initI18n, setLanguage, currentLanguage, onLanguageChange, translate as i18nText } from './i18n.js';
+import { initMediaBridge } from './media.js';
 
 export const $ = (selector, root = document) => root.querySelector(selector);
 export const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
@@ -55,7 +56,9 @@ export const state = {
   search: {
     keyword: '', data: null, loading: false,
     all: [], statuses: [], page: 1, total: 0, tab: 'all',
-    filters: null, filtersOpen: true, mv: null
+    filters: null, filtersOpen: true, mv: null,
+    // 搜索补海报：covers 是 platform|id → 本地封面路径的会话缓存，coverMiss 记取不到的键
+    covers: {}, coverMiss: null, entries: []
   },
   playlists: [], albums: [], mvs: [], downloads: [], plugins: [],
   pluginsLoaded: false, mvPlatforms: [],
@@ -391,6 +394,33 @@ function eqNormalizeBand(b, i) {
   };
 }
 
+// EQ 本地缓存：服务器是单线程的，播放时普通接口可能排队很久；
+// 调音页先用本机这份状态渲染，服务器回来再覆盖，页面不会一直停在「加载中」。
+const EQ_CACHE_KEY = 'radmusic.eq';
+function eqCacheRead() {
+  try {
+    const raw = localStorage.getItem(EQ_CACHE_KEY);
+    if (!raw) return null;
+    const data = JSON.parse(raw);
+    if (!data || typeof data !== 'object') return null;
+    return data;
+  } catch (error) {
+    return null;
+  }
+}
+function eqCacheWrite(state) {
+  try {
+    localStorage.setItem(EQ_CACHE_KEY, JSON.stringify({
+      enabled: !!state.enabled,
+      preamp_db: Number(state.preamp_db) || 0,
+      bands: (state.bands || []).map((b) => ({
+        type: b.type, freq: Number(b.freq) || 1000, gain: Number(b.gain) || 0, q: Number(b.q) || 1
+      })),
+      engine: state.engine || 'webaudio'
+    }));
+  } catch (error) { /* 配额满 / 隐私模式：忽略 */ }
+}
+
 // 仅加载“意图状态”（持久化用），不创建音频图，避免页面加载即创建 AudioContext
 function eqLoadState(state) {
   if (!state) return;
@@ -401,6 +431,7 @@ function eqLoadState(state) {
   } else {
     eqEngine.savedBands = EQ_BANDS.map((d) => ({type: d.type, freq: d.freq, gain: 0, q: 1}));
   }
+  eqCacheWrite(eqGetState());
 }
 
 function eqApplySaved() {
@@ -443,7 +474,9 @@ function eqGetState() {
 }
 
 async function eqPersist() {
-  try { await api('POST', '/music/eq', eqGetState()); } catch (e) { /* ignore */ }
+  const state = eqGetState();
+  eqCacheWrite(state);
+  try { await api('POST', '/music/eq', state); } catch (e) { /* ignore */ }
 }
 
 function eqEmitChange() {
@@ -538,7 +571,9 @@ window.radmusicEQ = {
   mediaEqCapable() { return currentMediaCorsSafe; }
 };
 
-// 启动时恢复已保存的 EQ（不创建音频图）
+// 启动时先恢复本机缓存的 EQ（同步、不创建音频图），服务器状态随后覆盖
+const cachedEqState = eqCacheRead();
+if (cachedEqState) eqLoadState(cachedEqState);
 api('GET', '/music/eq').then((r) => { if (r && r.code === 0) eqLoadState(r.data); }).catch(() => {});
 
 // ---------------------------------------------------------------- 音量淡入淡出
@@ -788,6 +823,30 @@ export function contextMenu(x, y, items) {
 export function closeContextMenu() {
   const menu = $('#ctx-menu');
   if (menu) menu.hidden = true;
+}
+
+// 安卓首次启动跟随系统语言：中文系统保持原文案，英文 / 繁体系统自动切到对应内置包。
+// 用户在本机手动选过语言（localStorage 有 radmusic.lang）或服务器上已有非默认语言时不再干预。
+function adoptSystemLanguage() {
+  try {
+    if (!window.RadMusicNative || typeof window.RadMusicNative.systemLanguage !== 'function') return;
+    if (localStorage.getItem('radmusic.lang')) return;
+    if (state.settings.language && state.settings.language !== 'zh-CN') return;
+    const system = String(window.RadMusicNative.systemLanguage() || '').toLowerCase();
+    if (!system) return;
+    let target = '';
+    if (system.indexOf('zh') === 0) {
+      target = /(tw|hk|mo|hant)/.test(system) ? 'zh-TW' : 'zh-CN';
+    } else if (system.indexOf('en-gb') === 0) {
+      target = 'en-GB';
+    } else if (system.indexOf('en') === 0) {
+      target = 'en-US';
+    }
+    if (!target || target === currentLanguage()) return;
+    setLanguage(target).catch(() => { /* 包加载失败就保持中文 */ });
+  } catch (error) {
+    /* 原生桥不可用：忽略 */
+  }
 }
 
 // ---------------------------------------------------------------- 设置
@@ -1469,7 +1528,11 @@ export function renderPlayer() {
   const pbCover = $('#pb-cover');
   if (pbCover) pbCover.innerHTML = coverHtml;
   const pbTitle = $('#pb-title');
-  if (pbTitle) pbTitle.textContent = title;
+  if (pbTitle) {
+    pbTitle.textContent = title;
+    // 竖屏两行仍放不下的超长歌名，长按 / 悬停可以看全名
+    pbTitle.title = title;
+  }
   const pbArtist = $('#pb-artist');
   if (pbArtist) pbArtist.textContent = artist;
   const playIcon = player.playing ? icon('pause', 22) : icon('play', 22);
@@ -3424,6 +3487,8 @@ async function init() {
   bindNav();
   bindPlayerUi();
   bindMvStage();
+  // 系统媒体控制（Windows SMTC / 安卓 MediaSession / 超级岛）：把播放器状态同步给宿主
+  initMediaBridge({player, togglePlay, resume, pause, stop, next, prev, seek});
   player.volume = Number(state.settings.volume) || 0.8;
   renderProgress();
   renderPlayer();
@@ -3432,7 +3497,9 @@ async function init() {
     renderProgress();
     // 设置是异步到达的：首屏为了不空白先按默认值渲染过一遍，设置到了要重渲染当前页，
     // 否则深链/刷新到 #settings 时，开关、主题高亮、明暗方案显示的都是默认值（与实际不符）
-    if (state.route === 'settings') navigate('settings');
+    // 保留子页参数：竖屏设置是 #settings/<tab>，丢掉 id 会把用户踢回分类主页
+    if (state.route === 'settings') navigate('settings', state.routeParams);
+    adoptSystemLanguage();
   });
   refreshConnection();
   setInterval(refreshConnection, 15000);

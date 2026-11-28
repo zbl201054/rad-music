@@ -29,9 +29,9 @@ cd "$HERE"
 windres app.rc -O coff -o app.res
 # -static：把 MinGW 运行时（libstdc++ / libgcc / libwinpthread）链进去，
 # 发行包就不必再带三个 DLL，也不会因为用户 PATH 里没有 MSYS2 而静默启动失败。
-g++ -std=c++17 -O2 -static -municode -mwindows main.cpp app.res -o radmusic_desktop.exe \
+g++ -std=c++17 -O2 -static -municode -mwindows main.cpp smtc.cpp app.res -o radmusic_desktop.exe \
     -I"$WEBVIEW2_INC" \
-    -lws2_32 -lole32 -loleaut32 -luuid -lshell32 -lshlwapi -lgdi32 -luser32
+    -lws2_32 -lole32 -loleaut32 -luuid -lruntimeobject -lshell32 -lshlwapi -lgdi32 -luser32
 
 echo "-- 编译服务端"
 if [[ -n "${RADMUSIC_VERSION:-}" ]]; then
