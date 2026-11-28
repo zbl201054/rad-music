@@ -47,6 +47,15 @@ final class PluginServer {
         return port;
     }
 
+    /** 让插件丢掉内存里的 Cookie 缓存（导入用户数据后调用） */
+    void reloadCookie() {
+        try {
+            source.reloadCookie();
+        } catch (Throwable ignored) {
+            // 插件实现里的异常不影响其他插件
+        }
+    }
+
     synchronized void start() throws IOException {
         if (running) return;
         serverSocket = new ServerSocket();
@@ -183,6 +192,7 @@ final class PluginServer {
 
     private void handleMedia(OutputStream out, String query, Map<String, String> headers) throws IOException {
         Map<String, String> params = parseQuery(query);
+        final String kind = params.get("k");
         String encoded = params.get("u");
         if (encoded == null || encoded.isEmpty()) {
             writeText(out, 400, "missing url");
@@ -204,8 +214,10 @@ final class PluginServer {
 
         Map<String, String> reqHeaders = Http.headers(
                 "User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                "Referer", upstream.contains("bilibili") || upstream.contains("hdslb")
-                        ? "https://www.bilibili.com/" : "https://music.163.com/");
+                // 媒体必须按原字节转发：HttpURLConnection 默认带 gzip 并透明解压，
+                // 解压后的长度和上游 Content-Length 对不上，<audio> 会当成流被截断。
+                "Accept-Encoding", "identity",
+                "Referer", refererFor(upstream));
         String range = headers.get("range");
         if (range != null) reqHeaders.put("Range", range);
 
@@ -226,8 +238,7 @@ final class PluginServer {
         StringBuilder response = new StringBuilder();
         int status = info.status == 206 ? 206 : 200;
         response.append("HTTP/1.1 ").append(status).append(status == 206 ? " Partial Content\r\n" : " OK\r\n");
-        response.append("Content-Type: ").append(info.contentType == null ? "application/octet-stream" : info.contentType)
-                .append("\r\n");
+        response.append("Content-Type: ").append(playableMime(info.contentType, upstream, kind)).append("\r\n");
         if (info.contentLength >= 0) response.append("Content-Length: ").append(info.contentLength).append("\r\n");
         if (info.contentRange != null) response.append("Content-Range: ").append(info.contentRange).append("\r\n");
         response.append("Accept-Ranges: bytes\r\n");
@@ -243,10 +254,97 @@ final class PluginServer {
         out.flush();
     }
 
+    /** 取 URL 的主机名（小写）；解析失败返回空串 */
+    private static String hostOf(String url) {
+        try {
+            String host = new java.net.URL(url).getHost();
+            return host == null ? "" : host.toLowerCase();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /**
+     * 交给浏览器前修正 Content-Type。
+     *
+     * bilibili 的 *.bilivideo.com 和 *.mcdn.bilivideo.cn 对 .m4s 音频都回 application/octet-stream
+     * （只有部分边缘节点回 video/mp4）。Chromium 拿到 octet-stream 直接判「不支持的类型」，
+     * play() 抛 NotSupportedError（The element has no supported sources），跟网络完全无关。
+     * 按 URL 后缀给出真实类型即可。
+     */
+    private static String playableMime(String contentType, String url, String kind) {
+        String value = contentType == null ? "" : contentType.trim();
+        String lower = value.toLowerCase();
+        boolean unknown = lower.isEmpty()
+                || lower.startsWith("application/octet-stream")
+                || lower.startsWith("binary/octet-stream")
+                || lower.startsWith("application/unknown");
+        if (!unknown) return value;
+
+        boolean video = "video".equalsIgnoreCase(kind);
+        String path = url;
+        int mark = path.indexOf('?');
+        if (mark >= 0) path = path.substring(0, mark);
+        path = path.toLowerCase();
+
+        if (path.endsWith(".m4s") || path.endsWith(".mp4") || path.endsWith(".m4a")) {
+            return video ? "video/mp4" : "audio/mp4";
+        }
+        if (video) return "video/mp4";
+        if (path.endsWith(".flac")) return "audio/flac";
+        if (path.endsWith(".aac")) return "audio/aac";
+        if (path.endsWith(".ogg") || path.endsWith(".opus")) return "audio/ogg";
+        if (path.endsWith(".wav")) return "audio/wav";
+        return "audio/mpeg";
+    }
+
+    private static boolean hasSuffix(String host, String suffix) {
+        return host.equals(suffix) || host.endsWith("." + suffix);
+    }
+
+    private static boolean isBilibiliHost(String host) {
+        final String[] suffixes = {
+                "bilibili.com", "bilivideo.com", "bilivideo.cn", "bilivideo.net",
+                "hdslb.com", "mountaintoys.cn", "szbdyd.com", "akamaized.net",
+        };
+        for (String suffix : suffixes) {
+            if (hasSuffix(host, suffix)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * 上游该带哪个 Referer。
+     *
+     * 不能用 url.contains("bilibili") 判断：B 站的音频 CDN 是 *.bilivideo.com / *.mcdn.bilivideo.cn，
+     * 里面根本没有 "bilibili" 这个词，旧逻辑会把网易云的 Referer 发给 B 站 CDN，热门曲目直接 403。
+     */
+    private static String refererFor(String url) {
+        return isBilibiliHost(hostOf(url)) ? "https://www.bilibili.com/" : "https://music.163.com/";
+    }
+
+    /**
+     * 只允许音源自己的 CDN，避免 /media 被当成任意代理。
+     *
+     * 必须按「主机名后缀」判断，不能用 url.contains(...)：bilibili 从 2024 年起把音频大量
+     * 切到 *.mcdn.bilivideo.cn（PCDN 边缘节点）和 mountaintoys.cn / szbdyd.com 这类合作域，
+     * 旧的 contains("bilivideo.com") 一个都不认，播放时整条链只剩 403 host not allowed，
+     * 前端 <audio> 于是报 "no supported sources"。
+     */
     private static boolean allowedHost(String url) {
-        return url.contains("bilivideo.com") || url.contains("hdslb.com") || url.contains("bilibili.com")
-                || url.contains("126.net") || url.contains("127.net") || url.contains("music.163.com")
-                || url.contains("migu") || url.contains(".qq.com");
+        final String host = hostOf(url);
+        if (host.isEmpty()) return false;
+        if (isBilibiliHost(host)) return true;
+        final String[] suffixes = {
+                // 网易云
+                "126.net", "127.net", "163.com", "music.163.com",
+                // 咪咕 / QQ 音乐
+                "migu.cn", "migucloud.com", "miguvideo.com", "qq.com",
+        };
+        for (String suffix : suffixes) {
+            if (hasSuffix(host, suffix)) return true;
+        }
+        return false;
     }
 
     // ------------------------------------------------------------ HTTP 细节

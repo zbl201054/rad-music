@@ -14,6 +14,8 @@ import {
   BG_SPEED_MIN, BG_SPEED_MAX
 } from './appearance.js';
 import { buildSkinFile, parseSkinFile, downloadBytes, safeFileName } from './skinfile.js';
+import { downloadExportFile } from './share.js';
+import { drawQr } from './qr.js';
 import {
   listSkins, getSkin, saveSkin, removeSkin, updateSkinMeta, updateSkinContent, skinFilePayload,
   currentSkinId, setCurrentSkinId, shrinkDataUrl, makeThumb, MAX_SKINS
@@ -2009,7 +2011,7 @@ function openPluginPanel(pluginId) {
   const url = '/music/plugins/' + encodeURIComponent(pluginId) + '/panel';
   openModal({
     title: '音效插件 · ' + pluginId,
-    body: '<iframe src="' + url + '" style="width:100%;height:520px;border:0;border-radius:12px;background:var(--surface)"></iframe>'
+    body: '<iframe src="' + url + '" style="width:100%;height:min(560px,70vh);border:0;border-radius:12px;background:var(--surface)"></iframe>'
   });
 }
 
@@ -2184,6 +2186,31 @@ async function renderLogs(host) {
 
 // ---------------------------------------------------------------- 数据
 // 分类由后端 /music/data 下发，勾选后按 targets 清除（二次确认 + 输入确认短语）
+// ---------------------------------------------------------------- 数据：备份与迁移
+const BACKUP_PART_LABELS = {library: '曲库信息', playlists: '歌单与专辑', cookies: 'Cookie', settings: '设置'};
+
+function backupPartRow(id, name, desc, checked) {
+  return '<label class="data-row"><input type="checkbox" data-backup-part="' + esc(id) + '"' +
+    (checked ? ' checked' : '') + ' />' +
+    '<span class="data-info"><strong>' + esc(name) + '</strong><em>' + esc(desc) + '</em></span>' +
+    '</label>';
+}
+
+// 安卓壳里的 Cookie 不经过服务端（Java 插件自己存），导出时必须由壳读出来一起提交；
+// 桌面端返回空数组，服务端会自己扫插件目录里的 cookie.txt。
+function androidCookiePayload() {
+  const bridge = typeof window !== 'undefined' ? window.RadMusicNative : null;
+  if (!bridge || typeof bridge.readCookies !== 'function') return [];
+  try {
+    const parsed = JSON.parse(bridge.readCookies() || '{}');
+    return Object.keys(parsed).filter((key) => parsed[key]).map((key) => ({
+      platform: key, plugin: key, cookie: String(parsed[key])
+    }));
+  } catch (error) {
+    return [];
+  }
+}
+
 async function renderData(host) {
   stopMigratePoll();
   const [result, locResult] = await Promise.all([
@@ -2221,6 +2248,19 @@ async function renderData(host) {
       '</dl>' +
       '<div class="row" style="gap:10px;margin-top:12px">' +
       '<button class="btn ghost" id="data-refresh">' + icon('refresh', 16) + '重新统计</button></div>') +
+    card('备份与迁移', '把用户数据打包成一个 .rdmbak，换设备 / 重装后合并回来。导入只做合并，不会删掉现有数据。',
+      '<div class="data-list">' +
+        backupPartRow('library', '曲库信息', '曲目元数据 + 封面（不含音频文件；要迁移音频请用歌单页的「导出音频包 .rdm」）', true) +
+        backupPartRow('playlists', '歌单与专辑', '自建歌单、收藏专辑及其曲目', true) +
+        backupPartRow('cookies', 'Cookie 登录态', '各音源登录凭据，等同于账号密码，请妥善保管', false) +
+        backupPartRow('settings', '应用设置', '主题 / 外观 / 语言 / 播放偏好 / 插件开关', false) +
+      '</div>' +
+      '<div class="row wrap" style="gap:10px;margin-top:12px">' +
+        '<button class="btn primary" id="backup-export">' + icon('download', 16) + '导出备份</button>' +
+        '<button class="btn" id="backup-import-pick">' + icon('upload', 16) + '导入备份…</button>' +
+        '<input type="file" id="backup-file" accept=".rdmbak,.zip,application/zip" hidden />' +
+      '</div>' +
+      '<div id="backup-status" class="note" style="margin-top:10px"></div>') +
     card('选择要清除的数据', '取消勾选即可只清部分内容，例如只清日志而保留曲库。',
       '<div class="row wrap" style="gap:8px;margin-bottom:10px">' +
         '<button class="chip-btn" id="data-select-all">全选</button>' +
@@ -2329,6 +2369,106 @@ async function renderData(host) {
     toast('迁移已开始', 'ok');
     renderMigrate(host, response.data || {});
     startMigratePoll(host);
+  });
+
+  // ---- 备份与迁移 ----
+  const backupBoxes = () => $$('[data-backup-part]', host);
+  const backupStatus = (text, isError) => {
+    const el = $('#backup-status', host);
+    if (!el) return;
+    el.textContent = text || '';
+    el.style.color = isError ? 'var(--danger)' : '';
+  };
+  const backupSummary = (info) => {
+    const parts = (info.parts || []).map((id) => BACKUP_PART_LABELS[id] || id).join('、') || '（未标注）';
+    return parts + '；曲目 ' + (Number(info.tracks) || 0) + ' 首 · 歌单 ' + (Number(info.playlists) || 0) +
+      ' 个 · 专辑 ' + (Number(info.albums) || 0) + ' 张 · Cookie ' + (Number(info.cookies) || 0) + ' 条';
+  };
+
+  $('#backup-export', host).addEventListener('click', async () => {
+    const parts = backupBoxes().filter((box) => box.checked).map((box) => box.dataset.backupPart);
+    if (!parts.length) { toast('请至少勾选一个要导出的类别', 'error'); return; }
+    const button = $('#backup-export', host);
+    button.disabled = true;
+    backupStatus('正在打包，请稍候…');
+    try {
+      const body = {parts};
+      if (parts.includes('cookies')) {
+        const cookies = androidCookiePayload();
+        if (cookies.length) body.cookies = cookies;
+      }
+      const response = await api('POST', '/music/backup/export', body);
+      if (response.code !== 0) {
+        backupStatus('导出失败：' + errText(response), true);
+        toast(errText(response), 'error');
+        return;
+      }
+      const info = response.data || {};
+      downloadExportFile(info.name);
+      backupStatus('已导出 ' + info.name + '（' + fmtBytes(info.bytes) + '）：' + backupSummary(info));
+      toast('备份已导出', 'ok');
+    } catch (error) {
+      backupStatus('导出失败：' + String(error && error.message || error), true);
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  const backupFile = $('#backup-file', host);
+  $('#backup-import-pick', host).addEventListener('click', () => backupFile.click());
+  backupFile.addEventListener('change', async () => {
+    const file = backupFile.files && backupFile.files[0];
+    backupFile.value = '';
+    if (!file) return;
+    let bytes;
+    try {
+      bytes = new Uint8Array(await file.arrayBuffer());
+    } catch (error) {
+      backupStatus('读取文件失败：' + String(error && error.message || error), true);
+      return;
+    }
+    const query = '?filename=' + encodeURIComponent(file.name);
+    backupStatus('正在检查备份…');
+    const preview = await api('POST', '/music/backup/import' + query + '&dry_run=1', bytes);
+    if (preview.code !== 0) {
+      backupStatus('不是有效的备份文件：' + errText(preview), true);
+      toast('备份文件无法识别', 'error');
+      return;
+    }
+    const info = preview.data || {};
+    backupStatus('备份内容：' + backupSummary(info));
+    const ok = await confirmDialog({
+      title: '导入备份',
+      message: '这个备份包含：' + backupSummary(info) +
+        '。导入会把内容合并到当前数据（曲目按 sha 去重、同名歌单跳过、封面只补缺失），不会删除现有数据。继续导入？',
+      okLabel: '开始导入'
+    });
+    if (!ok) { backupStatus('已取消导入'); return; }
+
+    backupStatus('正在导入…');
+    const result = await api('POST', '/music/backup/import' + query, bytes);
+    if (result.code !== 0) {
+      backupStatus('导入失败：' + errText(result), true);
+      toast(errText(result), 'error');
+      return;
+    }
+    const done = result.data || {};
+    const messages = Array.isArray(done.messages) ? done.messages : [];
+    backupStatus('导入完成：曲目 +' + (Number(done.tracks) || 0) +
+      (Number(done.tracks_skipped) ? '（跳过 ' + done.tracks_skipped + '）' : '') +
+      ' · 歌单 +' + (Number(done.playlists) || 0) +
+      (Number(done.playlists_skipped) ? '（跳过 ' + done.playlists_skipped + '）' : '') +
+      ' · 专辑 +' + (Number(done.albums) || 0) + ' · 封面 +' + (Number(done.covers) || 0) +
+      ' · Cookie ' + (Number(done.cookies) || 0) + ' 条' +
+      (messages.length ? '；' + messages.slice(0, 2).join('；') : ''));
+    // 安卓壳的 Java 插件把 Cookie 缓存在内存里，导入后让它们重读一次文件
+    if (Number(done.cookies) > 0 && window.RadMusicNative &&
+        typeof window.RadMusicNative.reloadCookies === 'function') {
+      try { window.RadMusicNative.reloadCookies(); } catch (error) { /* 忽略 */ }
+    }
+    toast('备份已导入', 'ok');
+    await loadLibrary(true);
+    if (done.settings) await loadSettings();
   });
 
   updateSummary();
@@ -3858,15 +3998,37 @@ async function openPluginSettings(pluginId, parentHost) {
       '</div>';
   }).join('');
 
+  const capabilities = Array.isArray(data.capabilities) ? data.capabilities : [];
+  const canQrLogin = capabilities.indexOf('login_qr_start') >= 0 &&
+                     capabilities.indexOf('login_qr_check') >= 0;
+  const accountName = login.nickname || login.uname || '';
+  const accountId = login.user_id || login.mid || '';
+
+  // 支持扫码的音源（安卓端 bilibili）优先给二维码；桌面端插件没有这两个能力，只显示 Cookie 表单
+  const qrBlock = canQrLogin ? (
+    '<div class="ps-qr">' +
+      '<div class="ps-qr-canvas"><canvas id="ps-qr-canvas"></canvas></div>' +
+      '<div class="ps-qr-side">' +
+        '<strong>扫码登录</strong>' +
+        '<div class="state" id="ps-qr-state">正在获取二维码…</div>' +
+        '<button type="button" class="btn ghost" id="ps-qr-refresh">刷新二维码</button>' +
+      '</div>' +
+    '</div>'
+  ) : '';
+
+  const cookieHint = canQrLogin
+    ? '扫码不方便时，也可以在电脑浏览器登录 b 站，F12 → Application / 应用 → Cookies，复制 <b>SESSDATA</b>（或整段 Cookie）粘贴到下面。'
+    : '粘贴该音源的登录 Cookie 后点「验证并登录」：浏览器打开对应网站并登录，F12 → Application / 应用 → Cookies，复制 <b>SESSDATA</b>（或整段 Cookie）粘贴到下面。';
+
   const loginStateBlock = canLogin ? (
-    '<div class="row"><span>账号</span><b id="ps-who">' + esc(login.nickname || (login.logged_in ? '已登录' : '未登录')) +
-      (login.user_id ? '（uid ' + esc(login.user_id) + '）' : '') + '</b></div>' +
+    '<div class="row"><span>账号</span><b id="ps-who">' + esc(accountName || (login.logged_in ? '已登录' : '未登录')) +
+      (accountId ? '（uid ' + esc(accountId) + '）' : '') + '</b></div>' +
     '<div class="row"><span>会员</span><b id="ps-vip">' +
       (login.vip ? '已开通' + (login.vip_label ? '·' + esc(login.vip_label) : '') : '未开通') + '</b></div>' +
     '<div class="row"><span>Cookie</span><code id="ps-ck">' +
       (login.cookie_present ? esc(login.cookie_masked || '已配置') : '未配置') + '</code></div>' +
-    '<p class="hint" style="margin:12px 0 6px">粘贴该音源的登录 Cookie 后点「验证并登录」：浏览器打开对应网站并登录，' +
-      'F12 → Application / 应用 → Cookies，复制 <b>SESSDATA</b>（或整段 Cookie）粘贴到下面。</p>' +
+    qrBlock +
+    '<p class="hint" style="margin:12px 0 6px">' + cookieHint + '</p>' +
     '<textarea id="ps-cookie" class="ps-cookie" placeholder="SESSDATA=xxxx%2Cxxxx%2Cxxxx%2C*xxxx"></textarea>' +
     '<div class="row" style="gap:8px;margin-top:10px">' +
       '<button type="button" class="btn primary" id="ps-login">验证并登录</button>' +
@@ -3931,10 +4093,69 @@ async function openPluginSettings(pluginId, parentHost) {
   };
   const refreshLoginView = (st) => {
     const who = $('#ps-who'), vip = $('#ps-vip'), ck = $('#ps-ck');
-    if (who) who.textContent = (st && st.uname) ? st.uname : (st && st.logged_in ? '已登录' : '未登录');
+    const name = st ? (st.nickname || st.uname || '') : '';
+    const uid = st ? (st.user_id || st.mid || '') : '';
+    if (who) who.textContent = (name || (st && st.logged_in ? '已登录' : '未登录')) +
+      (name && uid ? '（uid ' + uid + '）' : '');
     if (vip) vip.textContent = (st && st.vip) ? ('已开通' + (st.vip_label ? '·' + st.vip_label : '')) : '未开通';
     if (ck) ck.textContent = (st && st.cookie_present) ? (st.cookie_masked || '已配置') : '未配置';
   };
+
+  // 扫码登录：插件声明了 login_qr_start / login_qr_check 才出现（安卓端 bilibili）
+  if (canQrLogin) {
+    let qrTimer = null;
+    let qrBusy = false;
+    const stopQrPoll = () => {
+      if (qrTimer) { clearInterval(qrTimer); qrTimer = null; }
+    };
+    const sayQr = (text, kind) => {
+      const el = $('#ps-qr-state');
+      if (!el) return;
+      el.textContent = text || '';
+      el.className = 'state' + (kind ? ' ' + kind : '');
+    };
+    const pollQr = async (key) => {
+      if (qrBusy) return;
+      if (!$('#ps-qr-canvas')) { stopQrPoll(); return; }   // 弹窗已关闭
+      qrBusy = true;
+      const resp = await api('POST', '/music/request', {source: platform, op: 'login_qr_check', params: {key}});
+      qrBusy = false;
+      if (!$('#ps-qr-canvas')) { stopQrPoll(); return; }
+      if (resp.code !== 0) { stopQrPoll(); sayQr(errText(resp), 'err'); return; }
+      const st = (resp.data && resp.data.result) || {};
+      if (st.status === 'waiting') { sayQr('等待扫码…'); return; }
+      if (st.status === 'scanned') { sayQr(st.hint || '已扫码，请在手机上确认登录', 'warn'); return; }
+      if (st.status === 'expired') { stopQrPoll(); sayQr(st.hint || '二维码已过期，请刷新', 'warn'); return; }
+      if (st.status === 'success') {
+        stopQrPoll();
+        refreshLoginView(st.login || {});
+        sayQr(st.hint || '登录成功', 'ok');
+        toast('登录成功' + (st.login && st.login.uname ? '：' + st.login.uname : ''), 'ok');
+      }
+    };
+    const startQr = async () => {
+      stopQrPoll();
+      const canvas = $('#ps-qr-canvas');
+      if (!canvas) return;
+      sayQr('正在生成二维码…');
+      const resp = await api('POST', '/music/request', {source: platform, op: 'login_qr_start', params: {}});
+      if (resp.code !== 0) { sayQr(errText(resp), 'err'); return; }
+      const info = (resp.data && resp.data.result) || {};
+      if (!info.url) { sayQr('插件没有返回二维码内容', 'err'); return; }
+      try {
+        drawQr(canvas, info.url, {size: 200});
+      } catch (error) {
+        sayQr('二维码绘制失败：' + (error && error.message ? error.message : error), 'err');
+        return;
+      }
+      sayQr(info.hint || '用哔哩哔哩 App 扫码');
+      const key = info.key || '';
+      qrTimer = setInterval(() => { pollQr(key); }, 2000);
+    };
+    const qrRefresh = $('#ps-qr-refresh');
+    if (qrRefresh) qrRefresh.addEventListener('click', startQr);
+    startQr();
+  }
   const loginBtn = $('#ps-login');
   if (loginBtn) loginBtn.addEventListener('click', async () => {
     const cookie = String($('#ps-cookie').value || '').trim();

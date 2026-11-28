@@ -92,6 +92,51 @@ int hex_value(char c) {
     return -1;
 }
 
+// 从 URL 里取主机名（去掉端口）
+std::string url_host(const std::string& url) {
+    size_t s = url.find("://");
+    if (s == std::string::npos) return {};
+    s += 3;
+    size_t e = url.find('/', s);
+    if (e == std::string::npos) e = url.size();
+    std::string host = url.substr(s, e - s);
+    const size_t at = host.rfind('@');       // 忽略 userinfo
+    if (at != std::string::npos) host = host.substr(at + 1);
+    if (!host.empty() && host.front() == '[') {   // [::1]:8765
+        const size_t close = host.find(']');
+        if (close != std::string::npos) host = host.substr(1, close - 1);
+        return host;
+    }
+    const size_t colon = host.rfind(':');
+    if (colon != std::string::npos) host = host.substr(0, colon);
+    return host;
+}
+
+// 内网 / 回环地址（代理类接口的 SSRF 防护）
+bool is_private_host(const std::string& host) {
+    if (host.empty()) return true;
+    const std::string h = lower_ascii(host);
+    if (h == "localhost" || h == "::1" || h == "[::1]" || h.rfind("127.", 0) == 0 ||
+        h.rfind("10.", 0) == 0 || h.rfind("192.168.", 0) == 0 || h.rfind("169.254.", 0) == 0 ||
+        h.rfind("0.", 0) == 0) {
+        return true;
+    }
+    if (h.rfind("172.", 0) == 0) {
+        const std::string sub = h.substr(4);
+        const size_t d = sub.find('.');
+        if (d != std::string::npos) {
+            bool ok = true;
+            int v = 0;
+            for (char c : sub.substr(0, d)) {
+                if (c < '0' || c > '9') { ok = false; break; }
+                v = v * 10 + (c - '0');
+            }
+            if (ok && v >= 16 && v <= 31) return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------- 解析
@@ -1198,6 +1243,38 @@ bool HttpServer::poll_once(int timeout_ms) {
                 return true;
             }
 
+            // GET /music/img?u=<encoded url>：远程封面同源代理。
+            // 安卓 WebView 里 CDN 封面偶发整片加载不出来（防盗链 / 明文 HTTP 被拦 / UA 被拒），
+            // 前端直连失败后改走这里：服务端带正常 UA 取图并按魔数回正确的 Content-Type。
+            if (request.method == "GET" && request.path == "/music/img") {
+                const std::string remote = request.query_value("u");
+                if (remote.empty() || !is_remote_url(remote) || is_private_host(url_host(remote))) {
+                    send_response(HttpResponse::json(
+                        ApiResponse::failure(ErrorCode::InvalidMetadata, "图片地址非法").to_json(), 400));
+                    close_socket(client);
+                    ++impl_->served;
+                    return true;
+                }
+                std::string bytes;
+                std::string mime;
+                std::string error;
+                if (impl_->dispatcher->fetch_remote_image(remote, &bytes, &mime, &error)) {
+                    HttpResponse resp;
+                    resp.status = 200;
+                    resp.reason = http_reason_phrase(200);
+                    resp.set_header("Content-Type", mime);
+                    resp.set_header("Cache-Control", "public, max-age=86400");
+                    resp.set_header("Access-Control-Allow-Origin", "*");
+                    resp.body = std::move(bytes);
+                    send_response(resp);
+                } else {
+                    send_response(HttpResponse::json(
+                        ApiResponse::failure(ErrorCode::RequestFailed, "图片代理失败: " + error).to_json(), 502));
+                }
+                close_socket(client);
+                ++impl_->served;
+                return true;
+            }
             // GET /music/cover/{covers/<hash>.<ext>}：发送本地封面（曲库条目的海报）
             if (request.method == "GET" && request.path.rfind("/music/cover/", 0) == 0) {
                 const std::string name = request.path.substr(std::strlen("/music/cover/"));
@@ -1244,12 +1321,14 @@ bool HttpServer::poll_once(int timeout_ms) {
             const auto request_started = std::chrono::steady_clock::now();
             // 原始字节上传（音频 / .rdl 歌单 / .rdm 音频包 / 皮肤备份）：跳过 JSON 解析，直接交给导入分流
             const bool is_share_import = (request.method == "POST" && request.path == "/music/share/import");
+            // 用户数据备份（.rdmbak）原始字节导入：?dry_run=1 只解析清单
+            const bool is_backup_import = (request.method == "POST" && request.path == "/music/backup/import");
             const bool is_skin_backup = (request.method == "POST" && request.path == "/music/skin/backup");
             // 动态壁纸上传：POST /music/wallpaper?filename=xxx.mp4，body 是原始字节
             const bool is_wallpaper_upload = (request.method == "POST" && request.path == "/music/wallpaper");
             const bool is_upload =
                 (request.method == "POST" && request.path == "/music/import/upload") || is_share_import ||
-                is_skin_backup || is_wallpaper_upload;
+                is_backup_import || is_skin_backup || is_wallpaper_upload;
             const size_t max_body = is_upload ? kMaxRequestBodyBytes : (8u * 1024u * 1024u);
             if (request.content_length > max_body) {
                 send_response(HttpResponse::text("请求体过大", 413));
@@ -1268,6 +1347,10 @@ bool HttpServer::poll_once(int timeout_ms) {
                         uploaded = impl_->dispatcher->wallpaper_upload(filename, request.body);
                     } else if (is_share_import) {
                         uploaded = impl_->dispatcher->share_import(filename, request.body, password);
+                    } else if (is_backup_import) {
+                        const std::string dry = request.query_value("dry_run", "");
+                        const bool dry_run = dry == "1" || dry == "true" || dry == "yes";
+                        uploaded = impl_->dispatcher->backup_import(filename, request.body, dry_run);
                     } else {
                         uploaded = impl_->dispatcher->import_upload(filename, request.body);
                     }

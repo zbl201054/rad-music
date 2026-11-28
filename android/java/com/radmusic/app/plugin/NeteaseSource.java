@@ -5,18 +5,18 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.IOException;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.util.HashMap;
 import java.util.Map;
 
 /**
- * 网易云音乐音源（Java 版，只做公开接口）。
+ * 网易云音乐音源（Java 版）。
  *
- * 与桌面端 Python 插件的差别：
- *   · 不实现登录 / 加密 API（weapi、eapi 需要 RSA 与 AES，且要带 Cookie），
- *     所以最高只到 128K「标准」音质，VIP / 无损曲目拿不到地址；
- *   · 其余 op 的字段与 plugins/netease/main.py 保持一致。
+ * 播放地址走明文接口 /api/song/enhance/player/url/v1（与桌面端 Python 插件一致）：
+ * 该接口只认 Cookie 里的 MUSIC_U，不需要 weapi / eapi 的 RSA + AES 加密，
+ * 但登录后能返回会员 / 付费曲目的真实地址，也能给出真实编码与码率。
+ * 旧实现用的 /song/media/outer/url 外链完全不看 Cookie，付费曲目只会 302 到
+ * 一段 HTML 错误页 —— <audio> 拿到非音频内容就报 "no supported sources"。
+ * 其余 op 的字段与 plugins/netease/main.py 保持一致。
  */
 final class NeteaseSource implements Source {
 
@@ -34,6 +34,12 @@ final class NeteaseSource implements Source {
     NeteaseSource(int port, java.io.File cookieFile) {
         this.port = port;
         this.cookieFile = cookieFile;
+    }
+
+    /** 丢掉内存里的 Cookie，下次用到时重新读文件（导入备份 / 切换账号后用） */
+    public void reloadCookie() {
+        cookie = "";
+        cookieLoaded = false;
     }
 
     private String cookie() {
@@ -285,68 +291,160 @@ final class NeteaseSource implements Source {
 
     // ------------------------------------------------------------ 播放地址
 
+    /** 音质档位（低 → 高）。宿主传进来的可能是归一化 level 或历史码率，先映射再挑档。 */
+    private static final String[] QUALITY_LEVELS = {"standard", "higher", "exhigh", "lossless", "hires"};
+
+    /** 一档真正可用的音频：解析出来的 CDN 地址 + 实际编码 / 码率 */
+    private static final class Media {
+        final String url;
+        final String type;
+        final long bitrate;
+        final long sampleRate;
+        final long size;
+
+        Media(String url, String type, long bitrate, long sampleRate, long size) {
+            this.url = url == null ? "" : url;
+            this.type = type == null ? "" : type;
+            this.bitrate = bitrate;
+            this.sampleRate = sampleRate;
+            this.size = size;
+        }
+    }
+
     private JSONObject getUrl(JSONObject params) throws PluginError, JSONException {
         String id = idOf(params);
-        // 官方外链会 302 到 CDN；先把最终地址解出来，再由插件代理（避免 Referer / 防盗链问题）
-        String outer = API + "/song/media/outer/url?id=" + BiliSource.encode(id) + ".mp3";
-        String resolved = resolve(outer);
-        if (resolved == null || resolved.isEmpty()) {
-            throw new PluginError(1021, "网易云没有返回可用的播放地址（可能是 VIP / 版权受限曲目）");
+        String requested = levelOf(params.optString("quality", params.optString("quality_id", "")));
+        String lastNote = "";
+
+        // 带 Cookie 的 v1 接口是唯一能拿到会员 / 付费曲目的路径。按「请求档位 → 逐级降级 →
+        // 再向上兜底」逐档尝试：单档返回空（没有该档权限）就继续，别把 null 当成失败。
+        for (String level : levelOrder(requested)) {
+            Media media;
+            try {
+                media = mediaUrl(id, level);
+            } catch (PluginError error) {
+                lastNote = error.getMessage();
+                continue;
+            }
+            if (media == null || media.url.isEmpty()) continue;
+            return playableJson(media);
         }
-        String proxied = "http://127.0.0.1:" + port + "/media?u=" + BiliSource.base64Url(resolved) + "&k=audio";
+
+        // 一档都没拿到：把原因说清楚。旧实现这时会把外链拼出来的 HTML 当音频交给前端，
+        // 结果只剩一句英文的 "The element has no supported sources"，完全看不出是权限问题。
+        String stored = cookie();
+        boolean loggedIn = stored != null && stored.indexOf("MUSIC_U=") >= 0;
+        if (!loggedIn) {
+            throw new PluginError(1021, (lastNote.isEmpty() ? "网易云没有返回可播放地址" : lastNote)
+                    + "；当前未配置网易云 Cookie，会员 / 付费曲目需要先登录");
+        }
+        throw new PluginError(1021, lastNote.isEmpty()
+                ? "网易云没有返回可播放地址（可能是数字专辑 / 版权受限 / 会员已过期）"
+                : lastNote);
+    }
+
+    /** 把宿主传来的音质标识映射成网易云的 level；空串表示「没指定，按标准档起步」 */
+    private static String levelOf(String raw) {
+        String text = raw == null ? "" : raw.trim().toLowerCase();
+        switch (text) {
+            case "hires":
+            case "hi-res":
+            case "jymaster":
+            case "sky":
+                return "hires";
+            case "lossless":
+            case "flac":
+                return "lossless";
+            case "exhigh":
+            case "high":
+            case "320":
+            case "320000":
+                return "exhigh";
+            case "higher":
+            case "medium":
+            case "192":
+            case "192000":
+                return "higher";
+            case "standard":
+            case "low":
+            case "128":
+            case "128000":
+                return "standard";
+            default:
+                return "";
+        }
+    }
+
+    /** 尝试顺序：请求档位 → 逐级降级 → 再向上兜底（权限信息可能过期，高一点的档反而有货） */
+    private static java.util.List<String> levelOrder(String requested) {
+        int start = 0;
+        for (int i = 0; i < QUALITY_LEVELS.length; i++) {
+            if (QUALITY_LEVELS[i].equals(requested)) { start = i; break; }
+        }
+        java.util.List<String> order = new java.util.ArrayList<String>();
+        for (int i = start; i >= 0; i--) order.add(QUALITY_LEVELS[i]);
+        for (int i = start + 1; i < QUALITY_LEVELS.length; i++) order.add(QUALITY_LEVELS[i]);
+        return order;
+    }
+
+    /** v1 接口取某一档的播放地址；url 为空表示当前账号没有这一档的权限 */
+    private Media mediaUrl(String id, String level) throws PluginError {
+        Map<String, String> query = new HashMap<>();
+        query.put("ids", "[" + id + "]");
+        query.put("level", level);
+        query.put("encodeType", ("lossless".equals(level) || "hires".equals(level)) ? "flac" : "mp3");
+        JSONObject payload = get("/api/song/enhance/player/url/v1", query);
+        JSONArray data = payload.optJSONArray("data");
+        JSONObject entry = (data == null || data.length() == 0) ? null : data.optJSONObject(0);
+        if (entry == null) return null;
+        String url = entry.optString("url", "");
+        if (url.isEmpty()) return null;
+        return new Media(url, entry.optString("type", ""), entry.optLong("br", 0),
+                entry.optLong("sr", 0), entry.optLong("size", 0));
+    }
+
+    /** 交给前端的播放结构：地址统一指向插件自己的 /media（带 Referer，避免 CDN 防盗链） */
+    private JSONObject playableJson(Media media) throws JSONException {
+        String proxied = "http://127.0.0.1:" + port + "/media?u="
+                + BiliSource.base64Url(media.url) + "&k=audio";
+        String quality = qualityOf(media);
         JSONObject out = new JSONObject();
-        try {
-            out.put("url", proxied);
-            out.put("location", proxied);
-            out.put("quality", qualityJson("standard"));
-            out.put("quality_id", "standard");
-            out.put("mime", "audio/mpeg");
-            out.put("codec", "mp3");
-            out.put("audio_only", true);
-            out.put("note", "Java 版插件未接入登录，仅标准音质");
-        } catch (Exception ignored) {
-            // 忽略
-        }
+        out.put("url", proxied);
+        out.put("location", proxied);
+        out.put("quality", qualityJson(quality));
+        out.put("quality_id", quality);
+        out.put("mime", "flac".equalsIgnoreCase(media.type) ? "audio/flac" : "audio/mpeg");
+        out.put("codec", media.type.isEmpty() ? "mp3" : media.type);
+        out.put("bitrate", media.bitrate);
+        out.put("sample_rate", media.sampleRate);
+        out.put("size", media.size);
+        out.put("audio_only", true);
         return out;
     }
 
-    /** 跟随一次重定向拿最终地址；不下载内容 */
-    private String resolve(String url) {
-        HttpURLConnection conn = null;
-        try {
-            conn = (HttpURLConnection) new URL(url).openConnection();
-            conn.setInstanceFollowRedirects(false);
-            conn.setConnectTimeout(Http.TIMEOUT);
-            conn.setReadTimeout(Http.TIMEOUT);
-            conn.setRequestMethod("GET");
-            for (Map.Entry<String, String> entry : headers().entrySet()) {
-                conn.setRequestProperty(entry.getKey(), entry.getValue());
-            }
-            final int code = conn.getResponseCode();
-            if (code >= 300 && code < 400) {
-                String location = conn.getHeaderField("Location");
-                if (location != null && location.startsWith("http")) return location;
-            }
-            if (code == 200) return url;
-            return "";
-        } catch (IOException e) {
-            return "";
-        } finally {
-            if (conn != null) conn.disconnect();
+    /** 按返回的真实编码 / 码率 / 采样率判定音质，不按请求档位谎报 */
+    private static String qualityOf(Media media) {
+        String type = media.type.toLowerCase();
+        if (type.startsWith("flac") || type.startsWith("alac") || type.startsWith("wav")
+                || type.startsWith("ape")) {
+            return media.sampleRate >= 96000 ? "hires" : "lossless";
         }
+        if (media.bitrate >= 256000) return "exhigh";
+        if (media.bitrate >= 160000) return "higher";
+        return "standard";
     }
 
     private JSONObject getQualities(JSONObject params) throws PluginError, JSONException {
         JSONObject out = new JSONObject();
         JSONArray all = new JSONArray();
-        all.put(qualityJson("standard"));
+        for (String level : QUALITY_LEVELS) all.put(qualityJson(level));
         try {
             out.put("id", idOf(params));
             out.put("platform", "netease");
             out.put("qualities", all);
             out.put("available_qualities", all);
             out.put("available", true);
-            out.put("max_quality", "standard");
+            out.put("max_quality", "hires");
         } catch (Exception ignored) {
             // 忽略
         }
@@ -474,8 +572,22 @@ final class NeteaseSource implements Source {
             out.put("vip_label", "未登录");
             out.put("note", e.getMessage());
         }
-        out.put("cookie_configured", !cookie().isEmpty());
+        String stored = cookie();
+        out.put("cookie_configured", !stored.isEmpty());
+        // 宿主设置面板读的是 cookie_present / cookie_masked（与 Python 插件字段对齐）
+        out.put("cookie_present", !stored.isEmpty());
+        out.put("cookie_masked", maskCookie(stored));
         return out;
+    }
+
+    /** 脱敏：只留 MUSIC_U 前 6 位（与 Python 插件 mask_cookie 对齐） */
+    private static String maskCookie(String text) {
+        String source = text == null ? "" : text;
+        java.util.regex.Matcher matcher = java.util.regex.Pattern
+                .compile("MUSIC_U=([^;]+)").matcher(source);
+        if (!matcher.find()) return "(未配置)";
+        String value = matcher.group(1);
+        return "MUSIC_U=" + value.substring(0, Math.min(6, value.length())) + "…";
     }
 
     private JSONObject loginCookie(JSONObject params) throws JSONException, PluginError {
@@ -500,6 +612,7 @@ final class NeteaseSource implements Source {
         out.put("platform", "netease");
         out.put("logged_in", false);
         out.put("cookie_configured", false);
+        out.put("cookie_present", false);
         return out;
     }
 
@@ -909,10 +1022,34 @@ final class NeteaseSource implements Source {
 
     private static JSONObject qualityJson(String id) throws JSONException {
         JSONObject spec = new JSONObject();
+        String codec = "mp3";
+        String label = "标准";
+        String level = "low";
+        int bitrate = 128;
+        int sampleRate = 44100;
+        boolean lossless = false;
+        switch (id == null ? "" : id) {
+            case "hires":
+                label = "Hi-Res"; level = "hires"; codec = "flac"; lossless = true;
+                bitrate = 1500; sampleRate = 96000;
+                break;
+            case "lossless":
+                label = "无损"; level = "lossless"; codec = "flac"; lossless = true;
+                bitrate = 999;
+                break;
+            case "exhigh":
+                label = "极高"; level = "high"; bitrate = 320;
+                break;
+            case "higher":
+                label = "较高"; level = "medium"; bitrate = 192;
+                break;
+            default:
+                break;
+        }
         try {
-            spec.put("id", id).put("quality_id", id).put("label", "标准").put("level", "low")
-                .put("codec", "mp3").put("lossless", false).put("bitrate", 128)
-                .put("sample_rate", 44100).put("channels", 2);
+            spec.put("id", id).put("quality_id", id).put("label", label).put("level", level)
+                .put("codec", codec).put("lossless", lossless).put("bitrate", bitrate)
+                .put("sample_rate", sampleRate).put("channels", 2);
         } catch (Exception ignored) {
             // 忽略
         }

@@ -240,6 +240,8 @@ api/build/radmusic_server --demo --root api/radmusic-data --web web
 | 检查更新 | `GET /music/update`、`POST /music/update/{check\|select\|download\|apply}` | 从 GitHub 或 Gitee 拉取版本信息与发布历史、按频道（`release`/`dev`/`canary`）比对版本、**指定任意版本安装（可降级回退）**、分片下载本平台安装包、解压覆盖并重启（需 `confirm: "UPDATE"`）；下载支持多线程（`threads` 1–16）；返回里的 `mode` 说明由谁执行更新（`self` 服务端自更新 / `external` 壳程序负责 / `manual` 只能手动下载）；详见 [`api/Readme.md` 2.20](api/Readme.md) |
 | 多语言 | `GET /music/langs`、`GET /music/langs/content?id=`、`POST /music/langs/import`、`POST /music/langs/remove` | 列出 / 读取 / 导入 / 删除数据目录 `langs/` 下的 `.rlan` 语言包（内置包是 `web/langs/` 静态文件，同名时以导入的为准）；导入 body 为 `{filename, pack}`，`pack` 就是 `.rlan` 的 JSON 内容 |
 | 分享 / 导出 | `GET /music/share/playlist`、`POST /music/share/export`、`POST /music/share/import`、`GET /music/share/download` | 歌单分享（`.rdl`，JSON）与曲库导出（常规音频文件 / `.rdm` 音频包，zip 封装 `base.json` + 音频 + 封面），并支持这两种文件的导入；详见 [`api/Readme.md` 2.22](api/Readme.md) |
+| 用户数据备份 | `POST /music/backup/export`、`POST /music/backup/import` | 可选类别（`parts`: `library` 曲库信息+封面 / `playlists` 歌单与专辑 / `cookies` 登录态 / `settings` 设置）打包成 `.rdmbak`；导入是合并（去重、同名跳过、只补缺失），`?dry_run=1` 只预览清单；下载复用 `GET /music/share/download?name=` |
+| 图片代理 | `GET /music/img?u=<encoded url>` | 远程封面同源代理：带正常 UA 取图、按魔数回 `Content-Type`、`Cache-Control` 一天；拒绝回环 / 内网地址，单张上限 12 MiB（前端直连封面失败时兜底） |
 
 示例：
 
@@ -440,6 +442,30 @@ build/radmusic_tests -v           # 列出每个用例名（Windows 为 radmusic
 本项目采用 **MIT 许可证**。你可以在遵守许可证条款的前提下自由使用、修改、分发本软件。许可证全文见仓库根目录的 [`LICENSE`](LICENSE) 文件。
 
 ## 更新日志
+
+### v0.17.1（`release` 频道 / 正式版）
+
+这一版两件事：**新增「备份与迁移」和安卓端 B 站扫码登录**，再把用户实际踩到的几个坑修完（桌面端更新装不上还反复重启、安卓封面空白、竖屏壁纸黑边、均衡器面板 404、网易云付费曲目报「不支持」、B 站默认播最低码率、安卓播放被音频焦点误暂停）。
+
+- **新增「导入 / 导出用户数据」**（设置 → 数据 → 备份与迁移）：一个 `.rdmbak`（zip）装下可选的四类数据——**曲库信息**（曲目元数据 + 封面，不含音频）、**歌单与专辑**、**Cookie 登录态**、**应用设置**。导入是**合并**：曲目按 sha / (song,quality) 去重、同名歌单跳过、封面只补缺失、设置按字段合并，不会冲掉目标设备上的数据；导入前先 `dry_run` 预览「包里有什么」。安卓的 Cookie 原本存在壳的私有目录、服务端看不到，这一版把落点移进数据根 `plugin-cookies/`（旧目录首次启动自动迁移），导入后由 `RadMusicNative.reloadCookies()` 让 Java 插件立刻重读。接口：`POST /music/backup/export`、`POST /music/backup/import`（`?dry_run=1` 预览），音频迁移仍用「导出音频包 `.rdm`」。
+- **安卓端 B 站扫码登录**：插件新增 `login_qr_start` / `login_qr_check` 两个能力，设置 → 插件 → 哔哩哔哩点「扫码登录」直接出二维码（内嵌零依赖 QR 编码器），手机 B 站 App 扫一下就把 Cookie 落到壳里，不用再手抄 `SESSDATA`；扫不动时下方仍保留 Cookie 表单。插件设置面板统一读 `cookie_present` / `cookie_masked`，与 Python 插件字段对齐。
+- **B 站音轨选择**：以前直接取 `dash.audio[0]`，实测第一个常是 64K 档，会员用户也一直在听最低码率。现在没指定音质时挑**码率最高的常规音轨**，Hi-Res / 杜比（`dash.flac` / `dash.dolby`，多数 WebView 解不了 `ec-3` / `flac`）只在你明确要求时才选。
+- **网易云「The element has no supported sources」**：旧实现拿不到播放地址时会把外链拼出来的 HTML 当音频交给前端，页面只剩一句英文报错，完全看不出是权限问题。现在带 Cookie 走 v1 接口，按「请求档位 → 逐级降级 → 再向上兜底」逐档尝试（`hires`/`lossless`/`exhigh`/`higher`/`standard` 全档位映射），一档都没拿到就把原因说清楚。
+- **安卓播放被音频焦点互抢而自动暂停**：来电、通知音、其它 App 抢焦点后本机一直以为「仍持有焦点」，回来就停在暂停态。现在按 `AUDIOFOCUS_LOSS(_TRANSIENT)` 的实际状态重新申请并在获得焦点时恢复播放。
+- **桌面端「点了安装更新却装不上、还会反复自动重启」**（真实事故）：下载更新包时文件名被固定拼成 `.zip`，`*-desktop-setup.exe` 下载后变成 `radmusic-vX-win64.zip`；`Start-Process` 只会把这个后缀交给系统「用压缩软件打开」，拿不到退出码，于是每次都判安装失败、保留 `apply.pending`，外壳看到标记就跟着退出 → 下次启动又续装同一个坏包，形成「启动 10 秒自动退出」的循环。现在：
+  - 下载落盘沿用发布资源的**真实文件名**（安装包保持 `.exe`，归档保持 `.zip` / `.tar.gz`），非法字符替换成 `-`；
+  - `apply_windows_installer()` 执行前校验必须是 `.exe`，不是就直接报「请重新下载」，不再盲跑；
+  - 安装脚本对 `Start-Process` 的返回值判空（拿不到进程对象 = 没跑起来），退出码先落 `apply.last_result` 再决定是否删标记；
+  - 启动续装时若标记里的「安装包」不是 `.exe`（旧版本留下的坏标记），直接清标记并提示重新下载，**不会再陷入无限重启**。
+- **安卓端歌曲封面空白**：三层兜底。
+  - `coverUrl()` 把网易云等 CDN 的 `http://` 封面统一升级成 `https://`（个别 ROM 的 WebView 会拦明文资源）；
+  - 新增同源图片代理 `GET /music/img?u=`：服务端带正常 UA 取图、按魔数回正确的 `Content-Type`（并拒绝回环/内网地址、限制 12 MiB）；前端 `<img>` 直连失败时自动换代理重试一次，两次都失败才退回音符占位——以前是第一次失败就 `this.remove()`，一次网络抖动就让整行封面永久消失；
+  - 安卓通知 / 锁屏 / 超级岛的大图改走 `fetchArtwork()`：带浏览器 UA 与 B 站 / 网易云 Referer、支持 `data:` 封面，直连失败再走本机 `/music/img` 代理。
+- **竖屏壁纸「没铺满、dock 下面一条黑条」**：底部那条用来盖住滚动内容的实色/毛玻璃遮罩（`body::after`，高度 = 安全区 + tab bar + 播放栏，z-index 35）把屏幕最下方整片盖成了深色。现在 `html[data-bgimg="1"]` 时整层隐藏，壁纸一直铺到屏幕边缘，两块悬浮卡真正「浮」在壁纸上；没有壁纸时遮罩照旧生效（`.view` 的底部内边距比它更高，内容不会漏出来）。
+- **调音插件（均衡器）在安卓上打不开面板**：插件目录只按**进程工作目录**解析，而桌面壳会把工作目录切到数据目录，那里往往残留一份「只有 `plugin.json`、没有 `panel.html`」的旧插件副本——插件列表里有「均衡器音效」，点「打开面板」却是 404。现在相对目录同时以**可执行文件所在目录**为基准解析并去重，面板文件缺失时退回同目录的 `panel.html` / `index.html`；安卓端同步插件清单时除了比对版本戳，还会核对目录树是否与 assets 一一对应，缺文件就强制重解压（旧版本只写了清单、戳却落下了）。均衡器面板补了窄屏布局（≤560 px 时 5 列两行），弹窗高度改成 `min(560px, 70vh)`，手机上不再挤出屏幕。
+- **版本号**：回落值统一为 `0.17.1`（`version.hpp` / `Makefile`；发布流水线仍以 tag 为准）。
+
+> 本版走 `release`（正式版）频道，应用内「设置 → 版本」保持默认即可收到；Gitee 镜像同步发同一批包。本发版不含用户曲库与 cookie。
 
 ### v0.16.0-canary（`canary` 频道 / prerelease）
 

@@ -55,6 +55,43 @@ std::string now_iso8601() {
     return buffer;
 }
 
+std::string lower_ascii_ascii(std::string text) {
+    for (char& ch : text) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    return text;
+}
+
+bool ends_with_ci(const std::string& text, std::string_view suffix) {
+    if (text.size() < suffix.size()) return false;
+    const std::string tail = lower_ascii_ascii(text.substr(text.size() - suffix.size()));
+    std::string want(suffix);
+    want = lower_ascii_ascii(want);
+    return tail == want;
+}
+
+// 落盘文件名必须保留发布资源的真实扩展名：
+//   *-win64-desktop-setup.exe → .exe（Windows 才肯把它当程序执行）
+//   *-win64.zip / *.tar.gz    → 原样
+// 以前统一拼成 ".zip"，安装包被改名成 zip 后再交给 Start-Process，只会被系统
+// 「用压缩软件打开」，拿不到退出码 —— 于是每次都被判成安装失败并无限续装。
+std::string download_file_name_internal(const std::string& asset_name, const std::string& tag,
+                                       const std::string& slug) {
+    std::string name = asset_name;
+    // 只保留文件名本身：去掉路径分隔符与 Windows 非法字符
+    for (char& ch : name) {
+        const bool bad = ch == '/' || ch == '\\' || ch == ':' || ch == '*' || ch == '?' || ch == '"' ||
+                         ch == '<' || ch == '>' || ch == '|' || static_cast<unsigned char>(ch) < 0x20;
+        if (bad) ch = '-';
+    }
+    if (!name.empty() && (ends_with_ci(name, ".exe") || ends_with_ci(name, ".zip") ||
+                          ends_with_ci(name, ".tar.gz") || ends_with_ci(name, ".apk"))) {
+        return name;
+    }
+    const std::string suffix = ends_with_ci(name, ".tar.gz") ? ".tar.gz" : ".zip";
+    return "radmusic-" + (tag.empty() ? std::string("latest") : tag) + "-" + slug + suffix;
+}
+
 const char* executable_name() {
 #if defined(_WIN32)
     return "radmusic_server.exe";
@@ -402,10 +439,14 @@ std::string windows_installer_script(unsigned long wait_pid, const std::string& 
               "/CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /DIR=\"' + $target + '\" /LOG=\"' + "
               "(Join-Path $updates 'installer.log') + '\"'\n"
            << "Log \"run setup $setupArgs\"\n"
+           // Start-Process 对「不是可执行文件」的路径只会交给 shell 关联去打开（返回 $null），
+           // 以前 $proc.ExitCode 取到空值、被判成失败后无限续装。这里显式判空并把退出码落盘。
            << "$proc = Start-Process -FilePath $setup -ArgumentList $setupArgs -Wait -PassThru\n"
-           << "Log \"installer exit=$($proc.ExitCode)\"\n"
-           << "Result $proc.ExitCode\n"
-           << "if ($proc.ExitCode -ne 0) { Log 'installer failed (marker kept, retry on next start)'; exit 1 }\n"
+           << "if ($null -eq $proc) { Log 'installer did not start (not an executable?)'; Result -3; exit 1 }\n"
+           << "$code = [int]$proc.ExitCode\n"
+           << "Log \"installer exit=$code\"\n"
+           << "Result $code\n"
+           << "if ($code -ne 0) { Log 'installer failed (marker kept, retry on next start)'; exit 1 }\n"
            << "Remove-Item $marker -Force\n"
            << "Log 'done'\n"
            << "Remove-Item $MyInvocation.MyCommand.Path -Force\n";
@@ -415,6 +456,12 @@ std::string windows_installer_script(unsigned long wait_pid, const std::string& 
 #endif  // _WIN32
 
 }  // namespace
+
+std::string update_download_file_name(const std::string& asset_name, const std::string& tag,
+                                      const std::string& slug) {
+    return download_file_name_internal(asset_name, tag, slug);
+}
+
 // ---------------------------------------------------------------- 版本比较
 
 bool parse_version(const char* text, int out[3]) {
@@ -708,11 +755,8 @@ Status UpdateService::begin_download(int threads) {
     if (install_dir_.empty()) return Status(ErrorCode::RequestFailed, "未注入安装目录，无法准备更新");
     if (threads > 0) set_threads(threads);
 
-    const std::string suffix = asset_.name.size() > 7 &&
-                                       asset_.name.compare(asset_.name.size() - 7, 7, ".tar.gz") == 0
-                                   ? ".tar.gz"
-                                   : ".zip";
-    archive_path_ = updates_dir_ / ("radmusic-" + (tag_.empty() ? latest_ : tag_) + "-" + slug_ + suffix);
+    // 落盘名沿用发布资源的真实文件名（关键：安装包必须保持 .exe，否则没法执行）
+    archive_path_ = updates_dir_ / update_download_file_name(asset_.name, tag_.empty() ? latest_ : tag_, slug_);
 
     if (file_exists(archive_path_) && asset_.size > 0 && file_size_or_zero(archive_path_) == asset_.size) {
         received_ = asset_.size;
@@ -1419,6 +1463,13 @@ Status UpdateService::apply_windows_installer() {
     if (install_dir_.empty()) {
         return Status(ErrorCode::RequestFailed, "未注入安装目录");
     }
+    // 必须是真正的安装程序：Start-Process 对 .zip/.tar.gz 只会交给系统关联打开，
+    // 既装不上也拿不到退出码（旧版本把安装包存成了 .zip，正是升级失败的主因）。
+    const std::string installer_path = path_to_utf8(archive_path_);
+    if (!ends_with_ci(installer_path, ".exe")) {
+        return Status(ErrorCode::RequestFailed,
+                      "更新包不是安装程序（" + installer_path + "），请重新「检查更新 → 下载」");
+    }
     // 1. 写安装脚本：等本进程退出 → 静默跑安装包（安装程序负责替换整个目录并重新拉起程序）
     const std::filesystem::path script = updates_dir_ / "apply_update.ps1";
     const std::string content = windows_installer_script(static_cast<unsigned long>(GetCurrentProcessId()),
@@ -1552,6 +1603,19 @@ void UpdateService::arm_resume_if_needed() {
     if (attempts < 0) return;   // 没有未完成的安装
     const bool installer_mode = mode == "installer";
     std::error_code ec;
+
+    // 标记里记的「安装包」不是 .exe：旧版本把 setup.exe 存成了 .zip，续装只会无限失败。
+    // 直接清掉标记并提示重新下载，别让用户卡在「每次启动都自动退出」的循环里。
+    if (installer_mode && !ends_with_ci(installer, ".exe")) {
+        clear_apply_marker(updates_dir_);
+        clear_apply_result(updates_dir_);
+        apply_pending_ = false;
+        apply_hint_ = "上次记录的更新包不是安装程序（" + installer +
+                      "），已取消自动续装。请重新「检查更新 → 下载」；这一版会按发布资源的真实"
+                      "扩展名保存安装包（.exe），不会再出现这个问题。";
+        RM_LOG_WARN("update", apply_hint_);
+        return;
+    }
 
     // 安装包形态且上次安装程序非正常退出（退出码非 0）——最常见的原因是安全软件把未签名的
     // setup 拦了（本机 360 会直接让安装程序 exit 4，连临时目录都建不出来）。

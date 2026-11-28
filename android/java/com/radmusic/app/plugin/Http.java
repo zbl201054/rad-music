@@ -127,6 +127,45 @@ final class Http {
         }
     }
 
+    /** 带响应头的请求结果：扫码登录要从 Set-Cookie 里捞 SESSDATA */
+    static final class Raw {
+        final int code;
+        final String body;
+        final Map<String, java.util.List<String>> headers;
+
+        Raw(int code, String body, Map<String, java.util.List<String>> headers) {
+            this.code = code;
+            this.body = body;
+            this.headers = headers;
+        }
+    }
+
+    /**
+     * GET 并保留响应头，不自动跟随重定向 —— 登录回跳的 Set-Cookie 挂在 3xx 上，
+     * 跟随之后反而拿不到。HTTP 错误码不抛异常，交给调用方判断。
+     */
+    static Raw getRaw(String url, Map<String, String> headers) throws IOException {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setConnectTimeout(TIMEOUT);
+            conn.setReadTimeout(TIMEOUT);
+            conn.setRequestMethod("GET");
+            conn.setInstanceFollowRedirects(false);
+            if (headers != null) {
+                for (Map.Entry<String, String> entry : headers.entrySet()) {
+                    conn.setRequestProperty(entry.getKey(), entry.getValue());
+                }
+            }
+            final int code = conn.getResponseCode();
+            final InputStream stream = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            final String body = stream == null ? "" : readAll(stream);
+            return new Raw(code, body, conn.getHeaderFields());
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
     /**
      * 把上游媒体流原样转发到客户端（音频播放用）。
      * bilibili 的音频 CDN 校验 Referer，必须由插件代转，不能让 WebView 直连。

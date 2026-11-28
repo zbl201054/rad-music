@@ -250,7 +250,11 @@ final class LocalServer {
         File stamp = new File(target, ".manifests_version");
         try {
             String wanted = assetDirDigest(app.getAssets(), "plugins");
-            if (wanted != null && wanted.equals(readFileText(stamp))) {
+            // 版本戳只能说明「APK 里的清单没变」，不能说明「上次同步是完整的」：
+            // 旧版本只写 plugin.json、不写 panel.html，戳却照样落下了。这里再核对一遍
+            // 目录树是否与 assets 一一对应，缺文件就强制重解压（否则「调音插件」永远打不开面板）。
+            if (wanted != null && wanted.equals(readFileText(stamp))
+                    && assetTreePresent(app.getAssets(), "plugins", target)) {
                 return;
             }
             copyAssetDir(app.getAssets(), "plugins", target);
@@ -260,6 +264,17 @@ final class LocalServer {
         } catch (IOException e) {
             Log.w(TAG, "插件清单同步失败: " + e.getMessage());
         }
+    }
+
+    /** assets 下这棵目录树在目标目录里是否齐全（目录结构 + 文件名，不比内容） */
+    private static boolean assetTreePresent(AssetManager assets, String path, File target) throws IOException {
+        String[] children = assets.list(path);
+        if (children == null || children.length == 0) return target.isFile();
+        if (!target.isDirectory()) return false;
+        for (String child : children) {
+            if (!assetTreePresent(assets, path + "/" + child, new File(target, child))) return false;
+        }
+        return true;
     }
 
     /** 删掉 assets 里已经不存在的旧插件目录（换了 id / 下线插件时不留下僵尸清单） */

@@ -50,6 +50,17 @@
   .switch input:checked + span:before { transform: translateX(18px); }
   label.lbl { font-size: 13px; }
   .hint { font-size: 11px; color: var(--muted); margin-top: 8px; }
+  /* 手机（安卓壳 / 半屏弹窗里）：10 个频点并排会挤成 20px 一根，
+     改成 5 列两行、加大触控面积，滑块仍可左右拖动调节。 */
+  @media (max-width: 560px) {
+    body { padding: 12px; }
+    canvas { height: 150px; }
+    .bands { grid-template-columns: repeat(5, 1fr); gap: 8px 10px; }
+    .band input[type=range] { height: 6px; }
+    .card { padding: 12px; margin-bottom: 10px; }
+    .row { gap: 8px; }
+    #eq-preamp { width: 96px !important; }
+  }
 </style>
 </head>
 <body>

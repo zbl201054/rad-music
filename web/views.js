@@ -1,7 +1,7 @@
 // Rad Music - 各功能页面视图
 import { api, esc, errText, fmtTime, fmtDuration, fmtBytes, toast, formatDate,
   qualityBadge, qualityLabel, qualityDetail, sortQualities, qualityRank,
-  lyricLinesFromData, coverUrl, isAudioSourcePlugin } from './api.js';
+  lyricLinesFromData, coverUrl, coverProxyUrl, isAudioSourcePlugin } from './api.js';
 import { icon } from './icons.js';
 import {
   state, player, $, $$, openModal, closeModal, confirmDialog, promptDialog,
@@ -19,8 +19,17 @@ import {
 // ---------------------------------------------------------------- 小工具
 // 封面可能是在线 URL、data: URL，或曲库相对路径 covers/<hash>.<ext>；
 // 相对路径必须经 coverUrl() 走宿主 /music/cover/ 路由，否则浏览器直接 404。
+// data-cover-fallback 交给 app.js 的全局 error 捕获：直连失败（防盗链 / 明文被拦 / UA 被拒）
+// 时先换同源代理再试一次，两次都失败才 remove —— 别让一次网络抖动把整行封面永久抹掉。
+function coverImgMarkup(pic, extraAttrs = '') {
+  if (!pic) return '';
+  const proxy = coverProxyUrl(pic);
+  return '<img src="' + esc(coverUrl(pic)) + '" alt="" referrerpolicy="no-referrer"' +
+    (proxy ? ' data-cover-fallback="' + esc(proxy) + '"' : '') + extraAttrs + ' onerror="this.remove()" />';
+}
+
 function coverMarkup(pic, size = 20) {
-  if (pic) return '<img src="' + esc(coverUrl(pic)) + '" alt="" referrerpolicy="no-referrer" onerror="this.remove()" />';
+  if (pic) return coverImgMarkup(pic);
   return icon('music', size);
 }
 
@@ -3567,7 +3576,7 @@ function renderArtistSearchResults(root) {
     const srcChip = plat ? '<span class="src-chip">' + esc(platformName(plat)) + '</span>' : '';
     return '<div class="media-card collection-card" data-artist="' + i + '" tabindex="0" role="button">' +
       '<div class="media-art">' + (pic
-        ? '<img src="' + esc(pic) + '" alt="" referrerpolicy="no-referrer" onerror="this.remove()" />'
+        ? coverImgMarkup(pic)
         : icon('music', 40)) +
         (isBili(plat) && (Number(artist.videos) || 0) ? '<span class="collection-count">' + artist.videos + ' 稿</span>' : '') +
       '</div>' +
@@ -3664,7 +3673,7 @@ export async function renderArtists(root) {
     const pic = entry.pic || '';
     return '<div class="media-card collection-card" data-fav="' + i + '" tabindex="0" role="button">' +
       '<div class="media-art">' + (pic
-        ? '<img src="' + esc(pic) + '" alt="" referrerpolicy="no-referrer" onerror="this.remove()" />'
+        ? coverImgMarkup(pic)
         : icon('music', 40)) + '</div>' +
       '<div class="media-title">' + esc(entry.name || '(未知)') + '</div>' +
       '<div class="media-sub">' + esc(platformName(entry.platform)) + '</div>' +
@@ -3719,7 +3728,7 @@ function renderArtistDetail(root, data, platform, artistId) {
   root.innerHTML =
     '<div class="artist-hero">' +
       '<div class="artist-avatar">' + (pic
-        ? '<img src="' + esc(pic) + '" alt="" referrerpolicy="no-referrer" onerror="this.remove()" />'
+        ? coverImgMarkup(pic)
         : icon('music', 52)) + '</div>' +
       '<div class="artist-hero-text">' +
         '<h2 class="artist-name">' + esc(name) + '</h2>' +
@@ -3886,7 +3895,7 @@ async function renderArtistFavFolders(host, mid) {
   host.innerHTML = '<div class="card-grid folder-grid">' + folders.map((f, i) =>
     '<div class="media-card" data-fav-folder="' + i + '" tabindex="0" role="button">' +
       '<div class="media-art">' + (f.cover
-        ? '<img src="' + esc(f.cover) + '" alt="" referrerpolicy="no-referrer" onerror="this.remove()" />'
+        ? coverImgMarkup(f.cover)
         : icon('folder', 40)) + '</div>' +
       '<div class="media-title">' + esc(f.title || ('收藏夹 ' + (i + 1))) + '</div>' +
       '<div class="media-sub">' + (f.count != null ? f.count + ' 个内容' : '') + '</div>' +

@@ -4,7 +4,7 @@
   "type": "source",
   "platforms": ["bilibili"],
   "api_version": "1",
-  "version": "1.2.1-java",
+  "version": "1.2.3-java",
   "version_range": ">=1.0.0",
   "transport": "http",
   "endpoint": "http://127.0.0.1:8849",
@@ -25,6 +25,8 @@
     "settings",
     "check_login",
     "login_cookie",
+    "login_qr_start",
+    "login_qr_check",
     "logout"
   ],
   "permissions": ["network", "account"],

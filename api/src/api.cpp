@@ -14,11 +14,13 @@
 #include <vector>
 
 #include "radmusic/cache.hpp"
+#include "radmusic/backup.hpp"
 #include "radmusic/collections.hpp"
 #include "radmusic/crypto.hpp"
 #include "radmusic/decrypt.hpp"
 #include "radmusic/download.hpp"
 #include "radmusic/groupkey.hpp"
+#include "radmusic/httpclient.hpp"
 #include "radmusic/identify.hpp"
 #include "radmusic/log.hpp"
 #include "radmusic/merge.hpp"
@@ -272,6 +274,8 @@ ApiResponse ApiDispatcher::handle(const ApiRequest& request_in) {
     if (group == "open-folder" || group == "openfolder" || group == "reveal") return h_open_folder(request);
     // 歌单分享 / 曲库导出导入（v0.13）
     if (group == "share") return h_share(request);
+    // 用户数据备份 / 迁移（书签式导出 + 合并导入）
+    if (group == "backup") return h_backup(request);
     // 皮肤自动备份（.rsk 落盘 / 列表 / 还原 / 删除）
     if (group == "skin") return h_skin(request);
     // 动态壁纸（GIF / MP4）：删除等 JSON 操作；上传与读取在 http 层按原始字节处理
@@ -1524,6 +1528,66 @@ Result<std::string> ApiDispatcher::cover_path_for(std::string_view name) const {
     return Result<std::string>::success(file.u8string());
 }
 
+// 远程封面代理：安卓 WebView / 防盗链 CDN 直连失败时，前端把图片地址交给这里中转。
+// 只取图片（不透明转发任意内容），限制体积，落 cache/tmp 再读回内存 —— 单张封面最大 12 MiB。
+bool ApiDispatcher::fetch_remote_image(const std::string& url, std::string* bytes, std::string* mime,
+                                       std::string* error) {
+    auto fail = [&](const std::string& message) {
+        if (error != nullptr) *error = message;
+        return false;
+    };
+    if (!is_remote_url(url)) return fail("仅支持 http(s) 远程图片");
+    std::error_code ec;
+    std::filesystem::create_directories(paths_.tmp(), ec);
+    const std::filesystem::path tmp = paths_.tmp() / ("img_" + std::to_string(++image_seq_) + ".bin");
+    long long received = 0;
+    long long total = -1;
+    std::string fetch_error;
+    if (!http_fetch_file(url, tmp, &received, &total, &fetch_error)) {
+        std::filesystem::remove(tmp, ec);
+        return fail(fetch_error.empty() ? "图片下载失败" : fetch_error);
+    }
+    constexpr long long kMaxImageBytes = 12 * 1024 * 1024;
+    if (received <= 0 || received > kMaxImageBytes) {
+        std::filesystem::remove(tmp, ec);
+        return fail(received > kMaxImageBytes ? "图片过大（超过 12 MiB）" : "图片内容为空");
+    }
+    std::string data;
+    {
+        std::ifstream in(tmp, std::ios::binary);
+        if (!in) {
+            std::filesystem::remove(tmp, ec);
+            return fail("图片读取失败");
+        }
+        data.resize(static_cast<size_t>(received));
+        in.read(&data[0], static_cast<std::streamsize>(received));
+        data.resize(static_cast<size_t>(in.gcount()));
+    }
+    std::filesystem::remove(tmp, ec);
+    if (data.size() < 16) return fail("图片内容不合法");
+
+    // 按魔数判断类型：CDN 有时回 application/octet-stream，交给浏览器按内容猜会显示不出来
+    const unsigned char* head = reinterpret_cast<const unsigned char*>(data.data());
+    std::string type = "image/jpeg";
+    if (head[0] == 0x89 && head[1] == 'P' && head[2] == 'N' && head[3] == 'G') {
+        type = "image/png";
+    } else if (head[0] == 'G' && head[1] == 'I' && head[2] == 'F') {
+        type = "image/gif";
+    } else if (head[0] == 'B' && head[1] == 'M') {
+        type = "image/bmp";
+    } else if (data.size() > 12 && data.compare(0, 4, "RIFF") == 0 && data.compare(8, 4, "WEBP") == 0) {
+        type = "image/webp";
+    } else if (data.size() > 12 && data.compare(4, 4, "ftyp") == 0 &&
+               (data.compare(8, 4, "avif") == 0 || data.compare(8, 4, "avis") == 0)) {
+        type = "image/avif";
+    } else if (!(head[0] == 0xFF && head[1] == 0xD8)) {
+        return fail("不是可识别的图片格式");
+    }
+    if (bytes != nullptr) *bytes = std::move(data);
+    if (mime != nullptr) *mime = type;
+    return true;
+}
+
 Result<std::string> ApiDispatcher::plugin_panel_content(const std::string& id) const {
     const PluginManifest* manifest = plugins_.manifest_of(id);
     if (!manifest) return Result<std::string>::failure(ErrorCode::RequestFailed, "插件不存在: " + id);
@@ -1547,14 +1611,23 @@ Result<std::string> ApiDispatcher::plugin_panel_content(const std::string& id) c
             if (parsed.is_null()) continue;
             const json::Value mid = parsed.get("id");
             if (!mid.is_string() || mid.as_string() != id) continue;
-            const std::filesystem::path file = entry.path() / panel;
-            std::error_code fec;
-            if (!std::filesystem::exists(file, fec) || fec) continue;
-            auto text = read_text_file(file);
-            if (text.ok()) return text;
+            // 清单声明的面板缺失时退回同目录下的 panel.html / index.html：
+            // 插件目录只同步了一半（旧版本只写 plugin.json）时，面板仍然能打开。
+            std::vector<std::string> candidates = {panel};
+            if (panel != "panel.html") candidates.push_back("panel.html");
+            if (panel != "index.html") candidates.push_back("index.html");
+            for (const std::string& name : candidates) {
+                std::error_code fec;
+                const std::filesystem::path file = entry.path() / name;
+                if (!std::filesystem::exists(file, fec) || fec) continue;
+                auto text = read_text_file(file);
+                if (text.ok()) return text;
+            }
         }
     }
-    return Result<std::string>::failure(ErrorCode::RequestFailed, "未找到面板文件: " + panel);
+    return Result<std::string>::failure(
+        ErrorCode::RequestFailed,
+        "未找到面板文件: " + panel + "（插件 " + id + "；请确认 <曲库>/plugins 下该插件的面板文件完整）");
 }
 
 ApiResponse ApiDispatcher::h_eq(const ApiRequest& request) {
@@ -3366,6 +3439,92 @@ ApiResponse ApiDispatcher::h_share(const ApiRequest& request) {
     }
 
     return ApiResponse::failure(ErrorCode::RequestFailed, "未知分享操作: " + action);
+}
+
+// ---------------------------------------------------------------- 用户数据备份 / 迁移
+//
+// POST /music/backup/export {parts:[...], cookies:[...], note}
+//   → 打包 .rdmbak 到 <root>/exports/，回下载地址与各类别数量
+// POST /music/backup/import（原始字节，?dry_run=1 只预览）
+ApiResponse ApiDispatcher::h_backup(const ApiRequest& request) {
+    const std::string action = request.segment(2);
+    if (action != "export") {
+        return ApiResponse::failure(ErrorCode::RequestFailed, "未知备份操作: " + action);
+    }
+    if (!playlists_ || !albums_ || !settings_) {
+        return ApiResponse::failure(ErrorCode::RequestFailed, "备份模块未装配");
+    }
+    const json::Value* parts = request.body.find("parts");
+    if (parts == nullptr || !parts->is_array() || parts->as_array().empty()) {
+        return ApiResponse::failure(ErrorCode::InvalidMetadata, "请至少勾选一个要导出的类别（parts）");
+    }
+    BackupSelection selection;
+    for (const json::Value& part : parts->as_array()) {
+        const std::string id = part.as_string();
+        if (id == "library") {
+            selection.library = true;
+        } else if (id == "playlists") {
+            selection.playlists = true;
+        } else if (id == "cookies") {
+            selection.cookies = true;
+        } else if (id == "settings") {
+            selection.settings = true;
+        } else {
+            return ApiResponse::failure(ErrorCode::InvalidMetadata, "未知的数据类别: " + id);
+        }
+    }
+    BackupContext ctx{paths_, meta_, index_, *playlists_, *albums_, *settings_, &plugins_, plugin_dirs_};
+    const json::Value* cookies = request.body.find("cookies");
+    const json::Value external = (cookies != nullptr && cookies->is_array()) ? *cookies : json::Value::array();
+    auto exported = export_user_data(ctx, selection, external, request.body.get_string("note"));
+    if (!exported.ok()) return ApiResponse::from_status(exported.status());
+
+    const BackupExportResult& value = exported.value();
+    json::Value data = json::Value::object();
+    data.set("name", value.name);
+    data.set("bytes", value.bytes);
+    data.set("download_url", "/music/share/download?name=" + value.name);
+    data.set("tracks", static_cast<long long>(value.tracks));
+    data.set("covers", static_cast<long long>(value.covers));
+    data.set("playlists", static_cast<long long>(value.playlists));
+    data.set("albums", static_cast<long long>(value.albums));
+    data.set("cookies", static_cast<long long>(value.cookies));
+    data.set("settings", value.settings);
+    json::Value part_list = json::Value::array();
+    for (const std::string& id : selection.ids()) part_list.push_back(id);
+    data.set("parts", part_list);
+    return ApiResponse::success(data);
+}
+
+ApiResponse ApiDispatcher::backup_import(std::string_view filename, const std::string& data, bool dry_run) {
+    (void)filename;   // 扩展名不参与判断：内容由 backup.json 自描述
+    if (!playlists_ || !albums_ || !settings_) {
+        return ApiResponse::failure(ErrorCode::RequestFailed, "备份模块未装配");
+    }
+    BackupContext ctx{paths_, meta_, index_, *playlists_, *albums_, *settings_, &plugins_, plugin_dirs_};
+    auto imported = import_user_data(ctx, data, dry_run);
+    if (!imported.ok()) return ApiResponse::from_status(imported.status());
+
+    const BackupImportResult& value = imported.value();
+    json::Value out = json::Value::object();
+    out.set("dry_run", value.dry_run);
+    out.set("format", value.format);
+    out.set("created_at", value.created_at);
+    out.set("tracks", static_cast<long long>(value.tracks));
+    out.set("tracks_skipped", static_cast<long long>(value.tracks_skipped));
+    out.set("playlists", static_cast<long long>(value.playlists));
+    out.set("playlists_skipped", static_cast<long long>(value.playlists_skipped));
+    out.set("albums", static_cast<long long>(value.albums));
+    out.set("covers", static_cast<long long>(value.covers));
+    out.set("cookies", static_cast<long long>(value.cookies));
+    out.set("settings", value.settings);
+    json::Value parts = json::Value::array();
+    for (const std::string& id : value.parts) parts.push_back(id);
+    out.set("parts", parts);
+    json::Value messages = json::Value::array();
+    for (const std::string& message : value.messages) messages.push_back(message);
+    out.set("messages", messages);
+    return ApiResponse::success(out);
 }
 
 // 原始字节导入：按扩展名分流（.rdl 歌单 / .rdm 音频包 / 其它按普通音频）
