@@ -478,6 +478,10 @@ function appearanceEditor() {
     : (!ap.bg_image ? '未设置'
       : (mediaKind === 'video' ? '视频（已保存到曲库 skins/wallpapers）'
         : (mediaKind === 'gif' ? 'GIF 动图（已保存到曲库 skins/wallpapers）' : '图片地址')));
+  // 背景视频放不出来时（4K / HEVC 解不了、被系统拦了自动播放）appearance.js 会把结论写到
+  // <html data-bgvideo>，这里顺手带一句人话提示，别让用户对着一片底色猜
+  const videoFlag = document.documentElement.dataset.bgvideo || '';
+  const videoIssue = mediaKind === 'video' && (videoFlag === 'error' || videoFlag === 'stalled');
   return '<div class="ap-editor">' +
     fieldRow('启用自定义外观', '关闭后回到所选主题的默认配色；开启后下面所有改动实时预览',
       '<label class="switch"><input type="checkbox" id="set-ap-enabled"' + (ap.enabled ? ' checked' : '') + ' /><span></span></label>') +
@@ -498,6 +502,11 @@ function appearanceEditor() {
         '<div class="field-control"><button class="btn small ghost" id="ap-bg-upload">上传</button>' +
         '<button class="btn small ghost" id="ap-bg-clear">清除</button>' +
         '<input type="file" id="ap-bg-file" accept="image/*,video/mp4,video/webm,.gif" hidden /></div></div>' +
+        (videoIssue
+          ? '<p class="note" style="margin:8px 0 0"><strong>提示：</strong>' +
+            '这台设备没能播放当前视频壁纸（4K / HEVC 编码最常见），背景只会显示底色。' +
+            '换成 1080p 的 H.264 MP4 一般就好了。</p>'
+          : '') +
         (dynamic ? bgSpeedRow() : '') +
         '<div class="field"><div class="field-info"><strong>壁纸地址</strong><span>填 http(s) 地址；' +
         '后缀是 .mp4 / .webm 按视频播，.gif 按动图播，留空则用本机上传的壁纸</span></div>' +
@@ -563,6 +572,80 @@ async function currentSkinRecord(name, author) {
     thumb,
     imageDataUrl
   };
+}
+
+// ---------------------------------------------------------------- 动态壁纸进出 .rsk
+//
+// 以前 .rsk 只把动态壁纸的地址写进 skin.json：换台设备（或曲库里那份 mp4 被清理、被 8 份
+// 上限淘汰），导入后就是一个加载失败的 <video>，内核画个灰白播放图标了事。
+// 现在导出时把文件本身打进包，导入时再上传回本机曲库，皮肤才算真正能带走。
+const RSK_MEDIA_MAX_BYTES = 64 * 1024 * 1024;   // 再大就别塞进皮肤包了
+
+async function packDynamicWallpaper(appearance) {
+  const ap = normalizeAppearance(appearance);
+  const url = appearanceImage(ap);
+  const kind = backgroundKind(url, ap.bg_media);
+  if (kind !== 'video' && kind !== 'gif') return null;
+  if (!url) return null;
+  // 本机 data 地址（老版本存进 localStorage 的动图）没有可打包的文件
+  if (/^data:/i.test(url)) return {error: '壁纸存在本机 data 地址里，没有可打包的文件'};
+  try {
+    const response = await fetch(url, {cache: 'force-cache'});
+    if (!response.ok) return {error: '取壁纸失败（HTTP ' + response.status + '）'};
+    const blob = await response.blob();
+    if (!blob.size) return {error: '壁纸文件是空的'};
+    if (blob.size > RSK_MEDIA_MAX_BYTES) return {error: '壁纸超过 64 MB'};
+    const mime = blob.type || (kind === 'video' ? 'video/mp4' : 'image/gif');
+    return {bytes: new Uint8Array(await blob.arrayBuffer()), mime};
+  } catch (error) {
+    // 跨域 / 地址失效：退回只记地址的老行为，但要让调用方知道，别再默默丢文件
+    return {error: '取壁纸失败：' + String((error && error.message) || error)};
+  }
+}
+
+// 导出完成后的提示：成功就报清里面有什么，没打进去就说清为什么
+function toastSkinExported(media, password) {
+  if (media && media.bytes) {
+    const kind = /^video\//i.test(media.mime) ? '视频' : 'GIF';
+    toast('已导出皮肤包（含' + kind + '壁纸 ' + fmtBytes(media.bytes.length) + (password ? '，已加密' : '') + '）', 'ok');
+    return;
+  }
+  if (media && media.error) {
+    toast('皮肤包已导出，但动态壁纸没打进去：' + media.error + '。换设备导入后需要重新选一次壁纸', 'error');
+    return;
+  }
+  toast(password ? '已导出加密皮肤包（导入时需要密码）' : '已导出皮肤包', 'ok');
+}
+
+function skinWallpaperName(mime) {
+  if (/webm/i.test(mime)) return 'skin-wallpaper.webm';
+  if (/gif/i.test(mime)) return 'skin-wallpaper.gif';
+  return 'skin-wallpaper.mp4';
+}
+
+// 导入时把包里的视频 / GIF 交给服务端落盘（localStorage 装不下几十 MB）
+async function uploadSkinWallpaper(bytes, mime) {
+  const filename = skinWallpaperName(String(mime || ''));
+  const result = await api('POST', '/music/wallpaper?filename=' + encodeURIComponent(filename), bytes);
+  if (!result || result.code !== 0) {
+    toast(errText(result), 'error');
+    return null;
+  }
+  const data = result.data || {};
+  if (!data.url) return null;
+  return {url: String(data.url), kind: data.kind || (/gif/i.test(String(mime || '')) ? 'gif' : 'video')};
+}
+
+// 旧皮肤包只记了地址：先确认这份文件在本机还在，不在就别往 <video> 里喂 404
+async function wallpaperUrlAlive(url) {
+  const text = String(url || '');
+  if (!text || /^data:/i.test(text)) return false;
+  try {
+    const response = await fetch(text, {method: 'HEAD', cache: 'no-store'});
+    return response.ok;
+  } catch (error) {
+    return false;
+  }
 }
 
 // 把当前外观存进皮肤栏（可选顺便应用）。返回皮肤 id 或 null。
@@ -662,6 +745,7 @@ async function exportCurrentSkin(host) {
   if (!opts) return;
   setAuthor(opts.author);
   try {
+    const media = await packDynamicWallpaper(record.appearance);
     const bytes = await buildSkinFile({
       name: opts.name,
       author: opts.author,
@@ -669,10 +753,12 @@ async function exportCurrentSkin(host) {
       colorScheme: record.color_scheme,
       appearance: record.appearance,
       imageDataUrl: record.imageDataUrl,
+      mediaBytes: media ? media.bytes : null,
+      mediaMime: media ? media.mime : '',
       password: opts.password
     });
     downloadBytes(bytes, safeFileName(opts.name) + '.rsk');
-    toast(opts.password ? '已导出加密皮肤包（导入时需要密码）' : '已导出皮肤包', 'ok');
+    toastSkinExported(media, opts.password);
   } catch (error) {
     toast(String((error && error.message) || error), 'error');
   }
@@ -686,13 +772,17 @@ async function exportStoredSkin(id) {
   if (!opts) return;
   setAuthor(opts.author);
   try {
-    const bytes = await buildSkinFile(Object.assign(skinFilePayload(skin), {
+    const payload = skinFilePayload(skin);
+    const media = await packDynamicWallpaper(payload.appearance);
+    const bytes = await buildSkinFile(Object.assign(payload, {
       name: opts.name,
       author: opts.author,
-      password: opts.password
+      password: opts.password,
+      mediaBytes: media ? media.bytes : null,
+      mediaMime: media ? media.mime : ''
     }));
     downloadBytes(bytes, safeFileName(opts.name) + '.rsk');
-    toast(opts.password ? '已导出加密皮肤包（导入时需要密码）' : '已导出皮肤包', 'ok');
+    toastSkinExported(media, opts.password);
   } catch (error) {
     toast(String((error && error.message) || error), 'error');
   }
@@ -793,22 +883,49 @@ async function deleteSkin(id, host) {
 async function applyParsedSkin(parsed, {saveName = ''} = {}) {
   const meta = parsed.meta || {};
   const next = normalizeAppearance(meta.appearance);
-  if (parsed.imageDataUrl) {
+  const hasMedia = !!(parsed.mediaBytes && parsed.mediaBytes.length);
+  let mediaApplied = false;
+  // 包里自带视频 / GIF：先上传到本机曲库，再按地址用（几十 MB 塞不进 localStorage）
+  if (hasMedia) {
+    const uploaded = await uploadSkinWallpaper(parsed.mediaBytes, parsed.mediaMime);
+    if (uploaded) {
+      next.bg_image = uploaded.url;
+      next.bg_use_local = false;
+      next.bg_media = uploaded.kind;
+      mediaApplied = true;
+    }
+  }
+  if (!mediaApplied && parsed.imageDataUrl) {
     if (writeLocalBg(parsed.imageDataUrl)) {
       next.bg_use_local = true;
       next.bg_image = '';
+      // 包里存的是一张静态截图，别沿用原来的 bg_media=video/gif，否则会拿 jpg 去喂 <video>
+      next.bg_media = 'image';
     } else {
       toast('壁纸太大，存不进本机缓存（其余设置已应用）', 'error');
     }
   }
-  next.enabled = !!(next.enabled || parsed.imageDataUrl);
+  // 旧皮肤包只记地址：本机没有那份文件就别放，免得背景变成一张「放不出来」的占位图
+  if (!mediaApplied && !parsed.imageDataUrl && !next.bg_use_local) {
+    const kind = backgroundKind(next.bg_image, next.bg_media);
+    if (kind === 'video' || kind === 'gif') {
+      const alive = await wallpaperUrlAlive(next.bg_image);
+      if (!alive) {
+        next.bg_image = '';
+        next.bg_media = '';
+        toast('这套皮肤引用的动态壁纸不在这台设备上（旧版皮肤包只记地址），壁纸已跳过', 'error');
+      }
+    }
+  }
+  next.enabled = !!(next.enabled || next.bg_use_local || next.bg_image);
   apDraft = next;
   apImageIntent = !!(next.bg_use_local || next.bg_image);
   const name = saveName || meta.name || '导入的皮肤';
-  const wallpaper = parsed.imageDataUrl
+  const bundledImage = !mediaApplied && parsed.imageDataUrl;
+  const wallpaper = bundledImage
     ? await shrinkDataUrl(parsed.imageDataUrl, 1600, 0.82).catch(() => parsed.imageDataUrl)
     : '';
-  const thumb = parsed.imageDataUrl ? await makeThumb(parsed.imageDataUrl) : '';
+  const thumb = bundledImage ? await makeThumb(parsed.imageDataUrl) : '';
   const saved = saveSkin({
     name,
     author: meta.author || parsed.author || '',
@@ -1151,10 +1268,7 @@ function renderAppearance(host) {
   });
 
   const openBackups = $('#skin-backup-open', host);
-  if (openBackups) openBackups.addEventListener('click', async () => {
-    const opened = await openBackupFolder();
-    if (!opened) toast('备份目录还没生成', 'error');
-  });
+  if (openBackups) openBackups.addEventListener('click', () => { openBackupFolder(); });
 
   refreshBackupNote(host);
 

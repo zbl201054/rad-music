@@ -3319,7 +3319,14 @@ ApiResponse ApiDispatcher::h_open_folder(const ApiRequest& request) {
     }
 
     const Status opened = reveal_in_file_manager(target);
-    if (!opened.ok()) return ApiResponse::from_status(opened);
+    if (!opened.ok()) {
+        // 打不开时也把位置带回去：前端要弹窗告诉用户文件在哪、并让他复制路径
+        ApiResponse failure = ApiResponse::from_status(opened);
+        failure.data.set("path", std::filesystem::path(target).make_preferred().u8string());
+        failure.data.set("folder", containing_folder(target));
+        failure.data.set("low_integrity", process_is_low_integrity());
+        return failure;
+    }
 
     json::Value data = json::Value::object();
     // 曲库里存的 location 用 / 分隔，回显给用户前统一成原生分隔符

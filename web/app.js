@@ -3544,9 +3544,13 @@ async function init() {
     renderPlayer();
     renderProgress();
     // 设置是异步到达的：首屏为了不空白先按默认值渲染过一遍，设置到了要重渲染当前页，
-    // 否则深链/刷新到 #settings 时，开关、主题高亮、明暗方案显示的都是默认值（与实际不符）
+    // 否则深链/刷新到 #settings 时，开关、主题高亮、明暗方案显示的都是默认值（与实际不符）；
+    // 收藏歌手页（#artists）同理 —— 设置没到就渲染会显示「还没有收藏歌手」，
+    // 看起来就像收藏没存住。歌手页（#artist）的收藏按钮也依赖设置。
     // 保留子页参数：竖屏设置是 #settings/<tab>，丢掉 id 会把用户踢回分类主页
-    if (state.route === 'settings') navigate('settings', state.routeParams);
+    if (state.route === 'settings' || state.route === 'artists' || state.route === 'artist') {
+      navigate(state.route, state.routeParams);
+    }
     adoptSystemLanguage();
   });
   refreshConnection();

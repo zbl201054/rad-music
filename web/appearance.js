@@ -620,7 +620,22 @@ export function currentBackgroundKind(ap) {
 }
 
 // 运行态：url/kind 变化才重建图层，改速度只更新 playbackRate（避免视频重头播、GIF 重解码）
-const bgRun = {url: '', kind: 'none', speed: 1, gifToken: 0, gifFallback: false, decoder: null};
+const bgRun = {
+  url: '', kind: 'none', speed: 1, gifToken: 0, gifFallback: false, decoder: null,
+  // 视频帧搬运（安卓走 canvas 上屏）：token 换代即停旧循环，handle 是 rAF 的句柄
+  canvasUrl: '', canvasToken: 0, canvasHandle: 0, gestureHandler: null,
+  canvasFailedUrl: '',
+};
+
+// Android WebView 里「背景 video」经常不出画面，桌面却正常，原因有三类，代码里都要兜住：
+//   1. Android 12+ 省电模式会绕过 setMediaPlaybackRequiresUserGesture(false)，play() 直接被拒；
+//   2. 背景层是 position:fixed + z-index:-1，个别 ROM 把视频层单独合成到 WebView 底色下面；
+//   3. 手机只有硬解（WebView 不带 H.264 软解），4K / High 5.x / HEVC 的壁纸解不出来 → 黑屏。
+// 对策：play() 被拒就等用户第一次碰屏幕补一次；把视频帧画进 canvas（GIF 壁纸走的就是这条
+// 路径，手机上一直正常）；真画不出帧就退回 <video> 本尊，并把结论挂到 <html data-bgvideo>
+// 上，设置页据此给出「换 1080p H.264」的提示，而不是让用户对着纯色底怀疑人生。
+const IS_ANDROID = typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent || '');
+// 某段视频搬帧失败就记下它的地址（bgRun.canvasFailedUrl），换另一段视频仍然先试 canvas
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -713,6 +728,8 @@ function pauseVideo(video) {
 // 彻底停掉动态图层并释放内存（切换成静态图 / 关闭外观时）
 function stopDynamicMedia() {
   stopGif();
+  stopVideoFrames();
+  disarmGesturePlay();
   const {video, canvas, fallback} = backgroundLayers();
   if (video) {
     pauseVideo(video);
@@ -747,7 +764,7 @@ document.addEventListener('visibilitychange', () => {
   const {video} = backgroundLayers();
   if (!video || video.hidden) return;
   if (document.hidden) pauseVideo(video);
-  else video.play().catch(() => {});
+  else playVideo(video, bgRun.url);
 });
 
 async function loadBytes(url) {
@@ -831,18 +848,171 @@ function startVideo(video, url, speed) {
   if (video.dataset.src !== url) {
     video.dataset.src = url;
     video.src = url;
+    document.documentElement.dataset.bgvideo = 'loading';
     video.addEventListener('loadeddata', () => {
       try { video.playbackRate = clampBgSpeed(bgRun.speed); } catch (error) { /* ignore */ }
-      video.play().catch(() => {});
+      document.documentElement.dataset.bgvideo = 'ok';
+      playVideo(video, url);
     }, {once: true});
     video.addEventListener('error', () => {
-      console.warn('[appearance] 视频壁纸加载失败：', url, video.error && video.error.message);
+      const detail = video.error ? (video.error.code + ' ' + (video.error.message || '')) : '';
+      document.documentElement.dataset.bgvideo = 'error';
+      // 加载失败时把 <video> 藏掉：内核会给「有 src 却放不出来」的视频画一张
+      // 白灰的播放占位图（大圆 + 三角），比纯底色难看得多。壁纸地址失效 / 换了设备
+      // / 曲库里那份 mp4 被清理，都会走到这里。
+      video.hidden = true;
+      stopVideoFrames();
+      console.warn('[appearance] 视频壁纸加载失败：', url, detail);
     }, {once: true});
+    // 有些机型（尤其 4K / 高档位）既不报错也不出画面：8 秒还没读到数据就按「放不出来」处理
+    setTimeout(() => {
+      if (bgRun.url !== url || video.dataset.src !== url) return;
+      if (video.readyState >= 2) return;
+      if (document.documentElement.dataset.bgvideo !== 'ok') {
+        document.documentElement.dataset.bgvideo = 'stalled';
+        console.warn('[appearance] 视频壁纸迟迟没有画面（可能是 4K / HEVC，手机解不了）：', url);
+      }
+    }, 8000);
     try { video.load(); } catch (error) { /* ignore */ }
   }
   try { video.playbackRate = clampBgSpeed(speed); } catch (error) { /* ignore */ }
-  if (!document.hidden) video.play().catch(() => {});
+  // 不看 document.hidden 再决定播不播：个别 WebView 会一直报 hidden，一拦就永远停在首帧。
+  // 切到后台时 visibilitychange 会把它暂停，不靠这里省电。
+  playVideo(video, url);
 }
+
+/**
+ * 起播 + 被系统拦下时补一次。
+ * Android 12+ 的省电模式会让 WebView 忽略 setMediaPlaybackRequiresUserGesture(false)，
+ * play() 直接以 NotAllowedError 拒绝 —— 这时视频永远停在第一帧之前（看着就是「没反应」）。
+ * 壁纸是静音的，用户随便点一下页面就能起播，所以第一次 pointerdown / touchstart 再补一次。
+ */
+function playVideo(video, url) {
+  if (!video) return;
+  let result = null;
+  try { result = video.play(); } catch (error) { result = null; }
+  if (result && typeof result.catch === 'function') {
+    result.catch(() => {
+      if (bgRun.url !== url || video.hidden) return;
+      armGesturePlay(video, url);
+    });
+  }
+}
+
+function armGesturePlay(video, url) {
+  if (bgRun.gestureHandler) return;
+  const retry = () => {
+    const handler = bgRun.gestureHandler;
+    bgRun.gestureHandler = null;
+    if (handler) {
+      window.removeEventListener('pointerdown', handler, true);
+      window.removeEventListener('touchstart', handler, true);
+    }
+    if (bgRun.url !== url || !video || video.hidden) return;
+    try {
+      const played = video.play();
+      if (played && typeof played.catch === 'function') played.catch(() => {});
+    } catch (error) { /* ignore */ }
+  };
+  bgRun.gestureHandler = retry;
+  window.addEventListener('pointerdown', retry, true);
+  window.addEventListener('touchstart', retry, true);
+}
+
+function disarmGesturePlay() {
+  const handler = bgRun.gestureHandler;
+  bgRun.gestureHandler = null;
+  if (!handler) return;
+  window.removeEventListener('pointerdown', handler, true);
+  window.removeEventListener('touchstart', handler, true);
+}
+
+// ---------------------------------------------------------------- 视频帧 → canvas（安卓）
+//
+// 手机 WebView 上把 <video> 直接当背景层，合成结果不可靠（见文件上方 bgRun 处的注释）。
+// 这里按 GIF 壁纸的思路，把解码出来的帧画到 #app-bg-canvas 上 —— canvas 是普通 DOM，
+// 视频层怎么合成都不影响它。桌面不走这条路，省掉一次全屏绘制。
+
+function paintVideoFrame(video, canvas) {
+  const width = Number(video.videoWidth) || 0;
+  const height = Number(video.videoHeight) || 0;
+  if (!width || !height) return false;
+  // 手机 GPU 扛不住 4K 画布：长边限到 1280，铺满手机屏幕已经看不出差别
+  const scale = Math.min(1, 1280 / Math.max(width, height));
+  const cw = Math.max(1, Math.round(width * scale));
+  const ch = Math.max(1, Math.round(height * scale));
+  if (canvas.width !== cw || canvas.height !== ch) {
+    canvas.width = cw;
+    canvas.height = ch;
+  }
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return false;
+  try {
+    ctx.drawImage(video, 0, 0, cw, ch);
+  } catch (error) {
+    return false;   // 某些内核在受保护内容 / 未出帧时抛，交给调用方回退
+  }
+  canvas.dataset.painted = '1';
+  return true;
+}
+
+function stopVideoFrames() {
+  bgRun.canvasToken += 1;
+  const handle = bgRun.canvasHandle;
+  bgRun.canvasHandle = 0;
+  bgRun.canvasUrl = '';
+  if (!handle) return;
+  try { cancelAnimationFrame(handle); } catch (error) { /* 交给 token 判断 */ }
+}
+
+function pumpVideoFrames(video, url) {
+  const {canvas} = backgroundLayers();
+  if (!video || !canvas) return;
+  if (bgRun.canvasUrl === url && bgRun.canvasHandle) return;   // 同一地址不重复起循环
+  stopVideoFrames();
+  bgRun.canvasUrl = url;
+  canvas.hidden = false;
+  const token = bgRun.canvasToken;
+  let lastTime = -1;
+  const draw = () => {
+    if (!paintVideoFrame(video, canvas)) return false;
+    lastTime = video.currentTime;
+    return true;
+  };
+  // 为什么不用 requestVideoFrameCallback：它只在「这一帧真的被合成上屏」时回调，
+  // 而视频元素本身被 canvas 盖着 / 被内核判成不可见时就不再有回调 —— 壁纸会卡在首帧。
+  // 这里改成 rAF 自己按 currentTime 变化取帧：只要解码在走，画面就一定跟着走。
+  const tick = () => {
+    if (token !== bgRun.canvasToken) return;
+    bgRun.canvasHandle = requestAnimationFrame(tick);
+    // 不用 document.hidden 拦：个别 WebView 会一直报 hidden，一拦就永远停在首帧；
+    // 真到后台时 rAF 本来就会停
+    if (video.paused || video.ended) return;
+    if (video.currentTime === lastTime) return;   // 同一帧重复画只是白烧 GPU
+    draw();
+  };
+  draw();                                   // 先把手头这一帧（首帧）画上去
+  video.addEventListener('loadedmetadata', draw, {once: true});
+  video.addEventListener('loadeddata', draw, {once: true});
+  video.addEventListener('playing', draw, {once: true});
+  bgRun.canvasHandle = requestAnimationFrame(tick);
+  // 兜底：真播起来了却一帧都搬不出来，说明这台机器上 canvas 这条路走不通，让 <video>
+  // 自己上，别把本来能显示的画面弄丢。（一直没起播的情况不在这里判：那是自动播放被拦，
+  // 等用户碰一下屏幕就补上了，见 armGesturePlay）
+  setTimeout(() => {
+    if (token !== bgRun.canvasToken) return;
+    if (canvas.dataset.painted === '1') return;
+    if (video.paused && video.currentTime === 0) return;
+    bgRun.canvasFailedUrl = url;
+    stopVideoFrames();
+    canvas.hidden = true;
+    if (!document.documentElement.dataset.bgvideo) {
+      document.documentElement.dataset.bgvideo = 'fallback';
+    }
+    console.warn('[appearance] 视频帧搬运失败，改由 <video> 直接显示');
+  }, 5000);
+}
+
 
 /**
  * 把当前壁纸截成一张静态图（data URL）。
@@ -862,10 +1032,17 @@ export async function backgroundSnapshot(ap) {
     }
     return captureGifPoster(url).catch(() => '');
   }
-  if (video && video.videoWidth && video.dataset.src === url) {
-    try { return drawToDataUrl(video, video.videoWidth, video.videoHeight); } catch (error) { /* 走截图兜底 */ }
+  if (kind === 'video') {
+    // 安卓走 canvas 上屏时，canvas 里就是当前帧，直接取比再解一次快得多
+    if (bgRun.canvasUrl === url && canvas && canvas.dataset.painted === '1' && canvas.width) {
+      try { return canvas.toDataURL('image/jpeg', 0.86); } catch (error) { /* 走下面的取帧 */ }
+    }
+    if (video && video.videoWidth && video.dataset.src === url) {
+      try { return drawToDataUrl(video, video.videoWidth, video.videoHeight); } catch (error) { /* 走截图兜底 */ }
+    }
+    return captureVideoPoster(url).catch(() => '');
   }
-  return captureVideoPoster(url).catch(() => '');
+  return '';
 }
 
 function drawToDataUrl(source, width, height) {
@@ -940,11 +1117,13 @@ function applyBackground(ap) {
     lastBackgroundAp = null;
     root.dataset.bgimg = '0';
     root.dataset.bgmedia = 'none';
+    delete root.dataset.bgvideo;
     return;
   }
 
   box.hidden = false;
   const kind = backgroundKind(url, ap.bg_media);
+  if (kind !== 'video') delete root.dataset.bgvideo;   // 换回图片 / GIF 时清掉上次的播放结论
   const speed = clampBgSpeed(ap.bg_speed);
   bgRun.speed = speed;
   const fit = resolveFit(ap.bg_fit);
@@ -964,9 +1143,11 @@ function applyBackground(ap) {
     node.style.objectFit = objectFitOf(fit);
     node.style.filter = filter;
   }
+  // 安卓上视频帧画在 canvas 里上屏（见 pumpVideoFrames），canvas 与 GIF 共用同一个元素
+  const videoCanvas = kind === 'video' && IS_ANDROID && bgRun.canvasFailedUrl !== url;
   video.hidden = kind !== 'video';
   const gifFallback = kind === 'gif' && bgRun.gifFallback && bgRun.url === url;
-  canvas.hidden = kind !== 'gif' || gifFallback;
+  canvas.hidden = videoCanvas ? false : (kind !== 'gif' || gifFallback);
   if (fallback) fallback.hidden = !(kind === 'gif' && gifFallback);
   dim.style.background = 'rgba(0, 0, 0, ' + clamp(Number(ap.bg_dim) || 0, 0, 0.9) + ')';
   root.dataset.bgimg = '1';
@@ -975,6 +1156,8 @@ function applyBackground(ap) {
   if (kind === 'video') {
     if (bgRun.kind === 'gif') stopGif();          // 旧的 GIF 循环必须立刻断掉，否则白烧 CPU
     startVideo(video, url, speed);
+    if (videoCanvas) pumpVideoFrames(video, url);
+    else stopVideoFrames();
   } else if (kind === 'gif') {
     pauseVideo(video);
     if (bgRun.kind === 'video') stopDynamicMedia();

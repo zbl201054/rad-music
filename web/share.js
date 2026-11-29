@@ -8,6 +8,7 @@ import { api, esc, errText, fmtBytes, toast, API_BASE } from './api.js';
 import { icon } from './icons.js';
 import { $, openModal, closeModal, contextMenu, promptDialog } from './app.js';
 import { getAuthor, setAuthor } from './skinbackup.js';
+import { revealInFolder } from './reveal.js';
 
 export const SHARE_ACCEPT = '.rdl,.rdm,audio/*,.mp3,.flac,.m4a,.wav,.ogg,.aac,.opus,.wma,.aiff,.ape';
 
@@ -38,9 +39,8 @@ export function downloadExportFile(name) {
 }
 
 export async function openFolder(path) {
-  if (!path) { toast('没有可打开的目录', 'error'); return; }
-  const result = await api('POST', '/music/open-folder', { path });
-  toast(result.code === 0 ? '已打开所在文件夹' : errText(result), result.code === 0 ? 'ok' : 'error');
+  if (!path) { toast('没有可打开的目录', 'error'); return false; }
+  return revealInFolder(path);
 }
 
 // ---------------------------------------------------------------- 分享歌单（.rdl）

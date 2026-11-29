@@ -476,8 +476,8 @@ std::string windows_installer_script(unsigned long wait_pid, const std::string& 
            << "}\n"
            << "if (-not (Test-Path $setup)) { Log 'abort: setup missing'; Result -1; exit 1 }\n"
            << "Start-Sleep -Milliseconds 500\n"
-           << "$setupArgs = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /NOCANCEL "
-              "/CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /DIR=\"' + $target + '\" /LOG=\"' + "
+           // 与外壳一致：不加静默开关，让安装向导正常显示（用户能选目录 / 看进度 / 取消）。
+           << "$setupArgs = '/DIR=\"' + $target + '\" /LOG=\"' + "
               "(Join-Path $updates 'installer.log') + '\"'\n"
            << "Log \"run setup $setupArgs\"\n"
            // Start-Process 对「不是可执行文件」的路径只会交给 shell 关联去打开（返回 $null），

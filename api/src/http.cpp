@@ -24,6 +24,7 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>   // SetHandleInformation（winsock2 之后包含才安全）
 using socket_t = SOCKET;
 constexpr socket_t kInvalidSocket = INVALID_SOCKET;
 #else
@@ -832,6 +833,20 @@ Result<std::string> http_roundtrip(const std::string& host, uint16_t port, std::
 
 // ---------------------------------------------------------------- 服务端
 
+// socket 句柄默认是「可继承」的，而服务端 spawn 插件子进程时开了句柄继承
+// （bInheritHandles=TRUE，为了重定向 stdout/stderr）。结果插件会把 8765 的监听 socket
+// 一起继承走：服务端被结束后，端口还挂在 LISTENING，却没有任何进程 accept —— 新实例
+// 和桌面壳都连不上（表现为「服务端 20 秒内没有监听端口」，netstat 里还能看到一条
+// 没有对应进程的 LISTENING）。这里逐个 socket 清掉继承标志，从根上断掉这条泄漏。
+void make_socket_uninheritable(socket_t s) {
+#ifdef _WIN32
+    if (s == kInvalidSocket) return;
+    ::SetHandleInformation(reinterpret_cast<HANDLE>(s), HANDLE_FLAG_INHERIT, 0);
+#else
+    (void)s;
+#endif
+}
+
 struct HttpServer::Impl {
     std::string host;
     uint16_t port = 0;
@@ -905,16 +920,27 @@ Status HttpServer::start() {
     const int kAddrInUse = EADDRINUSE;
 #endif
     bool addr_in_use = false;
+    int bind_error = 0;   // 失败原因要在这里记下来：close_socket 会把 WSAGetLastError 冲掉
     auto attempt_bind = [&]() -> bool {
         for (addrinfo* ai = result; ai != nullptr; ai = ai->ai_next) {
             s = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
             if (s == kInvalidSocket) continue;
+            make_socket_uninheritable(s);
             int yes = 1;
+#ifdef _WIN32
+            // Windows 的 SO_REUSEADDR 语义是「允许重复绑定同一端口」：两个服务端会同时
+            // LISTENING，新连接落到谁那儿不确定（接口时好时坏）。这里改用排他绑定，
+            // 第二个实例直接失败，由桌面壳走「复用已有实例」这条路。
+            setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                       reinterpret_cast<const char*>(&yes), sizeof(yes));
+#else
             setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
+#endif
             if (::bind(s, ai->ai_addr, static_cast<int>(ai->ai_addrlen)) == 0 && ::listen(s, 16) == 0) {
                 return true;
             }
-            addr_in_use = (last_socket_error() == kAddrInUse);
+            bind_error = last_socket_error();
+            addr_in_use = (bind_error == kAddrInUse);
             close_socket(s);
             s = kInvalidSocket;
         }
@@ -931,8 +957,15 @@ Status HttpServer::start() {
     freeaddrinfo(result);
 
     if (!bound) {
+        const int code = bind_error;
+        std::string hint;
+        if (code == kAddrInUse) {
+            hint = "：端口已被占用。可能还有另一个 Rad Music 服务端在运行，"
+                   "或上次的插件进程（python.exe）还握着这个端口 —— 结束它们后重试";
+        }
         return Status(ErrorCode::RequestFailed,
-                      "监听失败: " + impl_->host + ":" + port_text + "（错误码 " + std::to_string(last_socket_error()) + "）");
+                      "监听失败: " + impl_->host + ":" + port_text + "（错误码 " +
+                          std::to_string(code) + "）" + hint);
     }
 
     // 取回实际端口（port=0 时由系统分配）
@@ -1000,6 +1033,7 @@ bool HttpServer::poll_once(int timeout_ms) {
 
     const socket_t client = ::accept(impl_->listen_socket, nullptr, nullptr);
     if (client == kInvalidSocket) return false;
+    make_socket_uninheritable(client);   // 与监听 socket 同理，别让插件子进程继承连接句柄
 
     // HEAD 请求：只回响应头，不回 body（<video>/<img> 探测资源、代理与下载工具会发 HEAD）。
     // 路由上和 GET 一致，所以解析完直接把方法改写成 GET，发送时再掐掉 body。
