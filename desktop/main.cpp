@@ -23,10 +23,13 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <objbase.h>
+#include <tlhelp32.h>
+#include <winternl.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 
 #include <cstdio>
+#include <cwctype>
 #include <string>
 #include <vector>
 
@@ -198,6 +201,137 @@ std::wstring local_app_dir() {
     }
     if (raw != nullptr) CoTaskMemFree(raw);
     return out;
+}
+
+// ---------------------------------------------------------------- WebView2 残留进程
+
+// 读某个进程的完整命令行。读不到（权限不够 / 进程刚退出）返回空串。
+// 读命令行而不是只看进程名，是为了只收拾「数据目录是本程序」的浏览器进程 ——
+// 机器上还可能有别的应用（小米互联、Office 之类）在用 WebView2，不能误杀。
+std::wstring process_command_line(DWORD pid) {
+    using PFN_NtQueryInformationProcess = LONG(NTAPI*)(HANDLE, ULONG, void*, ULONG, ULONG*);
+    static PFN_NtQueryInformationProcess query = reinterpret_cast<PFN_NtQueryInformationProcess>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess"));
+    if (query == nullptr) return std::wstring();
+
+    HANDLE proc = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    if (proc == nullptr) return std::wstring();
+
+    struct ProcessBasicInfo {
+        LONG exit_status;
+        void* peb;
+        ULONG_PTR affinity;
+        LONG base_priority;
+        ULONG_PTR unique_pid;
+        ULONG_PTR parent_pid;
+    } info{};
+    ULONG got = 0;
+    std::wstring out;
+    // 0 = ProcessBasicInformation
+    if (query(proc, 0, &info, sizeof(info), &got) >= 0 && info.peb != nullptr) {
+        PEB peb{};
+        SIZE_T read = 0;
+        if (ReadProcessMemory(proc, info.peb, &peb, sizeof(peb), &read) && peb.ProcessParameters != nullptr) {
+            RTL_USER_PROCESS_PARAMETERS params{};
+            if (ReadProcessMemory(proc, peb.ProcessParameters, &params, sizeof(params), &read) &&
+                params.CommandLine.Buffer != nullptr && params.CommandLine.Length > 0 &&
+                params.CommandLine.Length < 32768) {
+                std::wstring text(params.CommandLine.Length / sizeof(wchar_t), L'\0');
+                if (ReadProcessMemory(proc, params.CommandLine.Buffer, text.data(), params.CommandLine.Length, &read)) {
+                    out = text;
+                }
+            }
+        }
+    }
+    CloseHandle(proc);
+    return out;
+}
+
+std::wstring lower_copy(std::wstring text) {
+    for (wchar_t& ch : text) ch = static_cast<wchar_t>(std::towlower(ch));
+    return text;
+}
+
+// 命令行里带这个用户数据目录的 msedgewebview2 进程（浏览器主进程和它的子进程都算）
+std::vector<DWORD> webview2_pids_for(const std::wstring& data_dir) {
+    std::vector<DWORD> pids;
+    if (data_dir.empty()) return pids;
+    const std::wstring needle = lower_copy(data_dir);
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return pids;
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    if (Process32FirstW(snap, &entry)) {
+        do {
+            if (_wcsicmp(entry.szExeFile, L"msedgewebview2.exe") != 0) continue;
+            if (entry.th32ProcessID == GetCurrentProcessId()) continue;
+            const std::wstring cmd = process_command_line(entry.th32ProcessID);
+            if (cmd.empty()) continue;   // 拿不到命令行就放着别动，宁可漏杀不可错杀
+            if (lower_copy(cmd).find(needle) != std::wstring::npos) pids.push_back(entry.th32ProcessID);
+        } while (Process32NextW(snap, &entry));
+    }
+    CloseHandle(snap);
+    return pids;
+}
+
+// 收拾上一次没退干净的浏览器进程。
+//
+// 为什么需要：ICoreWebView2Controller::Close() 是异步的，浏览器进程要自己收尾。关窗时
+// 只等几百毫秒的话，它经常还活着并锁着 <数据目录>\EBWebView\lockfile —— 于是
+//   · 新实例创建控制器报 0x8000FFFF（日志里 16:00 那串连续失败就是这个）；
+//   · 残留进程自己还会弹一个标题为 msedgewebview2.exe 的
+//     「Windows 无法访问指定设备、路径或文件」系统框。
+// 先礼后兵：给 wait_ms 让它们自己退（正常关窗 1 秒内就没了），还不走就结束掉。
+void reap_stale_webview2(const std::wstring& data_dir, int wait_ms) {
+    std::vector<DWORD> pids = webview2_pids_for(data_dir);
+    if (pids.empty()) return;
+    log_line(L"发现残留 WebView2 进程 " + std::to_wstring(pids.size()) + L" 个，先等它自己退出…");
+
+    std::vector<HANDLE> handles;
+    handles.reserve(pids.size());
+    for (DWORD pid : pids) {
+        HANDLE proc = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, pid);
+        if (proc != nullptr) handles.push_back(proc);
+    }
+
+    const DWORD deadline = GetTickCount() + static_cast<DWORD>(wait_ms);
+    for (HANDLE proc : handles) {
+        const DWORD now = GetTickCount();
+        const DWORD left = now < deadline ? deadline - now : 0;
+        WaitForSingleObject(proc, left);
+    }
+
+    int killed = 0;
+    for (size_t i = 0; i < handles.size(); ++i) {
+        if (WaitForSingleObject(handles[i], 0) == WAIT_TIMEOUT && TerminateProcess(handles[i], 0)) {
+            WaitForSingleObject(handles[i], 1000);
+            ++killed;
+        }
+        CloseHandle(handles[i]);
+    }
+    if (killed > 0) {
+        log_line(L"已强制结束残留 WebView2 进程 " + std::to_wstring(killed) + L" 个");
+        // 文件句柄还要一点点时间释放
+        for (int i = 0; i < 10 && !webview2_pids_for(data_dir).empty(); ++i) Sleep(100);
+    }
+}
+
+// 等一个文件句柄真正可独占（WebView2 的 lockfile 被浏览器进程独占着）。
+// 文件不存在也算「没被占用」—— 首次启动就是这种情况。
+bool wait_file_release(const std::wstring& path, int wait_ms) {
+    for (int waited = 0;; waited += 100) {
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) {
+            CloseHandle(file);
+            return true;
+        }
+        const DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return true;
+        if (waited >= wait_ms) return false;
+        Sleep(100);
+    }
 }
 
 // ---------------------------------------------------------------- Winsock
@@ -1027,17 +1161,313 @@ struct MediaMessageHandler : ICoreWebView2WebMessageReceivedEventHandler {
     }
 };
 
+// ---------------------------------------------------------------- 下载
+
+// 导出 .rsk / 分享文件都走浏览器下载。Chromium 默认把文件写进「{用户}\下载」，
+// 但本程序可能跑在受限环境里（安全软件沙箱、从带「低完整性级别」的目录启动），
+// 那时写 Downloads 会被系统拒绝，WebView2 报 FILE_ACCESS_DENIED，用户看到的就
+// 是「没有权限」。所以下载开始前先探一次可写性，写不了就换成本进程确实能写的
+// 目录，并把真实路径回报给页面 —— 用户至少知道文件存到哪了。
+
+std::wstring file_name_of(const std::wstring& path) {
+    const size_t slash = path.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? path : path.substr(slash + 1);
+}
+
+std::wstring dir_name_of(const std::wstring& path) {
+    const size_t slash = path.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? std::wstring() : path.substr(0, slash);
+}
+
+// 系统「下载」文件夹（拿不到时返回空）
+std::wstring user_downloads_dir() {
+    PWSTR raw = nullptr;
+    std::wstring out;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &raw)) && raw != nullptr) {
+        out = raw;
+    }
+    if (raw != nullptr) CoTaskMemFree(raw);
+    return out;
+}
+
+// 同名文件不覆盖：skin.rsk → skin (1).rsk
+std::wstring unique_download_path(const std::wstring& dir, const std::wstring& name) {
+    const std::wstring first = join(dir, name.c_str());
+    if (!path_exists(first)) return first;
+    const size_t dot = name.find_last_of(L'.');
+    const std::wstring stem = dot == std::wstring::npos ? name : name.substr(0, dot);
+    const std::wstring ext = dot == std::wstring::npos ? std::wstring() : name.substr(dot);
+    for (int i = 1; i < 1000; ++i) {
+        const std::wstring candidate = join(dir, (stem + L" (" + std::to_wstring(i) + L")" + ext).c_str());
+        if (!path_exists(candidate)) return candidate;
+    }
+    return first;
+}
+
+// 依次尝试：浏览器给的位置 → {用户}\下载 → 程序目录\Downloads → %LOCALAPPDATA%\RadMusic\Downloads
+std::wstring pick_download_dir(const std::wstring& suggested) {
+    std::vector<std::wstring> candidates;
+    const std::wstring suggested_dir = dir_name_of(suggested);
+    if (!suggested_dir.empty()) candidates.push_back(suggested_dir);
+    const std::wstring downloads = user_downloads_dir();
+    if (!downloads.empty()) candidates.push_back(downloads);
+    const std::wstring exe = exe_dir();
+    if (!exe.empty()) candidates.push_back(join(exe, L"Downloads"));
+    const std::wstring local = local_app_dir();
+    if (!local.empty()) candidates.push_back(join(local, L"RadMusic\\Downloads"));
+    for (const std::wstring& dir : candidates) {
+        if (can_write_dir(dir)) return dir;
+    }
+    return std::wstring();
+}
+
+std::wstring json_escape(const std::wstring& text) {
+    std::wstring out;
+    out.reserve(text.size() + 8);
+    for (const wchar_t ch : text) {
+        switch (ch) {
+            case L'\\': out += L"\\\\"; break;
+            case L'"': out += L"\\\""; break;
+            case L'\n': out += L"\\n"; break;
+            case L'\r': out += L"\\r"; break;
+            case L'\t': out += L"\\t"; break;
+            default: out += ch; break;
+        }
+    }
+    return out;
+}
+
+std::wstring describe_interrupt(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON reason) {
+    switch (reason) {
+        case COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE: return L"没有错误";
+        case COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_FAILED: return L"写入文件失败";
+        case COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED: return L"没有权限写入目标位置";
+        case COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE: return L"磁盘空间不足";
+        case COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NAME_TOO_LONG: return L"文件名太长";
+        case COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TOO_LARGE: return L"文件太大";
+        case COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_MALICIOUS: return L"被安全检查拦下";
+        case COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY: return L"被系统策略拦下";
+        case COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_SECURITY_CHECK_FAILED: return L"安全检查失败";
+        case COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED: return L"网络错误";
+        case COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT: return L"网络超时";
+        case COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED: return L"网络已断开";
+        case COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FAILED: return L"服务端返回错误";
+        case COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED: return L"已取消";
+        case COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN: return L"程序关闭，下载中断";
+        case COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_DOWNLOAD_PROCESS_CRASHED: return L"下载进程崩溃";
+        default: return L"错误码 " + std::to_wstring(static_cast<int>(reason));
+    }
+}
+
+// 页面 → 壳是 postMessage('media|...')，壳 → 页面用 JSON（chrome.webview 的 message 事件）
+void notify_page_download(const std::wstring& json) {
+    if (g_webview == nullptr) return;
+    if (FAILED(g_webview->PostWebMessageAsJson(json.c_str()))) {
+        log_line(L"下载结果回传页面失败（页面已关？）");
+    }
+}
+
+struct DownloadStateHandler : ICoreWebView2StateChangedEventHandler {
+    ULONG ref = 1;
+    std::wstring path;       // 实际落盘路径
+    std::wstring suggested;  // 浏览器原本想写的位置
+    bool redirected = false; // 是否被改存到别的目录
+
+    DownloadStateHandler(const std::wstring& target, const std::wstring& original, bool moved)
+        : path(target), suggested(original), redirected(moved) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (ppv == nullptr) return E_POINTER;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_ICoreWebView2StateChangedEventHandler)) {
+            *ppv = this;
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(InterlockedIncrement(&ref)); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG left = static_cast<ULONG>(InterlockedDecrement(&ref));
+        if (left == 0) delete this;
+        return left;
+    }
+
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2DownloadOperation* sender, IUnknown* args) override {
+        (void)args;
+        if (sender == nullptr) return S_OK;
+        COREWEBVIEW2_DOWNLOAD_STATE state = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+        if (FAILED(sender->get_State(&state)) || state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS) return S_OK;
+
+        // 以浏览器回报的路径为准（万一和下载开始时的判断不一致）
+        LPWSTR actual = nullptr;
+        if (SUCCEEDED(sender->get_ResultFilePath(&actual)) && actual != nullptr) {
+            if (actual[0] != L'\0') path = actual;
+            CoTaskMemFree(actual);
+        }
+
+        if (state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED) {
+            log_line(L"下载完成: " + path + (redirected ? L"（默认下载目录不可写，已改存）" : L""));
+            if (redirected) {
+                notify_page_download(L"{\"type\":\"download\",\"state\":\"completed\",\"redirected\":true,\"path\":\"" +
+                                     json_escape(path) + L"\"}");
+            }
+        } else {
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE;
+            sender->get_InterruptReason(&reason);
+            const std::wstring reason_text = describe_interrupt(reason);
+            log_line(L"下载中断: " + reason_text + L"（" + std::to_wstring(static_cast<int>(reason)) + L"），目标: " +
+                     path + L"，原位置: " + suggested);
+            notify_page_download(L"{\"type\":\"download\",\"state\":\"interrupted\",\"path\":\"" + json_escape(path) +
+                                 L"\",\"reason\":\"" + json_escape(reason_text) + L"\"}");
+        }
+        return S_OK;
+    }
+};
+
+struct DownloadStartingHandler : ICoreWebView2DownloadStartingEventHandler {
+    ULONG ref = 1;
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (ppv == nullptr) return E_POINTER;
+        if (IsEqualIID(riid, IID_IUnknown) ||
+            IsEqualIID(riid, IID_ICoreWebView2DownloadStartingEventHandler)) {
+            *ppv = this;
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(InterlockedIncrement(&ref)); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG left = static_cast<ULONG>(InterlockedDecrement(&ref));
+        if (left == 0) delete this;
+        return left;
+    }
+
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender,
+                                     ICoreWebView2DownloadStartingEventArgs* args) override {
+        (void)sender;
+        if (args == nullptr) return S_OK;
+
+        std::wstring suggested;
+        LPWSTR raw_path = nullptr;
+        if (SUCCEEDED(args->get_ResultFilePath(&raw_path)) && raw_path != nullptr) {
+            suggested = raw_path;
+            CoTaskMemFree(raw_path);
+        }
+        const std::wstring name = file_name_of(suggested);
+        log_line(L"下载开始: " + (suggested.empty() ? std::wstring(L"（浏览器未给出路径）") : suggested));
+
+        // 原位置能写就不插手，保持浏览器默认体验（下载气泡里还是用户熟悉的目录）
+        bool redirected = false;
+        std::wstring target = suggested;
+        const std::wstring dir = dir_name_of(suggested);
+        if (dir.empty() || !can_write_dir(dir)) {
+            const std::wstring fallback = pick_download_dir(suggested);
+            if (!fallback.empty() && !name.empty()) {
+                target = unique_download_path(fallback, name);
+                if (FAILED(args->put_ResultFilePath(target.c_str()))) {
+                    log_line(L"改写下载路径失败，仍用原位置: " + target);
+                    target = suggested;
+                } else {
+                    redirected = true;
+                    log_line(L"默认下载目录不可写，改存到: " + target);
+                }
+            } else if (fallback.empty()) {
+                log_line(L"所有候选下载目录都不可写，交给浏览器自行处理（可能会报无权限）");
+            }
+        }
+
+        ICoreWebView2DownloadOperation* operation = nullptr;
+        if (SUCCEEDED(args->get_DownloadOperation(&operation)) && operation != nullptr) {
+            EventRegistrationToken token{};
+            operation->add_StateChanged(new DownloadStateHandler(target, suggested, redirected), &token);
+            operation->Release();
+        }
+        return S_OK;
+    }
+};
+
+// 把浏览器的「默认下载目录」挪到本进程能写的位置。
+//
+// Chromium 默认写系统的「下载」文件夹；程序被降权（Low 完整性标签）时这个目录写不了，
+// 浏览器在下载开始前就会弹「另存为」让你另挑位置 —— 而那个对话框本身也跑在降权进程里，
+// 挑哪儿都被系统拒绝，最后只剩一句「你没有权限在此位置中保存文件」。
+// 所以这里在页面加载前直接改 profile 的默认下载目录（写得了就不动，保持用户原来的体验），
+// 下载就能直接落盘，连对话框都不会弹。设置会存在 WebView2 数据目录里，下次启动沿用；
+// 哪天系统「下载」文件夹又能写了，启动时会自动改回去。
+void configure_download_folder() {
+    if (g_webview == nullptr) return;
+
+    ICoreWebView2_13* webview13 = nullptr;
+    if (FAILED(g_webview->QueryInterface(IID_ICoreWebView2_13, reinterpret_cast<void**>(&webview13))) ||
+        webview13 == nullptr) {
+        log_line(L"默认下载目录: 当前 WebView2 运行时太旧，改不了（导出时可能弹「另存为」）");
+        return;
+    }
+
+    ICoreWebView2Profile* profile = nullptr;
+    if (FAILED(webview13->get_Profile(&profile)) || profile == nullptr) {
+        webview13->Release();
+        log_line(L"默认下载目录: 拿不到浏览器配置，保持系统默认");
+        return;
+    }
+    webview13->Release();
+
+    std::wstring current;
+    LPWSTR raw = nullptr;
+    if (SUCCEEDED(profile->get_DefaultDownloadFolderPath(&raw)) && raw != nullptr) {
+        current = raw;
+        CoTaskMemFree(raw);
+    }
+
+    // 首选系统的「下载」文件夹（正常安装就是它）；它写不了才退回程序目录，
+    // 这样用户以后把完整性标签修好，下次启动会自动回到真正的下载文件夹。
+    const std::wstring system_downloads = user_downloads_dir();
+    const bool system_ok = !system_downloads.empty() && can_write_dir(system_downloads);
+    const std::wstring desired =
+        system_ok ? system_downloads
+                  : pick_download_dir(current.empty() ? std::wstring() : join(current, L"radmusic-download.rsk"));
+
+    if (desired.empty()) {
+        log_line(L"默认下载目录: " + (current.empty() ? std::wstring(L"(未设置)") : current) +
+                 L" 写不了，也没找到可写位置；导出时浏览器仍可能弹「另存为」");
+        profile->Release();
+        return;
+    }
+
+    if (current == desired) {
+        log_line(L"默认下载目录: " + desired + L"（可写）");
+        profile->Release();
+        return;
+    }
+
+    const HRESULT hr = profile->put_DefaultDownloadFolderPath(desired.c_str());
+    if (FAILED(hr)) {
+        log_line(L"默认下载目录: 改到 " + desired + L" 失败 " + hresult_text(hr) + L"（当前 " +
+                 (current.empty() ? std::wstring(L"未设置") : current) + L"），导出时可能弹「另存为」");
+    } else if (current.empty()) {
+        log_line(L"默认下载目录: " + desired + L"（可写）");
+    } else {
+        log_line(L"默认下载目录: " + current + L" 写不了，已改到 " + desired);
+    }
+    profile->Release();
+}
+
 HRESULT ControllerHandler::Invoke(HRESULT result, ICoreWebView2Controller* controller) {
     if (FAILED(result) || controller == nullptr) {
         log_line(L"WebView2 控制器创建失败 " + hresult_text(result) + L"（" + explain_env_error(result) +
                  L"），attempt=" + std::to_wstring(attempt));
 
-        // 同一环境内短重试：上一次的浏览器进程可能还在退出（0x800700AA），
-        // 或运行时装完/更新后状态还没稳定（0x8000FFFF E_UNEXPECTED）。
+        // 同一环境内短重试：上一次的浏览器进程可能还在退出（0x800700AA/0x8000FFFF）。
         // 注意：**不能**换目录重建环境 —— WebView2 在同一个 UI 线程重复创建环境会进入
-        // 未定义状态，反而把「重开一次就好」的情况变成必失败。
-        if (attempt < 2 && env != nullptr) {
-            Sleep(1000);
+        // 未定义状态，反而把「重开一次就好」的情况变成必失败。重试前先把残留浏览器进程
+        // 收掉：它不死，重试多少次都是同一个结果。
+        if (attempt < 3 && env != nullptr) {
+            reap_stale_webview2(g_user_data_base, attempt == 0 ? 400 : 800);
+            Sleep(attempt == 0 ? 800 : 1500);
             log_line(L"重试创建控制器，第 " + std::to_wstring(attempt + 1) + L" 次…");
             env->CreateCoreWebView2Controller(g_hwnd, new ControllerHandler(env, attempt + 1));
             return S_OK;
@@ -1086,6 +1516,21 @@ HRESULT ControllerHandler::Invoke(HRESULT result, ICoreWebView2Controller* contr
     EventRegistrationToken media_token{};
     g_webview->add_WebMessageReceived(new MediaMessageHandler(), &media_token);
 
+    // 下载（导出 .rsk / 分享文件）：默认下载目录写不了时改存到本进程能写的位置。
+    // DownloadStarting 在 ICoreWebView2_4 上，老运行时拿不到就跳过（日志留痕）。
+    ICoreWebView2_4* webview4 = nullptr;
+    if (SUCCEEDED(g_webview->QueryInterface(IID_ICoreWebView2_4, reinterpret_cast<void**>(&webview4))) &&
+        webview4 != nullptr) {
+        EventRegistrationToken download_token{};
+        webview4->add_DownloadStarting(new DownloadStartingHandler(), &download_token);
+        webview4->Release();
+    } else {
+        log_line(L"WebView2 运行时过旧，无法接管下载目录（导出仍可能报无权限）");
+    }
+
+    // 下载目录：写不了就先把浏览器默认下载目录挪走，否则浏览器会拿「另存为」挡住导出
+    configure_download_folder();
+
     // 系统媒体控件：窗口句柄关联 SMTC（失败只是没有任务栏媒体浮层，不影响播放）
     if (smtc_init(g_hwnd)) {
         log_line(L"SMTC 已启用（任务栏 / 音量浮层媒体控制）");
@@ -1102,6 +1547,20 @@ HRESULT ControllerHandler::Invoke(HRESULT result, ICoreWebView2Controller* contr
 HRESULT EnvHandler::Invoke(HRESULT result, ICoreWebView2Environment* env) {
     if (FAILED(result) || env == nullptr) {
         log_line(L"WebView2 环境创建失败 " + hresult_text(result) + L"（" + explain_env_error(result) + L"）");
+
+        // 环境根本没建起来，还没进到「同线程重复建环境」的雷区，可以安全地换目录再试。
+        // 典型场景：数据目录在权限受限 / 被安全软件拦住的位置，换成 %LOCALAPPDATA% 就能开。
+        if (g_env_attempt + 1 < kMaxEnvAttempts) {
+            const std::wstring app_data = local_app_dir();
+            const std::wstring alt = app_data.empty() ? std::wstring() : join(app_data, L"RadMusic\\WebView2");
+            if (!alt.empty() && lower_copy(alt) != lower_copy(g_user_data_base)) {
+                log_line(L"改用备用数据目录重试: " + alt);
+                reap_stale_webview2(alt, 800);
+                g_user_data_base = alt;
+                if (start_environment(alt, g_env_attempt + 1)) return S_OK;
+            }
+        }
+
         show_message(L"WebView2 环境初始化失败（" + hresult_text(result) + L"）：" + explain_env_error(result) +
                          L"\n\n请关掉本窗口，等 3 秒后重新打开；\n"
                          L"或结束任务管理器里残留的 radmusic_desktop.exe / msedgewebview2.exe。\n\n"
@@ -1162,6 +1621,9 @@ bool init_webview() {
     }
 
     log_line(L"WebView2 数据目录: " + data_dir);
+    // 上一个实例的浏览器进程可能还锁着这个数据目录（见 reap_stale_webview2 的注释）。
+    // 放在创建环境之前收拾，比失败后重试更省事：一次就干净。
+    reap_stale_webview2(data_dir, 1500);
     g_create_env = create_env;
     g_user_data_base = data_dir;
     return start_environment(data_dir, 0);
@@ -1178,9 +1640,19 @@ void shutdown_everything() {
         g_controller->Close();
         g_controller->Release();
         g_controller = nullptr;
-        // 给 WebView2 浏览器进程一点时间退出并释放 user data 目录，
-        // 否则「关掉立刻又打开」会撞上 ERROR_BUSY
-        Sleep(400);
+        // Close() 是异步的，浏览器进程要自己收尾释放 user data 目录。以前这里死等 400ms，
+        // 经常不够：残留的 msedgewebview2 继续锁着 EBWebView\lockfile，下次启动就报
+        // 0x8000FFFF，它自己还会弹「Windows 无法访问指定设备、路径或文件」。
+        // 现在等 lockfile 真正能独占（最多 2.5 秒），漏网的再收掉。
+        if (g_user_data_base.empty()) {
+            Sleep(400);
+        } else {
+            const std::wstring lock = join(g_user_data_base, L"EBWebView\\lockfile");
+            if (!wait_file_release(lock, 2500)) {
+                log_line(L"浏览器进程没在 2.5 秒内释放数据目录，主动清理");
+                reap_stale_webview2(g_user_data_base, 0);
+            }
+        }
     }
     if (g_server_owned && g_server.hProcess != nullptr) {
         log_line(L"关闭流程：请服务端退出…");
@@ -1458,6 +1930,22 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd) {
                 break;
             }
             Sleep(100);
+        }
+        if (!ready) {
+            // 子进程退出不等于没有服务：排他绑定下，我们的实例会因为「端口已被占用」立刻
+            // 退出，而端口上其实有一个（哪怕卡住的）服务端。最后再给它 2 秒，能连上就复用，
+            // 不弹错误框 —— 否则用户看到的是「20 秒没监听端口」，但 netstat 里明明有。
+            for (int i = 0; i < 20 && !ready; ++i) {
+                if (port_alive(g_port, 150)) {
+                    ready = true;
+                    break;
+                }
+                Sleep(100);
+            }
+            if (ready) {
+                spawned = false;   // 不是我们拉起来的了，退出时别去关它
+                log_line(L"服务端已退出，但端口由已有实例接管，改为复用");
+            }
         }
         if (!ready) {
             const std::wstring tail = tail_of_file(server_output_log(plan), 1500);

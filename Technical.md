@@ -409,6 +409,27 @@ build/radmusic_tests.exe -v           # 列出每个用例名
 另外 WebView2 报 `0x800700AA` 时，多半是上一次的浏览器进程还没退干净 —— 新版会自动重试并换备用数据目录，
 实在不行结束任务管理器里残留的 `msedgewebview2.exe`、或重启电脑后重试。
 
+**导出 `.rsk` / `.rdl` 点保存就弹「你没有权限在此位置中保存文件」？**
+这是程序的 Low 完整性标签在作祟（有些工作区 / 沙箱会让里面的 exe 继承 Low 标签，进程随之降权），
+进程写不了系统的 `%USERPROFILE%\Downloads`。Chromium 遇到写不进去的下载目录时会先弹「另存为」，
+而那个对话框也跑在降权进程里，挑哪个位置都会被系统拒绝，最后只剩这句提示。
+新版桌面壳在页面加载前就改掉 WebView2 的默认下载目录（`ICoreWebView2Profile::DefaultDownloadFolderPath`）：
+系统「下载」文件夹能写就照旧，写不了就换到 `<程序目录>\Downloads`（再不行 `%LOCALAPPDATA%\RadMusic\Downloads`），
+于是下载直接落盘，连「另存为」都不弹。实际目录记在 `desktop.log`（`默认下载目录: …`）。
+想彻底恢复系统默认目录，对程序目录里的 exe 跑一次 `icacls radmusic_desktop.exe /setintegritylevel Medium`
+（安装包安装的版本会自动做这一步），下次启动会自动改回去。
+
+**点了「打开所在文件夹」没反应？**
+还是 Low 完整性标签：Windows 会拦下降权进程一切「唤出资源管理器」的请求 —— `explore` 直接返回
+`SE_ERR_ACCESSDENIED`（ShellExecute 返回 5），`explorer /select` 则可能返回「成功」却只留下一个卡死的
+`explorer.exe` 子进程，窗口永远不出现；Edge 下载面板里自带的「打开文件夹」也是同一个原因被拦下的。
+新版服务端在动手之前先查自己的完整性级别（`process_is_low_integrity()`）：低权限时不调 ShellExecute，
+直接返回明确原因（1011，`data` 里带 `path` / `folder` / `low_integrity`），前端弹窗把文件位置摆出来并支持
+「复制路径」，粘贴到资源管理器地址栏即可；下载列表、导出结果弹窗、皮肤备份的「打开目录」都走同一套提示。
+彻底修复仍然是给 exe 加回 Medium：在普通 PowerShell 里执行
+`icacls radmusic_desktop.exe radmusic_server.exe /setintegritylevel Medium`，然后重启程序
+（安装包安装的版本会自动做这一步）。
+
 **改了前端没生效？**
 前端是纯静态文件，刷新浏览器即可（静态响应带 `Cache-Control: no-cache`）。改了后端必须重新编译并重启进程。
 
@@ -437,10 +458,28 @@ build/radmusic_tests.exe -v           # 列出每个用例名
 
 ## 更新日志
 
+### v0.17.3（`release` 频道 / 正式版）
+
+v0.17.3 是 rc1 的正式发布版：包含 `v0.17.2-rc1-dev` 的桌面更新安装修复，以及随后一批低权限环境、服务端稳定性、皮肤与音源 ID 修复。更新时选「正式版」频道即可收到。
+
+- **桌面端更新显示安装向导**：外壳拉起安装包不再传静默开关，可改目录 / 看进度 / 取消；PowerShell 仅作旧版兜底，安装包的 `[Run]` 用 `icacls` 把两个 exe 抬回 Medium（详见下方 `v0.17.2-rc1-dev` 条目）。
+- **低权限环境下导出与「打开所在文件夹」不再假装成功**：下载目录先探测可写性，不可写就回退到程序目录 / `%LOCALAPPDATA%` 并把真实路径回传页面；服务端先查完整性级别，低权限时不调 ShellExecute，直接返回原因与路径，前端新 `web/reveal.js` 统一弹窗并支持复制路径。排错说明见[常见问题](#常见问题)。
+- **服务端不再泄漏监听 socket**：插件子进程继承句柄会让服务端退出后端口仍保持 LISTENING，新实例永远连不上；Windows 改用 `SO_EXCLUSIVEADDRUSE` 排他绑定，监听与连接 socket 都清掉继承标志。
+- **端口占用提示可操作**：监听失败时保留真实错误码（不被 `close_socket` 冲掉），并提示「可能还有另一个服务端或插件进程握着端口」。
+- **清理残留 WebView2 进程**：关窗后异步退出的浏览器进程会锁住 `EBWebView/lockfile`，导致新实例报 `0x8000FFFF` 或弹出系统错误框；启动前按命令行中的用户数据目录精确识别（不误杀其他 WebView2 应用），先等其自行退出，超时才结束。
+- **皮肤包可带走动态壁纸**：`.rsk` 现在把视频 / GIF 壁纸文件本身（≤ 64 MB）一起打包，导入时回传到本机曲库；以前只存地址，换设备后就是黑屏或加载失败的 `<video>`。
+- **安卓视频壁纸兜底**：自动播放被系统拦下时等首次触摸补播，并把视频帧搬到 canvas 上屏；4K / HEVC 等解不出的情况在设置页给出「换 1080p H.264」提示。
+- **歌手收藏与 ID 归一化**：前端、安卓端 B 站 / 网易云插件统一剥掉 `source_id` 的音源前缀，旧收藏自动修复去重；网易云 HTTP 200 但 `code >= 400` 不再被当成有效资料，避免歌手页退化成「未知歌手」空壳。
+- **版本号**：回落值统一为 `0.17.3`（`version.hpp` / `Makefile` / `CMakeLists.txt` / 安卓 `BuildConfigVersion`，versionCode `1703090`；发布流水线仍以 tag 为准）。
+
+> 本发版不含用户曲库与 cookie。
+
 ### v0.17.2-rc1-dev（`dev` 频道 / prerelease）
 
 - **桌面端更新不再静默安装**：外壳拉起安装包时不再传 `/VERYSILENT /SUPPRESSMSGBOXES /NOCANCEL /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS`，只保留 `/DIR=<安装目录> /LOG=<updates>\installer.log`，正常显示 Inno 安装向导（可以改目录、看进度、取消）；装完仍由安装包的 `[Run]` 项重新拉起程序。PowerShell 兜底脚本同步改成同样的参数。安装包仍会先复制到 `%LOCALAPPDATA%\RadMusic\updates` 再运行，避开低完整性目录。
 - **安装包自动修正 exe 的完整性标签**：某些沙箱 / 受保护目录（例如 `G:\` 工作区）会让安装出来的文件继承 Low 标签，之后桌面壳被降权，暂存更新包时写 `%LOCALAPPDATA%` 会失败（Error 5）。安装程序的 `[Run]` 现在会在启动程序前用 `icacls` 把 `radmusic_desktop.exe` / `radmusic_server.exe` 抬回 Medium；普通目录里本来就是 Medium，属于无害的 no-op。
+- **导出 `.rsk` 不再报「没有权限」**：根因是桌面壳从带 Low 完整性标签的目录启动时会被降权，写不了系统的 `%USERPROFILE%\Downloads`。Chromium 在下载目录不可写时会先弹「另存为」，而那个对话框同样跑在降权进程里，选哪个位置都被拒绝，于是只剩一句「你没有权限在此位置中保存文件」。现在外壳在页面加载前就用 `ICoreWebView2Profile::DefaultDownloadFolderPath` 把默认下载目录换成可写位置（系统「下载」能写就照旧；否则 `<程序目录>\Downloads` → `%LOCALAPPDATA%\RadMusic\Downloads`，并记进 `desktop.log`），下载直接落盘、不再弹对话框；用户以后修好完整性标签，下次启动会自动改回系统目录。另外仍保留 `ICoreWebView2_4::add_DownloadStarting` 作为兜底：万一目标目录临时变得不可写，就改存到同名不冲突的路径、把结果写日志并用 toast 回传页面（下载中断时也会把原因翻成中文）。
+- **「打开所在文件夹」不再点了没反应**：同一个 Low 标签还会让资源管理器彻底打不开 —— `ShellExecute("explore")` 返回 `SE_ERR_ACCESSDENIED`，`explorer /select` 则可能返回「成功」而窗口永不出现（还会留下一个卡死的 `explorer.exe` 子进程），前端照着返回码弹「已打开」，用户看到的却是毫无反应。现在 `reveal_in_file_manager()` 先查进程完整性级别：低权限时不调 ShellExecute，直接返回明确原因（1011，`data` 里带 `path` / `folder` / `low_integrity`），前端（新 `web/reveal.js`）弹窗展示文件位置并支持「复制路径」，同时说明原因与 `icacls ... /setintegritylevel Medium` 的彻底修法；下载列表、导出结果弹窗、皮肤备份「打开目录」都统一走这里，`openBackupFolder()` 也不再拿「备份目录还没生成」糊弄真实失败。
 - **版本号**：回落值统一为 `0.17.2-rc1-dev`（`version.hpp` / `Makefile` / `CMakeLists.txt` / 安卓 `BuildConfigVersion`，versionCode `1702000`；发布流水线仍以 tag 为准）。
 
 ### v0.17.2-canary（`canary` 频道 / prerelease）

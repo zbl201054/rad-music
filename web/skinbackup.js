@@ -5,9 +5,10 @@
 // 还能直接发给别人。
 //
 // 防刷：外观没变就不写；同一分钟内反复改只覆盖同一份文件；服务端只保留最近 12 份。
-import { API_BASE, api } from './api.js';
+import { API_BASE, api, toast } from './api.js';
 import { normalizeAppearance, readLocalBg } from './appearance.js';
 import { buildSkinFile } from './skinfile.js';
+import { revealInFolder } from './reveal.js';
 
 const LAST_KEY = 'radmusic.backup.key';
 const AUTHOR_KEY = 'radmusic.skinAuthor';
@@ -145,7 +146,13 @@ export async function deleteBackup(name) {
 
 export async function openBackupFolder() {
   const list = await listBackups();
-  if (!list.ok || !list.dir) return false;
-  const result = await api('POST', '/music/open-folder', {path: list.dir});
-  return result.code === 0;
+  if (!list.ok) {
+    toast(list.error || '读取备份列表失败', 'error');
+    return false;
+  }
+  if (!list.dir) {
+    toast('备份目录还没生成', 'error');
+    return false;
+  }
+  return revealInFolder(list.dir, '已打开备份目录');
 }

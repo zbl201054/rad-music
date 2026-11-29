@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <string>
 #include <system_error>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -45,6 +46,40 @@ std::wstring to_wide(const std::string& text) {
 
 }  // namespace
 
+#ifdef _WIN32
+// 当前进程的完整性级别（RID）是否低于 Medium：0x0000 不可信 / 0x1000 Low / 0x2000 Medium。
+// 结果缓存一次 —— 进程的令牌在生命周期内不会变。
+bool process_is_low_integrity() {
+    static const bool low = [] {
+        HANDLE token = nullptr;
+        if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+        DWORD size = 0;
+        ::GetTokenInformation(token, TokenIntegrityLevel, nullptr, 0, &size);
+        if (size == 0) {
+            ::CloseHandle(token);
+            return false;
+        }
+        std::vector<unsigned char> buffer(size);
+        bool result = false;
+        if (::GetTokenInformation(token, TokenIntegrityLevel, buffer.data(), size, &size)) {
+            const auto* label = reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(buffer.data());
+            if (label->Label.Sid != nullptr) {
+                const DWORD count = *::GetSidSubAuthorityCount(label->Label.Sid);
+                if (count > 0) {
+                    const DWORD rid = *::GetSidSubAuthority(label->Label.Sid, count - 1);
+                    result = rid < 0x2000;   // < SECURITY_MANDATORY_MEDIUM_RID
+                }
+            }
+        }
+        ::CloseHandle(token);
+        return result;
+    }();
+    return low;
+}
+#else
+bool process_is_low_integrity() { return false; }
+#endif
+
 std::string containing_folder(const std::string& path) {
     if (path.empty()) return std::string();
     std::error_code ec;
@@ -65,6 +100,14 @@ Status reveal_in_file_manager(const std::string& path) {
     }
 
 #ifdef _WIN32
+    // 低完整性（Low IL）进程打不开资源管理器：ShellExecute 会返回 5（拒绝访问），
+    // 或者拉起一个卡死的 explorer.exe 子进程而窗口永不出现。直接说明原因，
+    // 别让前端以为「已打开」、也别再往进程表里塞卡死的 explorer。
+    if (process_is_low_integrity()) {
+        return Status::error(ErrorCode::RequestFailed,
+                             "程序以低权限（Low 完整性）运行，Windows 不允许它打开资源管理器");
+    }
+
     // explorer 的 /select, 参数要求绝对路径 + 反斜杠分隔
     const std::wstring wide = to_wide(native_absolute(target));
     if (wide.empty()) return Status::error(ErrorCode::RequestFailed, "路径编码转换失败: " + path);

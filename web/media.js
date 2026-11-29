@@ -9,7 +9,7 @@
 // 桌面壳用 WebView2 的 postMessage（"media|..."），安卓壳用 RadMusicNative.mediaUpdate。
 // 没有任何宿主（普通浏览器）时整个模块是空操作。
 
-import { coverUrl } from './api.js';
+import { coverUrl, toast } from './api.js';
 
 let host = null;
 let api = null;
@@ -98,6 +98,20 @@ function sync(force = false) {
   post(encodePayload(state));
 }
 
+// 宿主 → 页面：桌面壳回报下载（导出 .rsk、分享文件）的落盘结果。
+// 壳会在默认下载目录写不了时把文件改存到程序能写的位置，这时必须告诉用户真实路径，
+// 否则用户只看到「没有权限」，其实文件已经存下来了。
+function onShellMessage(event) {
+  const data = event && event.data;
+  if (!data || data.type !== 'download') return;
+  if (data.state === 'completed') {
+    // 只有被改存过才需要提示：默认目录正常时浏览器自己的下载气泡已经够用
+    if (data.redirected && data.path) toast('默认下载位置不可写，已保存到 ' + data.path, 'info');
+  } else if (data.state === 'interrupted') {
+    toast('导出失败：' + (data.reason || '未知原因'), 'error');
+  }
+}
+
 function command(action, positionMs) {
   if (!api) return;
   switch (String(action || '')) {
@@ -138,6 +152,17 @@ export function initMediaBridge(playbackApi) {
   api = playbackApi || null;
   host = detectHost();
   window.RadMusicMedia = {command, sync: () => sync(true)};
+
+  // 桌面壳 → 页面：下载结果通知（见 onShellMessage）；不影响播放，所以放在
+  // 「没有播放器 api 就早退」之前注册。
+  if (host === 'desktop') {
+    try {
+      window.chrome.webview.addEventListener('message', onShellMessage);
+    } catch (error) {
+      /* 老版本 WebView2 没暴露 addEventListener，忽略即可 */
+    }
+  }
+
   if (!host || !api) return null;
 
   // 页面被关闭（桌面壳退到托盘 / 手机划掉任务）时告诉宿主「停止」，别留一条僵尸媒体通知。

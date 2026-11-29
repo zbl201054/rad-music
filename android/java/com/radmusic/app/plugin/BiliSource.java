@@ -528,6 +528,18 @@ final class BiliSource implements Source {
     private static String idOf(JSONObject params) {
         String id = params.optString("id", "");
         if (id.isEmpty()) id = params.optString("item_id", "");
+        return bareId(id);
+    }
+
+    /**
+     * 去掉音源前缀："bilibili:12345" → "12345"。
+     * 收藏 / 路由里偶尔会把 source_id 整串当 id 传进来，不剥掉会当成非法 mid。
+     */
+    private static String bareId(String id) {
+        int cut = id.indexOf(':');
+        if (cut <= 0) return id;
+        String head = id.substring(0, cut);
+        if (head.matches("[a-zA-Z][a-zA-Z0-9_.-]{0,15}")) return id.substring(cut + 1);
         return id;
     }
 
@@ -1353,7 +1365,7 @@ final class BiliSource implements Source {
     }
 
     private JSONObject getArtist(JSONObject params) throws JSONException, PluginError {
-        String mid = params.optString("id", params.optString("item_id", "")).trim();
+        String mid = bareId(params.optString("id", params.optString("item_id", "")).trim());
         if (!mid.matches("\\d+")) throw new PluginError(1007, "缺少 UP 主 mid（数字）");
         JSONObject info = accInfo(mid);
         JSONArray hot = new JSONArray();

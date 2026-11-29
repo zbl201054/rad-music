@@ -80,6 +80,8 @@ desktop/data_root.txt
 desktop/debug.log
 # 桌面壳就地运行留下的 WebView2 用户数据（含缓存 / Cookie，绝不入库）与安装包残留
 desktop/WebView2Data/
+# 系统「下载」文件夹不可写时的兜底落盘目录（导出 .rsk / .rdl 会在这里留下用户文件）
+desktop/Downloads/
 desktop/unins000.dat
 desktop/r_*.json
 desktop/使用说明.txt

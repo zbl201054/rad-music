@@ -14,7 +14,16 @@
 const LOCAL_SIG = 0x04034b50;
 const CENTRAL_SIG = 0x02014b50;
 const EOCD_SIG = 0x06054b50;
-const MIME_BY_EXT = {jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif'};
+const MIME_BY_EXT = {
+  jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif',
+  // 动态壁纸也要能装进 .rsk：视频按原样存（zip 是 store 模式，不浪费 CPU 压不可压的数据）
+  mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm'
+};
+
+// 会动的壁纸（video / GIF）不能塞 localStorage（配额几 MB），导入时要走服务端落盘
+function isDynamicMime(mime) {
+  return /^video\//i.test(mime) || /^image\/gif$/i.test(mime);
+}
 
 const CRC_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -200,6 +209,8 @@ function extFromMime(mime) {
   if (/png/i.test(mime)) return 'png';
   if (/webp/i.test(mime)) return 'webp';
   if (/gif/i.test(mime)) return 'gif';
+  if (/webm/i.test(mime)) return 'webm';
+  if (/mp4|m4v/i.test(mime)) return 'mp4';
   return 'jpg';
 }
 
@@ -347,7 +358,10 @@ export function skinSignature({name, author, theme, colorScheme, appearance, ima
 /**
  * 生成 .rsk 的字节。
  * @param {{name: string, author?: string, note?: string, theme: string, colorScheme: string,
- *          appearance: object, imageDataUrl?: string, password?: string}} skin
+ *          appearance: object, imageDataUrl?: string, mediaBytes?: Uint8Array, mediaMime?: string,
+ *          password?: string}} skin
+ *   mediaBytes 给动态壁纸（视频 / GIF）用：以前 .rsk 只记壁纸地址，换台设备就是 404，
+ *   导入后只剩一个「放不出来」的播放占位图。现在原文件直接打进包里。
  * @returns {Promise<Uint8Array>}
  */
 export async function buildSkinFile(skin) {
@@ -362,7 +376,11 @@ export async function buildSkinFile(skin) {
   let imageName = '';
   let imageBytes = null;
   let imageMime = '';
-  if (skin.imageDataUrl) {
+  if (skin.mediaBytes && skin.mediaBytes.length) {
+    imageMime = String(skin.mediaMime || 'application/octet-stream');
+    imageBytes = skin.mediaBytes;
+    imageName = 'wallpaper.' + extFromMime(imageMime);
+  } else if (skin.imageDataUrl) {
     const parsed = dataUrlToBytes(skin.imageDataUrl);
     if (parsed) {
       imageMime = parsed.mime;
@@ -390,6 +408,7 @@ export async function buildSkinFile(skin) {
     const entries = [];
     if (imageBytes) {
       meta.image = imageName;
+      meta.image_mime = imageMime;
       entries.push({name: imageName, data: imageBytes});
     }
     entries.unshift({name: 'skin.json', data: new TextEncoder().encode(JSON.stringify(meta, null, 2))});
@@ -438,7 +457,8 @@ export async function buildSkinFile(skin) {
  * 解析 .rsk（支持 v1 明文 / v2 明文 / v2 加密）。
  * @param {Uint8Array} bytes
  * @param {{password?: string}} [options]
- * @returns {Promise<{meta: object, imageDataUrl: string, signatureOk: boolean|null, encrypted: boolean,
+ * @returns {Promise<{meta: object, imageDataUrl: string, mediaBytes: Uint8Array|null, mediaMime: string,
+ *                    signatureOk: boolean|null, encrypted: boolean,
  *                    needPassword: boolean, author: string}>}
  */
 export async function parseSkinFile(bytes, {password = ''} = {}) {
@@ -457,7 +477,10 @@ export async function parseSkinFile(bytes, {password = ''} = {}) {
   // ---- 加密包：先拿到外观与壁纸，之后走同一条校验路径
   if (meta.encrypted) {
     if (!password) {
-      return {meta, imageDataUrl: '', signatureOk: null, encrypted: true, needPassword: true, author};
+      return {
+        meta, imageDataUrl: '', mediaBytes: null, mediaMime: '',
+        signatureOk: null, encrypted: true, needPassword: true, author
+      };
     }
     const kdf = meta.kdf || {};
     const salt = base64ToBytes(kdf.salt);
@@ -481,11 +504,19 @@ export async function parseSkinFile(bytes, {password = ''} = {}) {
       note: inner.note || meta.note || ''
     });
     let imageDataUrl = '';
+    let mediaBytes = null;
+    let mediaMime = '';
     if (meta.image) {
       const imageEntry = entries.find((entry) => entry.name === meta.image);
       if (imageEntry) {
-        const imageBytes = await aesDecrypt(key, base64ToBytes(meta.image_nonce), imageEntry.data);
-        imageDataUrl = bytesToDataUrl(imageBytes, meta.image_mime || 'image/jpeg');
+        const rawBytes = await aesDecrypt(key, base64ToBytes(meta.image_nonce), imageEntry.data);
+        const mime = meta.image_mime || 'image/jpeg';
+        if (isDynamicMime(mime)) {
+          mediaBytes = rawBytes;
+          mediaMime = mime;
+        } else {
+          imageDataUrl = bytesToDataUrl(rawBytes, mime);
+        }
       }
     }
     const expected = skinSignature({
@@ -495,6 +526,8 @@ export async function parseSkinFile(bytes, {password = ''} = {}) {
     return {
       meta,
       imageDataUrl,
+      mediaBytes,
+      mediaMime,
       signatureOk: meta.signature ? meta.signature === expected : false,
       encrypted: true,
       needPassword: false,
@@ -505,11 +538,20 @@ export async function parseSkinFile(bytes, {password = ''} = {}) {
   // ---- 明文包（v1 没有 appearance 时视为非法）
   if (!meta.appearance) throw new Error('skin.json 内容不符合皮肤格式');
   let imageDataUrl = '';
+  let mediaBytes = null;
+  let mediaMime = '';
   if (meta.image) {
     const imageEntry = entries.find((entry) => entry.name === meta.image);
     if (imageEntry) {
       const ext = String(meta.image).split('.').pop().toLowerCase();
-      imageDataUrl = bytesToDataUrl(imageEntry.data, MIME_BY_EXT[ext] || 'image/jpeg');
+      const mime = MIME_BY_EXT[ext] || meta.image_mime || 'image/jpeg';
+      if (isDynamicMime(mime)) {
+        // 视频 / GIF：原样交给导入方上传到本机服务端，别转 base64 再塞 localStorage
+        mediaBytes = imageEntry.data;
+        mediaMime = mime;
+      } else {
+        imageDataUrl = bytesToDataUrl(imageEntry.data, mime);
+      }
     }
   }
   let signatureOk = null;   // v1 皮肤包没有签名，不判断
@@ -520,7 +562,7 @@ export async function parseSkinFile(bytes, {password = ''} = {}) {
     });
     signatureOk = meta.signature === expected;
   }
-  return {meta, imageDataUrl, signatureOk, encrypted: false, needPassword: false, author};
+  return {meta, imageDataUrl, mediaBytes, mediaMime, signatureOk, encrypted: false, needPassword: false, author};
 }
 
 // 触发浏览器下载（webview 里会走默认下载行为）

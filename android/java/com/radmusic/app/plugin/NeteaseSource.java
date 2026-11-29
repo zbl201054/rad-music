@@ -921,14 +921,19 @@ final class NeteaseSource implements Source {
             // /api/v1/artist/{id}：明文公开接口，一次给齐头像 / 别名 / 简介 / 作品数量 + 热门歌曲。
             // 旧实现只调 /api/artist/top/song，头像与简介只能写空，导致歌手页和收藏列表整片没有图。
             JSONObject payload = get("/api/v1/artist/" + BiliSource.encode(id), null);
-            info = payload.optJSONObject("artist");
-            rawSongs = payload.optJSONArray("hotSongs");
+            // 网易云对参数不合法只回 code=400 的 JSON（HTTP 仍是 200），不能只看有没有抛异常
+            if (payload.optInt("code", 200) < 400) {
+                info = payload.optJSONObject("artist");
+                rawSongs = payload.optJSONArray("hotSongs");
+            } else {
+                Http.log("网易云歌手详情返回 " + payload.optInt("code", 0) + "：" + payload.optString("msg", ""));
+            }
         } catch (PluginError e) {
             Http.log("网易云歌手详情接口失败，退回热门歌曲接口：" + e.getMessage());
         }
         if (rawSongs == null || rawSongs.length() == 0) {
             JSONObject top = get("/api/artist/top/song", single("id", id));
-            rawSongs = top.optJSONArray("songs");
+            rawSongs = top.optInt("code", 200) < 400 ? top.optJSONArray("songs") : null;
         }
         String name = info == null ? "" : info.optString("name", "");
         String pic = info == null ? ""
@@ -978,9 +983,13 @@ final class NeteaseSource implements Source {
                 hot.put(item);
             }
         }
+        // 两个接口都查不到东西：宁可报错，也别返回一个「未知歌手」的空壳页
+        if (name.isEmpty() && hot.length() == 0) {
+            throw new PluginError(1004, "网易云没有这位歌手的信息（ID：" + id + "）");
+        }
         JSONObject out = new JSONObject();
         out.put("platform", "netease");
-        out.put("source_id", "netease:" + id);
+        out.put("source_id", id);
         out.put("id", id);
         out.put("name", name.isEmpty() ? "未知歌手" : name);
         out.put("avatar", pic);
@@ -1046,6 +1055,21 @@ final class NeteaseSource implements Source {
         String id = params.optString("id", "");
         if (id.isEmpty()) id = params.optString("item_id", "");
         if (id.isEmpty()) throw new PluginError(1007, "缺少曲目 id");
+        return bareId(id);
+    }
+
+    /**
+     * 去掉音源前缀："netease:6452" → "6452"。
+     *
+     * 前端收藏 / 其它音源偶尔会把 source_id 整串当 id 传进来，而网易云对带前缀的 id
+     * 只回 {"code":400,"msg":"参数错误"}（HTTP 200，不抛异常）—— 插件若不剥掉就会
+     * 拿到空的数据结构，歌手页于是显示成「未知歌手」。
+     */
+    private static String bareId(String id) {
+        int cut = id.indexOf(':');
+        if (cut <= 0) return id;
+        String head = id.substring(0, cut);
+        if (head.matches("[a-zA-Z][a-zA-Z0-9_.-]{0,15}")) return id.substring(cut + 1);
         return id;
     }
 

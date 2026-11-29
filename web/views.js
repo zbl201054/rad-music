@@ -15,6 +15,8 @@ import {
   sharePlaylistFile, exportPlaylistPackage, playlistShareMenu, openLibraryExportDialog,
   pickAndImportShare, importShareFiles, SHARE_ACCEPT
 } from './share.js';
+// 「打开所在文件夹」：打不开时统一弹窗说明（见 reveal.js）
+import { revealInFolder } from './reveal.js';
 
 // ---------------------------------------------------------------- 小工具
 // 封面可能是在线 URL、data: URL，或曲库相对路径 covers/<hash>.<ext>；
@@ -874,14 +876,12 @@ function downloadResultToast(result) {
 // 在系统文件管理器里定位曲目的本地文件（需要已经落盘，在线占位记录会报错）
 async function openTrackFolder(track) {
   if (!track) return;
-  const response = await api('POST', '/music/open-folder', {sha: track.sha});
-  toast(response.code === 0 ? '已打开文件所在位置' : errText(response), response.code === 0 ? 'ok' : 'error');
+  await revealInFolder({sha: track.sha}, '已打开文件所在位置');
 }
 
 // 打开下载落盘根目录（tracks/）
 async function openDownloadFolder() {
-  const response = await api('POST', '/music/open-folder', {});
-  toast(response.code === 0 ? '已打开下载目录' : errText(response), response.code === 0 ? 'ok' : 'error');
+  await revealInFolder({}, '已打开下载目录');
 }
 
 async function downloadLocal(track) {
@@ -3230,8 +3230,7 @@ async function refreshDownloads(root, quiet = false) {
   $$('[data-dl-resume]', host).forEach((button) => button.addEventListener('click', () => action(button.dataset.dlResume, 'resume')));
   $$('[data-dl-cancel]', host).forEach((button) => button.addEventListener('click', () => action(button.dataset.dlCancel, 'cancel')));
   $$('[data-dl-folder]', host).forEach((button) => button.addEventListener('click', async () => {
-    const response = await api('POST', '/music/open-folder', {task_id: button.dataset.dlFolder});
-    toast(response.code === 0 ? '已打开文件所在位置' : errText(response), response.code === 0 ? 'ok' : 'error');
+    await revealInFolder({task_id: button.dataset.dlFolder}, '已打开文件所在位置');
   }));
   $$('[data-dl-remove]', host).forEach((button) => button.addEventListener('click', async () => {
     const response = await api('DELETE', '/music/download/' + encodeURIComponent(button.dataset.dlRemove));
@@ -3592,7 +3591,7 @@ function renderArtistSearchResults(root) {
       const artist = list[Number(card.dataset.artist)];
       if (!artist) return;
       const plat = artist.platform || '';
-      navigate('artist', {id: plat + ':' + artist.id, title: artist.name});
+      navigate('artist', {id: plat + ':' + artistBareId(plat, artist.id), title: artist.name});
     });
   });
 }
@@ -3626,18 +3625,74 @@ function artistSongToItem(song) {
 
 function favoriteArtists() { return safeArray(state.settings.favorite_artists); }
 
+// 歌手 id 归一化：各音源返回的 source_id 前缀不统一 —— Python 版网易云给裸 id，
+// Java 版（安卓内置）给 "netease:6452"，bilibili 两边都给 "bilibili:12345"。
+// 收藏与路由统一只认裸 id，否则会拼出 netease:netease:6452 这种二级前缀，
+// 插件按错 id 查不到歌手，页面就退化成「未知歌手」的空壳。
+function artistBareId(platform, id) {
+  let value = String(id == null ? '' : id).trim();
+  for (let guard = 0; guard < 3; guard += 1) {
+    const cut = value.indexOf(':');
+    if (cut <= 0) break;
+    const head = value.slice(0, cut).trim().toLowerCase();
+    // 只剥「像音源名」的前缀，避免把真正的复合 id 拆坏
+    if (!/^[a-z][a-z0-9_.-]{0,15}$/.test(head)) break;
+    value = value.slice(cut + 1).trim();
+  }
+  return value;
+}
+
+function sameArtist(platform, id, entry) {
+  if (!entry) return false;
+  return String(entry.platform || '') === String(platform || '') &&
+    artistBareId(platform, entry.id) === artistBareId(platform, id);
+}
+
 function isFavoriteArtist(platform, id) {
-  return favoriteArtists().some((entry) => entry.platform === platform && String(entry.id) === String(id));
+  return favoriteArtists().some((entry) => sameArtist(platform, id, entry));
+}
+
+// 老收藏修复：早期版本把带前缀的 source_id 当 id 存了下来，打开必然「未知歌手」。
+// 这里统一改回裸 id 并去重，返回修好的列表 + 是否有变化（由调用方决定何时落盘，
+// 避免「修复」和「收藏」两次写回互相覆盖）。
+function normalizeFavoriteList() {
+  const list = [];
+  const seen = new Set();
+  let changed = false;
+  favoriteArtists().forEach((entry) => {
+    if (!entry || typeof entry !== 'object') { changed = true; return; }
+    const platform = String(entry.platform || '').trim();
+    const id = artistBareId(platform, entry.id);
+    if (!platform || !id) { changed = true; return; }
+    const key = platform + ':' + id;
+    if (seen.has(key)) { changed = true; return; }
+    seen.add(key);
+    if (String(entry.id) !== id) {
+      changed = true;
+      list.push(Object.assign({}, entry, {id}));
+      return;
+    }
+    list.push(entry);
+  });
+  return {list, changed};
+}
+
+function normalizedFavoriteArtists() {
+  const {list, changed} = normalizeFavoriteList();
+  if (changed) saveSettings({favorite_artists: list}).catch(() => {});
+  return list;
 }
 
 async function toggleFavoriteArtist(artist) {
-  const list = favoriteArtists().slice();
-  const index = list.findIndex((entry) => entry.platform === artist.platform && String(entry.id) === String(artist.id));
+  const platform = String(artist.platform || '').trim();
+  const artistId = artistBareId(platform, artist.id);
+  const list = normalizeFavoriteList().list;
+  const index = list.findIndex((entry) => sameArtist(platform, artistId, entry));
   let nowFav;
   if (index >= 0) { list.splice(index, 1); nowFav = false; }
   else {
     list.push({
-      platform: artist.platform, id: String(artist.id),
+      platform, id: artistId,
       name: artist.name || '',
       pic: artist.pic || artist.avatar || '',
       avatar: artist.avatar || artist.pic || '',
@@ -3660,7 +3715,7 @@ export async function renderArtists(root) {
         navigate('search');
       });
     });
-  const favs = favoriteArtists();
+  const favs = normalizedFavoriteArtists();
   if (!favs.length) {
     root.innerHTML = emptyState('还没有收藏歌手', '在搜索页切到「歌手」类型找到喜欢的歌手，进入主页即可收藏。', 'star') +
       '<div class="row" style="justify-content:center"><button class="btn primary" id="go-search">' +
@@ -3688,7 +3743,7 @@ export async function renderArtists(root) {
   $$('[data-fav]', root).forEach((card) => {
     card.addEventListener('click', () => {
       const entry = favs[Number(card.dataset.fav)];
-      if (entry) navigate('artist', {id: entry.platform + ':' + entry.id, title: entry.name});
+      if (entry) navigate('artist', {id: entry.platform + ':' + artistBareId(entry.platform, entry.id), title: entry.name});
     });
   });
 }
@@ -3697,7 +3752,8 @@ export async function renderArtist(root, params) {
   const idArg = String((params && params.id) || '').trim();
   const separator = idArg.indexOf(':');
   const platform = separator > 0 ? idArg.slice(0, separator) : 'netease';
-  const artistId = separator > 0 ? idArg.slice(separator + 1) : idArg;
+  // 老收藏里可能存着带前缀的 id（如 netease:6452），这里再剥一层
+  const artistId = artistBareId(platform, separator > 0 ? idArg.slice(separator + 1) : idArg);
   setTopbarActions('');
   root.innerHTML = spinnerRow('加载歌手信息…');
   const result = await api('POST', '/music/request', {
@@ -3708,24 +3764,33 @@ export async function renderArtist(root, params) {
     return;
   }
   const data = (result.data && result.data.result) || result.data || {};
+  // 插件查不到歌手时常常「成功返回空对象」（网易云对错 id 回 code=400 的 JSON，
+  // 插件当成 200 正常响应），渲染出来就是一页「未知歌手」。这种空壳直接报错更诚实。
+  if (!data || (!data.name && !safeArray(data.hot_songs).length)) {
+    root.innerHTML = emptyState('没取到歌手资料', '音源没有返回这位歌手的信息（ID：' + esc(artistId) + '），可以稍后重试，或回搜索页重新搜一次歌手。', 'star');
+    return;
+  }
   renderArtistDetail(root, data, platform, artistId);
 }
 
 function renderArtistDetail(root, data, platform, artistId) {
-  const id = data.source_id || data.id || artistId;
+  const id = artistBareId(platform, data.source_id || data.id || artistId);
   const name = data.name || '未知歌手';
   const alias = safeArray(data.alias).filter(Boolean);
   const pic = data.avatar || data.pic || '';
   const fav = isFavoriteArtist(platform, id);
   // 早期收藏可能没存到头像（插件当时不返回）：打开歌手页时顺手补一次，列表不再一直空图。
-  if (fav && pic) {
-    const list = favoriteArtists();
-    const entry = list.find((item) => item.platform === platform && String(item.id) === String(id));
-    if (entry && (!entry.pic || !entry.avatar)) {
+  // 顺带把带前缀的老 id 修成裸 id，两种情况合成一次写回。
+  if (fav) {
+    const {list, changed} = normalizeFavoriteList();
+    const entry = list.find((item) => sameArtist(platform, id, item));
+    let dirty = changed;
+    if (entry && pic && (!entry.pic || !entry.avatar)) {
       entry.pic = entry.pic || pic;
       entry.avatar = entry.avatar || pic;
-      saveSettings({favorite_artists: list}).catch(() => {});
+      dirty = true;
     }
+    if (dirty) saveSettings({favorite_artists: list}).catch(() => {});
   }
   const stats = [];
   if (data.album_count) stats.push('专辑 ' + data.album_count);
