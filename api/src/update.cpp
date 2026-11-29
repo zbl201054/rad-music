@@ -168,6 +168,29 @@ bool write_text_bom(const std::filesystem::path& path, const std::string& text) 
     return out.good();
 }
 
+// ---------------------------------------------------------------- 桌面壳直接拉起安装包
+//
+// 新版桌面壳启动时会在 <安装目录>/updates/shell.launch 写一个能力标记：它会在服务端退出后
+// 自己把安装包拉起来，然后再关闭自己。服务端看到这个标记就不再依赖 PowerShell 脚本 ——
+// 脚本作为「脱离父进程的定时任务」太容易被作业对象 / 安全软件 / 沙箱带走，典型症状就是
+// 点了更新、窗口没了、版本没变，updates 里只剩 apply.pending 和半截日志。
+//
+// 光有文件不够：它可能是上一次运行留下的。必须再用单实例互斥体确认外壳此刻确实活着，
+// 否则会写下一个没人执行的标记，更新就彻底卡住了（此时仍走脚本老路）。
+constexpr const char* kShellLaunchCapability = "shell.launch";
+
+bool desktop_shell_takes_installer(const std::filesystem::path& install_dir) {
+    if (install_dir.empty()) return false;
+    std::error_code code;
+    if (!std::filesystem::is_regular_file(install_dir / "updates" / kShellLaunchCapability, code)) {
+        return false;
+    }
+    HANDLE mutex = OpenMutexW(SYNCHRONIZE, FALSE, L"RadMusicDesktop_SingleInstance");
+    if (mutex == nullptr) return false;
+    CloseHandle(mutex);
+    return true;
+}
+
 // ---------------------------------------------------------------- 替换脚本的启动与会话
 //
 // 背景（实测踩过的坑）：apply() 会拉起一个 PowerShell 脚本，等本进程退出后再覆盖 exe 并重启。
@@ -432,6 +455,24 @@ std::string windows_installer_script(unsigned long wait_pid, const std::string& 
            << "  Log \"abort: old process $waitPid still alive after 90s\"\n"
            << "  Result -2\n"
            << "  exit 1\n"
+           << "}\n"
+           // 新版桌面壳会自己拉起安装包（成功后写 apply.launched）。看到能力标记就先等它一会儿：
+           // 外壳把安装包拉起来 → 脚本直接退出，绝不跑第二个安装程序；外壳没接住（崩溃 / 启动失败）
+           // → 最多等 12 秒后由脚本兜底安装。没有能力标记的旧外壳不等，立刻按老路安装。
+           << "$cap = Join-Path $updates 'shell.launch'\n"
+           << "$launched = Join-Path $updates 'apply.launched'\n"
+           << "if (Test-Path $cap) {\n"
+           << "  Log 'desktop shell can launch installer, waiting for apply.launched'\n"
+           << "  $shellDeadline = (Get-Date).AddSeconds(12)\n"
+           << "  while ((-not (Test-Path $launched)) -and ((Get-Date) -lt $shellDeadline)) {\n"
+           << "    Start-Sleep -Milliseconds 300\n"
+           << "  }\n"
+           << "  if (Test-Path $launched) {\n"
+           << "    Log 'desktop shell launched installer, script exits'\n"
+           << "    Remove-Item $MyInvocation.MyCommand.Path -Force\n"
+           << "    exit 0\n"
+           << "  }\n"
+           << "  Log 'desktop shell did not launch installer, script falls back to setup'\n"
            << "}\n"
            << "if (-not (Test-Path $setup)) { Log 'abort: setup missing'; Result -1; exit 1 }\n"
            << "Start-Sleep -Milliseconds 500\n"
@@ -1470,6 +1511,11 @@ Status UpdateService::apply_windows_installer() {
         return Status(ErrorCode::RequestFailed,
                       "更新包不是安装程序（" + installer_path + "），请重新「检查更新 → 下载」");
     }
+    // 新版桌面壳会自己拉起安装包（启动时写了 shell.launch，单实例互斥体也还在）。
+    // 这时安装包的唯一可靠交接人就是外壳：它活着、窗口在、最后才退出，正好负责「拉起安装包 → 关闭」。
+    // 仍然照常写一份 PowerShell 脚本兜底（脚本会先等外壳的 apply.launched，不会重复安装）。
+    const bool shell_launch = desktop_bundle_ && desktop_shell_takes_installer(install_dir_);
+
     // 1. 写安装脚本：等本进程退出 → 静默跑安装包（安装程序负责替换整个目录并重新拉起程序）
     const std::filesystem::path script = updates_dir_ / "apply_update.ps1";
     const std::string content = windows_installer_script(static_cast<unsigned long>(GetCurrentProcessId()),
@@ -1490,14 +1536,21 @@ Status UpdateService::apply_windows_installer() {
 
     LaunchPath path = LaunchPath::Plain;
     if (!launch_replacer(command, &path)) {
-        RM_LOG_ERROR("update", "启动安装脚本失败（" + command + "）");
-        error_ = "启动安装脚本失败（无法替换运行中的程序），下次启动会自动重试";
-        state_ = UpdateState::Failed;
-        return Status(ErrorCode::RequestFailed, error_);
+        // 外壳能接住时脚本只是兜底：PowerShell 被组策略 / 安全软件禁止启动也不该让更新失败，
+        // 继续写标记并退出，由外壳直接拉起安装包。
+        if (!shell_launch) {
+            RM_LOG_ERROR("update", "启动安装脚本失败（" + command + "）");
+            error_ = "启动安装脚本失败（无法替换运行中的程序），下次启动会自动重试";
+            state_ = UpdateState::Failed;
+            return Status(ErrorCode::RequestFailed, error_);
+        }
+        RM_LOG_WARN("update", "安装脚本没能启动（外壳将直接拉起安装包，忽略）：" + command);
+    } else {
+        RM_LOG_WARN("update", std::string("已启动安装脚本（方式=") + launch_path_name(path) +
+                                  (apply_attempt_ > 0 ? "，续装第 " + std::to_string(apply_attempt_) + " 次" : "") +
+                                  (shell_launch ? "；桌面壳将直接拉起安装包并关闭" : "") +
+                                  "），退出后静默安装：" + installer_path);
     }
-    RM_LOG_WARN("update", std::string("已启动安装脚本（方式=") + launch_path_name(path) +
-                              (apply_attempt_ > 0 ? "，续装第 " + std::to_string(apply_attempt_) + " 次" : "") +
-                              "），退出后静默安装：" + path_to_utf8(archive_path_));
 
     if (!request_exit) {
         RM_LOG_ERROR("update", "宿主没有注入 request_exit，安装脚本会等 90 秒后放弃");

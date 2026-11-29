@@ -67,6 +67,10 @@ struct AppSettings {
     // 检查更新：下载完成后自动安装并重启（10 秒倒计时，期间可取消）
     bool update_auto_apply = true;
 
+    // 收藏的歌手：[{platform, id, name, pic, avatar, alias[]}]
+    // 前端「歌手」页收藏按钮写这里，重启 / 换设备（导入备份）后仍能还原。
+    json::Value favorite_artists = json::Value::array();
+
     // 插件启用状态：{plugin_id: bool}
     json::Value plugin_enabled = json::Value::object();
     // 插件级持久化值：{plugin_id: {key: value, ...}}（设置页「插件设置」用）

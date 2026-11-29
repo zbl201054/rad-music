@@ -1,4 +1,6 @@
-# Rad Music
+# Rad Music 桌面端
+
+> 本文件是桌面端历史说明。**当前安装与首次运行请看 [仓库根目录 Readme.md](../Readme.md)**，架构 / API / 插件 / 测试与完整更新日志请看 [Technical.md](../Technical.md)。
 
 > 自托管音乐库 · **C++17 后端（零第三方依赖）** + **Material Design 静态 Web UI** + **网易云 / 哔哩哔哩 / 智能推荐**音源插件
 
@@ -29,7 +31,7 @@
 
 后端负责曲目元数据、缓存、加载/播放状态、歌词、下载、导入、歌单/专辑/MV、日志与 HTTP API；前端是一个由后端直接托管的静态页面，用浏览器原生 `<audio>` 播放；在线音源通过「播放源插件」接入，仓库内已带网易云音乐、哔哩哔哩与智能推荐三个插件。
 
-> 当前状态：接口标准 **API v0.11** 已实现，并包含 **v0.12** 的检查更新（GitHub / Gitee Releases 检查、任意版本选择性安装、下载、覆盖重启）增量；**应用发布版本**见上方 Release 徽章，开发 / 预览版本发布在 `dev` / `canary` 频道（见设置页「版本」）。接口定义见 [`api/Readme.md`](api/Readme.md)，实现说明见 [`api/IMPLEMENTATION.md`](api/IMPLEMENTATION.md)。
+> 当前状态：API 标准已推进到 **v0.22**（见 [`api/Readme.md`](../api/Readme.md)），应用版本见 [Releases](https://github.com/zbl201054/rad-music/releases)；安装与排错请看 [根 README](../Readme.md)，实现细节请看 [Technical.md](../Technical.md)。
 
 ### 目录
 
@@ -163,10 +165,10 @@ api\build\radmusic_server.exe --root api\radmusic-data --web web --port 8765
 | 端 | 构建 | 产物 | 说明 |
 | --- | --- | --- | --- |
 | 桌面（Windows） | `desktop/build_desktop.sh` | `dist/desktop/radmusic_desktop.exe` | Win32 + WebView2 原生窗口。双击即用：自动拉起同目录的 `radmusic_server.exe`、等端口就绪后用内嵌内核打开界面；关窗时通过 `POST /music/shutdown` 优雅关闭自己拉起的服务；重复双击只激活已有窗口；若 8765 已有服务在跑则直接复用、退出时不动它。外壳本体约 1 MB |
-| 安卓 | `android/build_apk.sh` | `dist/android/radmusic-<版本>-arm64.apk` | 独立 APK，约 3.4 MB。C++ 服务端用 NDK 交叉编译成 arm64 可执行文件随包分发，WebView 加载 `127.0.0.1:8765`。**一体两用**：本机播放手机里的音乐，或连接局域网里电脑上的 Rad Music 使用全部在线音源。详见 [`android/README.md`](android/README.md) |
+| 安卓 | `android/build_apk.sh` | `dist/android/radmusic-<版本>-arm64.apk` | 独立 APK，约 3.4 MB。C++ 服务端用 NDK 交叉编译成 arm64 可执行文件随包分发，WebView 加载 `127.0.0.1:8765`。**一体两用**：本机播放手机里的音乐，或连接局域网里电脑上的 Rad Music 使用全部在线音源。详见 [`android/README.md`](../android/README.md) |
 
 > 改 `web/` 或 `api/` 之后，两端重新打包即同步；两端都不改后端接口与目录结构。
-> 安卓的本机模式没有在线音源，原因是音源插件是 Python 进程，Android 上无法运行（唯一硬限制）。
+> 安卓本机模式用内置 Java 插件（8848 网易云 / 8849 哔哩哔哩 / 8850 推荐）替代 Python 插件，不需要 Python；连接电脑端时复用电脑上的插件与 Cookie。
 
 没有音源、只想看界面和链路是否正常：
 
@@ -209,7 +211,7 @@ api/build/radmusic_server --demo --root api/radmusic-data --web web
 { "code": 0, "message": "ok", "data": {} }
 ```
 
-`code = 0` 成功；`1001–1032` 为业务错误（平台错误、base 冲突、音质未定义、歌单不存在等），完整列表见 [`api/Readme.md` 第 3 节](api/Readme.md#3-错误码补充)。
+`code = 0` 成功；`1001–1032` 为业务错误（平台错误、base 冲突、音质未定义、歌单不存在等），完整列表见 [`api/Readme.md` 第 3 节](../api/Readme.md#3-错误码补充)。
 
 | 接口组 | 方法与路径 | 说明 |
 | --- | --- | --- |
@@ -237,9 +239,9 @@ api/build/radmusic_server --demo --root api/radmusic-data --web web
 | 推荐 | `GET\|POST /music/recommend*` | 每日推荐 / 漫游 / 相似 / 心情电台 / 偏好与反馈（由 `recommend` 插件提供） |
 | 设置 | `GET\|POST /music/settings` | 读写 `settings.json` |
 | 数据 | `GET /music/data`、`POST /music/data/purge` | 按分类统计占用 / 清除全部数据（需 `confirm: "PURGE"`） |
-| 检查更新 | `GET /music/update`、`POST /music/update/{check\|select\|download\|apply}` | 从 GitHub 或 Gitee 拉取版本信息与发布历史、按频道（`release`/`dev`/`canary`）比对版本、**指定任意版本安装（可降级回退）**、分片下载本平台安装包、解压覆盖并重启（需 `confirm: "UPDATE"`）；下载支持多线程（`threads` 1–16）；返回里的 `mode` 说明由谁执行更新（`self` 服务端自更新 / `external` 壳程序负责 / `manual` 只能手动下载）；详见 [`api/Readme.md` 2.20](api/Readme.md) |
+| 检查更新 | `GET /music/update`、`POST /music/update/{check\|select\|download\|apply}` | 从 GitHub 或 Gitee 拉取版本信息与发布历史、按频道（`release`/`dev`/`canary`）比对版本、**指定任意版本安装（可降级回退）**、分片下载本平台安装包、解压覆盖并重启（需 `confirm: "UPDATE"`）；下载支持多线程（`threads` 1–16）；返回里的 `mode` 说明由谁执行更新（`self` 服务端自更新 / `external` 壳程序负责 / `manual` 只能手动下载）；详见 [`api/Readme.md` 2.20](../api/Readme.md) |
 | 多语言 | `GET /music/langs`、`GET /music/langs/content?id=`、`POST /music/langs/import`、`POST /music/langs/remove` | 列出 / 读取 / 导入 / 删除数据目录 `langs/` 下的 `.rlan` 语言包（内置包是 `web/langs/` 静态文件，同名时以导入的为准）；导入 body 为 `{filename, pack}`，`pack` 就是 `.rlan` 的 JSON 内容 |
-| 分享 / 导出 | `GET /music/share/playlist`、`POST /music/share/export`、`POST /music/share/import`、`GET /music/share/download` | 歌单分享（`.rdl`，JSON）与曲库导出（常规音频文件 / `.rdm` 音频包，zip 封装 `base.json` + 音频 + 封面），并支持这两种文件的导入；详见 [`api/Readme.md` 2.22](api/Readme.md) |
+| 分享 / 导出 | `GET /music/share/playlist`、`POST /music/share/export`、`POST /music/share/import`、`GET /music/share/download` | 歌单分享（`.rdl`，JSON）与曲库导出（常规音频文件 / `.rdm` 音频包，zip 封装 `base.json` + 音频 + 封面），并支持这两种文件的导入；详见 [`api/Readme.md` 2.22](../api/Readme.md) |
 
 示例：
 
@@ -425,8 +427,8 @@ build/radmusic_tests -v           # 列出每个用例名（Windows 为 radmusic
 
 | 文档 | 内容 |
 | --- | --- |
-| [`api/Readme.md`](api/Readme.md) | API 标准：`base.json` 与音质定义、加载/解密/歌词/SMTC/调音/下载/缓存/导入、接口定义、错误码、目录约定、插件标准、版本兼容 |
-| [`api/IMPLEMENTATION.md`](api/IMPLEMENTATION.md) | C++ 实现说明：构建与测试、章节 → 代码映射、不可覆写保证、未实现项、版本兼容性 |
+| [`api/Readme.md`](../api/Readme.md) | API 标准：`base.json` 与音质定义、加载/解密/歌词/SMTC/调音/下载/缓存/导入、接口定义、错误码、目录约定、插件标准、版本兼容 |
+| [`api/IMPLEMENTATION.md`](../api/IMPLEMENTATION.md) | C++ 实现说明：构建与测试、章节 → 代码映射、不可覆写保证、未实现项、版本兼容性 |
 | [`plugins/netease/README.md`](plugins/netease/README.md) | 网易云插件：登录、op 列表、音质、风控与降级 |
 | [`plugins/bilibili/README.md`](plugins/bilibili/README.md) | 哔哩哔哩插件：搜索、播放地址、MV、登录 |
 | [`plugins/recommend/README.md`](plugins/recommend/README.md) | 智能推荐插件：每日推荐、漫游、相似、心情电台、偏好与反馈 |
@@ -437,9 +439,11 @@ build/radmusic_tests -v           # 列出每个用例名（Windows 为 radmusic
 
 ### 许可证
 
-本项目采用 **MIT 许可证**。你可以在遵守许可证条款的前提下自由使用、修改、分发本软件。许可证全文见仓库根目录的 [`LICENSE`](LICENSE) 文件。
+本项目采用 **MIT 许可证**。你可以在遵守许可证条款的前提下自由使用、修改、分发本软件。许可证全文见仓库根目录的 [`LICENSE`](../LICENSE) 文件。
 
 ## 更新日志
+
+> 本节只保留历史桌面端记录到 v0.16.0-canary；v0.17.x 及后续变更统一维护在 [Technical.md](../Technical.md#更新日志)。
 
 ### v0.16.0-canary（`canary` 频道 / prerelease）
 
@@ -628,8 +632,8 @@ mingw32-make            # build server + tests (or: cmake -S . -B build && cmake
 
 Or grab a prebuilt package for **Windows x64 / Linux x86_64 / macOS arm64 + x86_64** from [Releases](https://github.com/zbl201054/rad-music/releases).
 
-Open <http://127.0.0.1:8765/>. All endpoints return `{ "code": 0, "message": "ok", "data": {} }`; full API, error codes, and the plugin spec live in [`api/Readme.md`](api/Readme.md).
+Open <http://127.0.0.1:8765/>. All endpoints return `{ "code": 0, "message": "ok", "data": {} }`; full API, error codes, and the plugin spec live in [`api/Readme.md`](../api/Readme.md).
 
 ### License
 
-Licensed under the **MIT License**. See [`LICENSE`](LICENSE) for the full text.
+Licensed under the **MIT License**. See [`LICENSE`](../LICENSE) for the full text.

@@ -761,13 +761,17 @@ final class NeteaseSource implements Source {
                 JSONObject artist = new JSONObject();
                 artist.put("id", id);
                 artist.put("name", entry.optString("name", ""));
-                String pic = entry.optString("picUrl", entry.optString("img1v1Url", ""));
+                String pic = normalizeCover(entry.optString("picUrl", entry.optString("img1v1Url", "")));
                 artist.put("avatar", pic);
                 artist.put("pic", pic);
                 artist.put("alias", entry.optJSONArray("alias") == null ? new JSONArray()
                         : entry.optJSONArray("alias"));
                 artist.put("platform", "netease");
-                artist.put("fans", 0);
+                artist.put("fans", entry.optLong("fansSize", 0));
+                artist.put("album_count", entry.optInt("albumSize", 0));
+                artist.put("music_count", entry.optInt("musicSize", 0));
+                artist.put("mv_count", entry.optInt("mvSize", 0));
+                artist.put("brief_desc", entry.optString("briefDesc", ""));
                 artists.put(artist);
             }
         }
@@ -911,21 +915,47 @@ final class NeteaseSource implements Source {
 
     private JSONObject getArtist(JSONObject params) throws PluginError, JSONException {
         String id = idOf(params);
-        JSONObject top = get("/api/artist/top/song", single("id", id));
-        JSONArray songs = top.optJSONArray("songs");
+        JSONObject info = null;
+        JSONArray rawSongs = null;
+        try {
+            // /api/v1/artist/{id}：明文公开接口，一次给齐头像 / 别名 / 简介 / 作品数量 + 热门歌曲。
+            // 旧实现只调 /api/artist/top/song，头像与简介只能写空，导致歌手页和收藏列表整片没有图。
+            JSONObject payload = get("/api/v1/artist/" + BiliSource.encode(id), null);
+            info = payload.optJSONObject("artist");
+            rawSongs = payload.optJSONArray("hotSongs");
+        } catch (PluginError e) {
+            Http.log("网易云歌手详情接口失败，退回热门歌曲接口：" + e.getMessage());
+        }
+        if (rawSongs == null || rawSongs.length() == 0) {
+            JSONObject top = get("/api/artist/top/song", single("id", id));
+            rawSongs = top.optJSONArray("songs");
+        }
+        String name = info == null ? "" : info.optString("name", "");
+        String pic = info == null ? ""
+                : normalizeCover(info.optString("picUrl", info.optString("img1v1Url", "")));
+        JSONArray alias = new JSONArray();
+        if (info != null) {
+            JSONArray rawAlias = info.optJSONArray("alias");
+            if (rawAlias != null) {
+                for (int i = 0; i < rawAlias.length() && alias.length() < 4; i++) {
+                    String part = rawAlias.optString(i, "");
+                    if (!part.isEmpty()) alias.put(part);
+                }
+            }
+        }
         JSONArray hot = new JSONArray();
-        String name = "";
-        if (songs != null) {
-            for (int i = 0; i < songs.length(); i++) {
-                JSONObject song = songs.optJSONObject(i);
+        if (rawSongs != null) {
+            for (int i = 0; i < rawSongs.length(); i++) {
+                JSONObject song = rawSongs.optJSONObject(i);
                 if (song == null) continue;
                 JSONArray ar = song.optJSONArray("ar");
                 if (name.isEmpty() && ar != null && ar.length() > 0) {
                     JSONObject first = ar.optJSONObject(0);
                     if (first != null) name = first.optString("name", "");
                 }
-                JSONObject item = new JSONObject();
                 String sid = song.optString("id", "");
+                if (sid.isEmpty()) continue;
+                JSONObject item = new JSONObject();
                 item.put("platform", "netease");
                 item.put("item_id", sid);
                 item.put("id", sid);
@@ -948,19 +978,18 @@ final class NeteaseSource implements Source {
                 hot.put(item);
             }
         }
-        // 资料：用列表页拿到首个歌手名 + 头像（公开接口没有单独的资料接口）
         JSONObject out = new JSONObject();
         out.put("platform", "netease");
         out.put("source_id", "netease:" + id);
         out.put("id", id);
-        out.put("name", name);
-        out.put("avatar", "");
-        out.put("pic", "");
-        out.put("alias", new JSONArray());
-        out.put("brief_desc", "");
-        out.put("album_count", 0);
-        out.put("music_count", hot.length());
-        out.put("mv_count", 0);
+        out.put("name", name.isEmpty() ? "未知歌手" : name);
+        out.put("avatar", pic);
+        out.put("pic", pic);
+        out.put("alias", alias);
+        out.put("brief_desc", info == null ? "" : info.optString("briefDesc", ""));
+        out.put("album_count", info == null ? 0 : info.optInt("albumSize", 0));
+        out.put("music_count", info == null ? hot.length() : info.optInt("musicSize", hot.length()));
+        out.put("mv_count", info == null ? 0 : info.optInt("mvSize", 0));
         out.put("hot_songs", hot);
         return out;
     }
@@ -1018,6 +1047,14 @@ final class NeteaseSource implements Source {
         if (id.isEmpty()) id = params.optString("item_id", "");
         if (id.isEmpty()) throw new PluginError(1007, "缺少曲目 id");
         return id;
+    }
+
+    private static String normalizeCover(String url) {
+        if (url == null || url.isEmpty()) return "";
+        String text = url.trim();
+        if (text.startsWith("//")) return "https:" + text;
+        if (text.startsWith("http://")) return "https://" + text.substring(7);
+        return text;
     }
 
     private static JSONObject qualityJson(String id) throws JSONException {

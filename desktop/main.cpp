@@ -52,10 +52,22 @@ int g_port = kDefaultPort;
 bool g_closing = false;
 std::wstring g_install_dir;       // 外壳所在目录（更新标记 updates\apply.pending 在它下面）
 
-// 定时器：盯着服务端是否活着 / 退出后给「重启」留的宽限
+// 定时器：盯着服务端是否活着 / 退出后给「重启」留的宽限 / 盯更新安装标记
 constexpr UINT_PTR kServerWatchTimer = 1;
 constexpr UINT_PTR kRestartGraceTimer = 2;
+constexpr UINT_PTR kApplyWatchTimer = 3;
 int g_grace_round = 0;            // 服务端退出后已等了几轮（重启可能慢，别抢着关窗）
+
+// 更新交接文件（都在 <安装目录>\updates\ 下）：
+//   apply.pending  服务端写：有一次更新待安装（JSON，含 mode / installer）
+//   apply.launched 外壳写：安装程序已经拉起（服务端的兜底脚本看到它就不再重复安装）
+//   shell.launch   外壳写：本外壳支持「自己拉起安装包再关闭」，服务端据此把启动权交给外壳
+constexpr wchar_t kUpdatesDirName[] = L"updates";
+constexpr wchar_t kApplyMarkerName[] = L"apply.pending";
+constexpr wchar_t kApplyLaunchedName[] = L"apply.launched";
+constexpr wchar_t kShellCapabilityName[] = L"shell.launch";
+constexpr wchar_t kApplyScriptName[] = L"apply_update.ps1";
+constexpr wchar_t kApplyResultName[] = L"apply.last_result";
 
 // 排查用日志：%LOCALAPPDATA%\RadMusic\desktop.log（GUI 程序没有控制台，只能落文件）
 std::wstring g_log_path;
@@ -351,6 +363,262 @@ std::wstring server_output_log(const LaunchPlan& plan) {
     const std::wstring logs = join(base, L"logs");
     CreateDirectoryW(logs.c_str(), nullptr);
     return join(logs, L"server-stdout.log");
+}
+
+// ---------------------------------------------------------------- 更新交接（外壳直接拉起安装包）
+//
+// 旧流程：服务端写一个 PowerShell 脚本，等本进程退出后再静默跑安装包。脚本是「脱离父进程的
+// 定时任务」，很容易被作业对象 / 安全软件 / 沙箱带走 —— 表现为点了更新、窗口没了、版本没变，
+// updates 里只剩一个 apply.pending 和半截日志。
+//
+// 新流程：服务端只写 apply.pending（mode=installer，记下安装包路径）然后退出；外壳看到标记、
+// 确认服务端已经退干净，就自己把安装包拉起来，随即关闭自己。安装包负责替换文件并在装完后
+// 重新拉起程序。外壳天生就是「最后一个还锁着 exe 的进程」，由它交接最可靠。
+//
+// 旧外壳（不认识新流程）仍按老路走；服务端还会顺手起一份 PowerShell 脚本兜底，
+// 脚本看到 apply.launched 就直接退出，不会重复安装。
+
+// 读一个小文本文件（更新标记只有几百字节；读不到返回空串）
+std::string read_small_text(const std::wstring& path) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return std::string();
+    std::string out;
+    char buffer[4096];
+    DWORD read = 0;
+    while (out.size() < 64 * 1024 && ReadFile(file, buffer, sizeof(buffer), &read, nullptr) && read > 0) {
+        out.append(buffer, read);
+    }
+    CloseHandle(file);
+    return out;
+}
+
+bool write_small_text(const std::wstring& path, const std::string& text) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const bool ok = WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) != FALSE &&
+                    written == text.size();
+    CloseHandle(file);
+    return ok;
+}
+
+// 从 apply.pending 里取一个字符串字段。标记是服务端用 json::Value::dump 写的，
+// 路径里的反斜杠会转义成 \\，所以这里要把 JSON 转义还原（够用的子集，不引 JSON 库）。
+bool json_text_field(const std::string& text, const char* key, std::string* out) {
+    const std::string needle = std::string("\"") + key + "\"";
+    size_t pos = text.find(needle);
+    if (pos == std::string::npos) return false;
+    pos = text.find(':', pos + needle.size());
+    if (pos == std::string::npos) return false;
+    ++pos;
+    while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\r' ||
+                                 text[pos] == '\n')) {
+        ++pos;
+    }
+    if (pos >= text.size() || text[pos] != '"') return false;
+    ++pos;
+    std::string value;
+    while (pos < text.size()) {
+        const char ch = text[pos++];
+        if (ch == '"') {
+            *out = value;
+            return true;
+        }
+        if (ch != '\\') {
+            value.push_back(ch);
+            continue;
+        }
+        if (pos >= text.size()) return false;
+        const char esc = text[pos++];
+        switch (esc) {
+            case '"': value.push_back('"'); break;
+            case '\\': value.push_back('\\'); break;
+            case '/': value.push_back('/'); break;
+            case 'b': value.push_back('\b'); break;
+            case 'f': value.push_back('\f'); break;
+            case 'n': value.push_back('\n'); break;
+            case 'r': value.push_back('\r'); break;
+            case 't': value.push_back('\t'); break;
+            case 'u': {
+                if (pos + 4 > text.size()) return false;
+                unsigned int code = 0;
+                for (int i = 0; i < 4; ++i) {
+                    const char hex = text[pos++];
+                    int digit = -1;
+                    if (hex >= '0' && hex <= '9') digit = hex - '0';
+                    else if (hex >= 'a' && hex <= 'f') digit = hex - 'a' + 10;
+                    else if (hex >= 'A' && hex <= 'F') digit = hex - 'A' + 10;
+                    if (digit < 0) return false;
+                    code = code * 16 + static_cast<unsigned int>(digit);
+                }
+                if (code < 0x80) {
+                    value.push_back(static_cast<char>(code));
+                } else if (code < 0x800) {
+                    value.push_back(static_cast<char>(0xC0 | (code >> 6)));
+                    value.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+                } else {
+                    value.push_back(static_cast<char>(0xE0 | (code >> 12)));
+                    value.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
+                    value.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+                }
+                break;
+            }
+            default: return false;
+        }
+    }
+    return false;
+}
+
+// 读 apply.pending 的 mode / installer；文件不存在或还没写完（解析失败）返回 false
+bool read_pending_installer(std::wstring* mode, std::wstring* installer) {
+    if (g_install_dir.empty()) return false;
+    const std::wstring marker = join(join(g_install_dir, kUpdatesDirName), kApplyMarkerName);
+    const std::string text = read_small_text(marker);
+    if (text.empty()) return false;
+    std::string mode_utf8;
+    std::string installer_utf8;
+    if (!json_text_field(text, "mode", &mode_utf8)) return false;
+    json_text_field(text, "installer", &installer_utf8);   // archive 模式没有这个字段
+    *mode = widen(mode_utf8);
+    *installer = widen(installer_utf8);
+    return true;
+}
+
+// 把安装包复制到 %LOCALAPPDATA%\RadMusic\updates 再运行。
+// 原因：如果安装目录带「低完整性（Low）」标记（某些沙箱 / 受保护目录会给里面新建的文件
+// 套上这个标签），直接从那里启动安装程序会被 Windows 一起降权，连 %TEMP% 都写不了，
+// 表现为「Error 5: 拒绝访问」或静默 exit 4。复制到正常目录后新文件继承的是 Medium，
+// 安装程序就能正常解压。复制失败就退回原路径（正常安装环境里两者等价）。
+std::wstring stage_installer(const std::wstring& installer) {
+    const std::wstring app_data = local_app_dir();
+    if (app_data.empty()) return installer;
+    const std::wstring base = join(app_data, L"RadMusic");
+    const std::wstring dir = join(base, L"updates");
+    CreateDirectoryW(base.c_str(), nullptr);
+    CreateDirectoryW(dir.c_str(), nullptr);
+    if (!is_directory(dir)) return installer;
+
+    const size_t slash = installer.find_last_of(L"\\/");
+    const std::wstring name = slash == std::wstring::npos ? installer : installer.substr(slash + 1);
+    if (name.empty()) return installer;
+    const std::wstring target = join(dir, name.c_str());
+    if (!CopyFileW(installer.c_str(), target.c_str(), FALSE)) {
+        log_line(L"安装包复制到临时目录失败（error=" + std::to_wstring(GetLastError()) + L"），直接从原位置运行");
+        return installer;
+    }
+    log_line(L"安装包已复制到 " + target);
+    return target;
+}
+
+bool launch_installer(const std::wstring& installer, const std::wstring& log_file) {
+    const std::wstring staged = stage_installer(installer);
+    std::wstring args = L"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /NOCANCEL";
+    args += L" /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS";
+    args += L" /DIR=\"" + g_install_dir + L"\"";
+    args += L" /LOG=\"" + log_file + L"\"";
+    std::wstring line = L"\"" + staged + L"\" " + args;
+    std::vector<wchar_t> mutable_line(line.begin(), line.end());
+    mutable_line.push_back(L'\0');
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+
+    // DETACHED_PROCESS：外壳马上要退出，安装程序不能跟着控制台 / 父进程的收尾一起结束。
+    // CREATE_BREAKAWAY_FROM_JOB：万一外壳处在带 KILL_ON_JOB_CLOSE 的作业里（安装器、IDE 终端、
+    // 某些启动器），安装程序也必须能跳出去 —— 否则又是「程序没了、版本没变」。
+    // 注意不要把 CREATE_NO_WINDOW 和 DETACHED_PROCESS 一起传：前者会被忽略。
+    if (!CreateProcessW(staged.c_str(), mutable_line.data(), nullptr, nullptr, FALSE,
+                        DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB, nullptr, nullptr, &si, &pi)) {
+        const DWORD breakaway_error = GetLastError();
+        if (!CreateProcessW(staged.c_str(), mutable_line.data(), nullptr, nullptr, FALSE, DETACHED_PROCESS,
+                            nullptr, nullptr, &si, &pi)) {
+            log_line(L"拉起安装包失败（breakaway=" + std::to_wstring(breakaway_error) + L" plain=" +
+                     std::to_wstring(GetLastError()) + L"）：" + staged);
+            return false;
+        }
+    }
+    log_line(L"已拉起安装包（pid=" + std::to_wstring(pi.dwProcessId) + L"）：" + staged);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+// 上一次由外壳拉起的安装程序已经跑过：清掉标记，别让服务端启动后当成「没装完」再装一遍
+void clear_finished_update_state(const std::wstring& updates) {
+    if (!path_exists(join(updates, kApplyLaunchedName))) return;
+    log_line(L"上次更新由外壳拉起安装包，清理更新标记");
+    DeleteFileW(join(updates, kApplyMarkerName).c_str());
+    DeleteFileW(join(updates, kApplyLaunchedName).c_str());
+    DeleteFileW(join(updates, kApplyScriptName).c_str());
+    DeleteFileW(join(updates, kApplyResultName).c_str());
+}
+
+// 清掉以前复制到临时目录的安装包（正在运行的会锁住自己，删不掉也无妨）
+void cleanup_staged_installers() {
+    const std::wstring app_data = local_app_dir();
+    if (app_data.empty()) return;
+    const std::wstring dir = join(join(app_data, L"RadMusic"), L"updates");
+    WIN32_FIND_DATAW data{};
+    HANDLE find = FindFirstFileW(join(dir, L"*.exe").c_str(), &data);
+    if (find == INVALID_HANDLE_VALUE) return;
+    do {
+        if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+        DeleteFileW(join(dir, data.cFileName).c_str());
+    } while (FindNextFileW(find, &data));
+    FindClose(find);
+}
+
+// 启动时准备更新交接：写能力标记 + 收拾上次的残局。必须在拉起服务端之前调用。
+void prepare_update_handoff() {
+    if (g_install_dir.empty()) return;
+    const std::wstring updates = join(g_install_dir, kUpdatesDirName);
+    CreateDirectoryW(updates.c_str(), nullptr);
+    if (!write_small_text(join(updates, kShellCapabilityName), "installer-v1")) {
+        log_line(L"无法写外壳更新能力标记（安装目录只读？）：" + updates);
+    }
+    clear_finished_update_state(updates);
+    cleanup_staged_installers();
+}
+
+// 服务端已退出（或即将退出）且存在更新标记：安装包模式就由外壳拉起安装程序，然后关窗退出。
+void finish_update_and_exit() {
+    if (g_hwnd == nullptr) return;
+    // 走到这里时服务端已经退出（调用方确认过进程结束 / 端口已释放）：
+    // 直接放弃句柄与「我拉起的」身份，收尾时就不必再发 /music/shutdown、也不用等它。
+    if (g_server_owned && g_server.hProcess != nullptr) {
+        CloseHandle(g_server.hProcess);
+        g_server.hProcess = nullptr;
+        g_server_owned = false;
+    }
+    const std::wstring updates = join(g_install_dir, kUpdatesDirName);
+    std::wstring mode;
+    std::wstring installer;
+    if (read_pending_installer(&mode, &installer)) {
+        if (mode == L"installer") {
+            if (installer.empty()) {
+                log_line(L"更新标记是安装包模式但没记安装包路径，交给服务端脚本兜底");
+            } else if (!path_exists(installer)) {
+                log_line(L"更新标记里的安装包不存在：" + installer + L"，交给服务端脚本处理");
+            } else if (launch_installer(installer, join(updates, L"installer.log"))) {
+                write_small_text(join(updates, kApplyLaunchedName), "installer launched by desktop shell\n");
+                log_line(L"安装包已拉起，外壳退出（安装完成后由安装程序重新拉起程序）");
+            } else {
+                log_line(L"安装包没能启动，外壳退出，由服务端脚本兜底重试");
+            }
+        } else {
+            log_line(L"更新为归档覆盖模式，外壳退出，由替换脚本覆盖文件并重启服务端");
+        }
+    } else {
+        log_line(L"更新标记暂时读不出来，外壳退出，交给服务端脚本继续处理");
+    }
+    ShowWindow(g_hwnd, SW_HIDE);
+    g_closing = true;
+    DestroyWindow(g_hwnd);
 }
 
 bool spawn_server(const LaunchPlan& plan, std::wstring* error) {
@@ -953,12 +1221,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
                     KillTimer(hwnd, kServerWatchTimer);
                     log_line(L"服务端已退出（exit=" + std::to_wstring(exit_code) + L"）");
                     if (update_apply_pending()) {
-                        // 正在装更新：外壳必须退，安装程序才能替换 radmusic_desktop.exe，
-                        // 装完它会把程序重新拉起来
-                        log_line(L"检测到未完成的更新安装，外壳随之退出（安装程序会重新拉起）");
-                        ShowWindow(hwnd, SW_HIDE);
-                        g_closing = true;
-                        DestroyWindow(hwnd);
+                        // 正在装更新：外壳负责把安装包拉起来，然后退出。
+                        // 安装程序要替换 radmusic_desktop.exe，外壳必须让开；装完它会重新拉起程序。
+                        finish_update_and_exit();
                     } else {
                         // 也可能是「重启」（数据迁移 / 设置页重启）：新实例要重新绑端口、读索引，
                         // 给两轮宽限（约 7 秒）再判死刑
@@ -966,6 +1231,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
                         SetTimer(hwnd, kRestartGraceTimer, 4000, nullptr);
                     }
                 }
+            } else if (wparam == kApplyWatchTimer && !g_closing) {
+                // 独立看门狗：服务端不是本进程拉起的（用户先开了 bat / 别的实例）时，
+                // 上面的服务端看门狗不会启动；这里只认「标记 + 服务端已退出」，
+                // 保证任何情况下更新都由外壳把安装包拉起来，而不是干等脚本。
+                if (!update_apply_pending()) return 0;
+                // 自己拉起的服务端只要进程还活着就交给 kServerWatchTimer 处理（它退出时会立刻响应），
+                // 这里只负责「服务端是别人拉起的」那种情况，避免把重启 / 启动中的实例误判成已退出。
+                if (g_server_owned && g_server.hProcess != nullptr && !server_exited(nullptr)) return 0;
+                if (port_alive(g_port, 150)) return 0;   // 服务端还在收尾，等它退干净再拉安装包
+                log_line(L"检测到更新标记且服务端已退出，外壳直接拉起安装包");
+                KillTimer(hwnd, kApplyWatchTimer);
+                finish_update_and_exit();
             } else if (wparam == kRestartGraceTimer && !g_closing) {
                 KillTimer(hwnd, kRestartGraceTimer);
                 if (port_alive(g_port, 300)) {
@@ -1095,7 +1372,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd) {
     }
 
     const std::wstring dir = exe_dir();
-    g_install_dir = dir;   // 「更新安装中」标记的位置（updates\apply.pending）
+    g_install_dir = dir;   // 更新交接文件的位置（updates\apply.pending / shell.launch）
+    // 先告诉服务端「这个外壳会自己拉起安装包」，再收拾上次更新的残局；
+    // 必须在拉起服务端之前完成，否则服务端的续装逻辑会先看到旧标记。
+    prepare_update_handoff();
     if (plan.root.empty()) {
         const std::wstring candidate = join(dir, L"radmusic-data");
         if (is_directory(candidate)) plan.root = candidate;
@@ -1232,6 +1512,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_cmd) {
     UpdateWindow(g_hwnd);
     // 盯住自己拉起的服务端：它退出（更新安装 / 自己崩了 / 重启）时决定外壳要不要一起退
     if (g_server_owned) SetTimer(g_hwnd, kServerWatchTimer, 1000, nullptr);
+    // 更新标记的独立看门狗：服务端不是本进程拉起的也能在更新时完成交接。
+    // 这里启动是安全的 —— 此刻服务端已经就绪（端口在监听），不会把「正在启动」误判成「已退出」。
+    SetTimer(g_hwnd, kApplyWatchTimer, 900, nullptr);
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

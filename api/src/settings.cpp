@@ -114,6 +114,52 @@ json::Value sanitize_appearance(const json::Value& in) {
     return out;
 }
 
+// 收藏歌手白名单：只保留已知字段、去掉重复项并限制条数 / 字段长度，
+// 避免前端或旧备份把 settings.json 撑大（收藏本身只是快捷入口，脏数据直接丢弃）。
+json::Value sanitize_favorite_artists(const json::Value& in) {
+    json::Value out = json::Value::array();
+    if (!in.is_array()) return out;
+    const auto trim = [](std::string value, size_t limit) {
+        if (value.size() > limit) value.resize(limit);
+        return value;
+    };
+    for (const auto& entry : in.as_array()) {
+        if (!entry.is_object()) continue;
+        const std::string platform = trim(entry.get_string("platform", ""), 32);
+        const std::string id = trim(entry.get_string("id", ""), 64);
+        if (platform.empty() || id.empty()) continue;
+        bool duplicate = false;
+        for (const auto& kept : out.as_array()) {
+            if (kept.get_string("platform", "") == platform && kept.get_string("id", "") == id) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        json::Value item = json::Value::object();
+        item.set("platform", platform);
+        item.set("id", id);
+        item.set("name", trim(entry.get_string("name", ""), 120));
+        item.set("pic", trim(entry.get_string("pic", ""), 1024));
+        const std::string avatar = trim(entry.get_string("avatar", ""), 1024);
+        if (!avatar.empty()) item.set("avatar", avatar);
+        if (const json::Value* alias = entry.find("alias"); alias && alias->is_array()) {
+            json::Value list = json::Value::array();
+            for (const auto& part : alias->as_array()) {
+                if (!part.is_string()) continue;
+                std::string name = trim(part.as_string(), 60);
+                if (name.empty()) continue;
+                list.push_back(name);
+                if (list.size() >= 4) break;
+            }
+            if (!list.empty()) item.set("alias", list);
+        }
+        out.push_back(item);
+        if (out.size() >= 300) break;
+    }
+    return out;
+}
+
 }  // namespace
 
 json::Value AppSettings::to_json() const {
@@ -140,6 +186,7 @@ json::Value AppSettings::to_json() const {
     v.set("update_gitee_repo", update_gitee_repo);
     v.set("update_channel", update_channel);
     v.set("update_auto_apply", update_auto_apply);
+    v.set("favorite_artists", favorite_artists);
     v.set("plugin_enabled", plugin_enabled);
     if (!plugin_settings.empty()) v.set("plugin_settings", plugin_settings);
     v.set("sidebar_collapsed", sidebar_collapsed);
@@ -259,6 +306,9 @@ void AppSettings::merge_json(const json::Value& v) {
     }
     if (const json::Value* ap = v.find("appearance"); ap && ap->is_object()) {
         appearance = sanitize_appearance(*ap);
+    }
+    if (const json::Value* fav = v.find("favorite_artists"); fav && fav->is_array()) {
+        favorite_artists = sanitize_favorite_artists(*fav);
     }
 }
 
