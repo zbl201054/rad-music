@@ -21,6 +21,8 @@
 //
 // Windows 上正在运行的 exe/dll 无法被覆盖，因此 apply() 只做「解压 + 写替换脚本 + 请求退出」，
 // 由 PowerShell 脚本等进程退出后再覆盖并重新拉起；其他平台可直接覆盖（inode 语义）后 execv。
+// 桌面端（安装包形态）优先交给外壳：服务端只写 apply.pending 并退出，外壳看到标记后
+// 直接拉起安装程序、再关闭自己（脚本仍作为兜底，见 UpdateService::apply_windows_installer）。
 #pragma once
 
 #include <atomic>
@@ -279,7 +281,8 @@ private:
     // 解压到 <updates>/stage 并校验可执行文件；成功返回 staging 目录
     Status prepare_stage(std::filesystem::path* stage_dir);
     Status apply_windows(const std::filesystem::path& stage_dir);
-    // Windows 安装包形态：写「等旧进程退出 → 静默跑安装包」的脚本，再请求宿主退出
+    // Windows 安装包形态：写 apply.pending 并请求宿主退出；新版桌面壳会直接拉起安装包再关闭，
+    // 旧外壳 / 无外壳时由「等旧进程退出 → 静默跑安装包」的 PowerShell 脚本兜底
     Status apply_windows_installer();
     Status apply_posix(const std::filesystem::path& stage_dir);
     std::filesystem::path part_path() const;

@@ -3638,7 +3638,10 @@ async function toggleFavoriteArtist(artist) {
   else {
     list.push({
       platform: artist.platform, id: String(artist.id),
-      name: artist.name || '', pic: artist.pic || '', alias: artist.alias || []
+      name: artist.name || '',
+      pic: artist.pic || artist.avatar || '',
+      avatar: artist.avatar || artist.pic || '',
+      alias: artist.alias || []
     });
     nowFav = true;
   }
@@ -3670,7 +3673,7 @@ export async function renderArtists(root) {
     return;
   }
   const cards = favs.map((entry, i) => {
-    const pic = entry.pic || '';
+    const pic = entry.pic || entry.avatar || '';
     return '<div class="media-card collection-card" data-fav="' + i + '" tabindex="0" role="button">' +
       '<div class="media-art">' + (pic
         ? coverImgMarkup(pic)
@@ -3714,6 +3717,16 @@ function renderArtistDetail(root, data, platform, artistId) {
   const alias = safeArray(data.alias).filter(Boolean);
   const pic = data.avatar || data.pic || '';
   const fav = isFavoriteArtist(platform, id);
+  // 早期收藏可能没存到头像（插件当时不返回）：打开歌手页时顺手补一次，列表不再一直空图。
+  if (fav && pic) {
+    const list = favoriteArtists();
+    const entry = list.find((item) => item.platform === platform && String(item.id) === String(id));
+    if (entry && (!entry.pic || !entry.avatar)) {
+      entry.pic = entry.pic || pic;
+      entry.avatar = entry.avatar || pic;
+      saveSettings({favorite_artists: list}).catch(() => {});
+    }
+  }
   const stats = [];
   if (data.album_count) stats.push('专辑 ' + data.album_count);
   if (data.music_count) stats.push('单曲 ' + data.music_count);

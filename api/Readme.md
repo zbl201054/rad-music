@@ -1561,11 +1561,11 @@ Content-Type: application/json
 4. **完整性**：下载完成后比对字节数与 Release 元数据，解压时逐条目校验 CRC-32；任一不符即删除安装包并报错，绝不覆盖程序文件。
 5. **路径安全**：归档内条目必须是相对路径，含 `..`、绝对路径、盘符或符号链接一律跳过（zip slip 防护）。
 6. **安装（Windows，归档形态 `package=archive`）**：正在运行的 `radmusic_server.exe` 无法被覆盖，因此 `apply` 只做四件事——解压到 `updates/stage`、写出 `updates/apply_update.ps1`（**UTF-8 带 BOM**，否则 PS 5.1 按系统 ANSI 解码会把脚本里的中文与引号弄坏）、写出 `updates/relaunch.args`（原始启动参数，UTF-8）、留下 `updates/apply.pending` 标记，然后启动脚本并请求退出。脚本等旧进程退出后备份为 `radmusic_server.exe.bak`、先单独覆盖 exe（比对大小，失败即中止且不动其他文件）、再把其余文件拷进安装目录、用原参数拉起新进程，全过程写入 `updates/apply_update.log`。
-   * **安装包形态（`package=installer`，桌面端）**：`apply` 不解压，脚本等旧进程退出后直接 `Start-Process <setup>.exe -Wait`，参数为 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /NOCANCEL /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /DIR="<安装目录>" /LOG="<updates>/installer.log"`；安装程序自己替换整个安装目录（外壳 + 服务端 + `web/` + 插件），再由安装包的 `[Run]` 项重新拉起程序。退出码非 0 时保留标记，下次启动重试。
+   * **安装包形态（`package=installer`，桌面端）**：`apply` 不解压，只写 `updates/apply.pending`（`mode=installer`，记下安装包绝对路径）后请求退出。**新版桌面壳**启动时写过 `updates/shell.launch` 能力标记、单实例互斥体也在，服务端就把启动权交给外壳：外壳的看门狗确认服务端退干净后，用 `CreateProcess <setup>.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /NOCANCEL /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /DIR="<安装目录>" /LOG="<updates>/installer.log"` 直接拉起安装程序，写 `updates/apply.launched`，随即关闭自己；安装程序负责替换整个安装目录（外壳 + 服务端 + `web/` + 插件）并由 `[Run]` 项重新拉起程序。安装包在启动前会先复制到 `%LOCALAPPDATA%\RadMusic\updates`（避开低完整性目录导致 `%TEMP%` 写不了 / 静默 exit 4）。旧外壳或没有外壳时仍由 `apply_update.ps1` 兜底；脚本看到 `apply.launched` 直接退出，不会重复安装，12 秒内等不到才自己跑 setup。退出码非 0 时保留标记，下次启动重试。
    * 挑包规则：安装目录里有 `radmusic_desktop.exe` → 优先 `-<slug>-desktop-setup.exe`，其次旧的 `-<slug>-desktop.zip`，**绝不**退到 web 版归档（那里没有外壳）；其余宿主按 `-<slug>.zip` / `-<slug>.tar.gz`。
    * 旧进程 90 秒还没退出 → 脚本直接放弃本次安装（宁可更新失败，也不制造两个实例抢同一端口）；
    * 脚本启动分三级：`CREATE_BREAKAWAY_FROM_JOB` → 经 WMI（`Win32_Process.Create`，父进程是 WmiPrvSE，任何作业都管不到）→ 普通 `CreateProcess`。目的是躲开「父进程在带 KILL_ON_JOB_CLOSE 的作业里、子进程被连带杀掉」这个坑（IDE 终端、安装器拉起的实例都会中招，表现为点了安装更新之后服务消失、版本没变、`stage` 还在）。
-   * **安装包被拦的降级**：安装脚本把安装程序退出码写进 `updates/apply.last_result`（`installer_exit=N`）。启动时若标记是 `mode=installer` 而退出码非 0（典型：安全软件拦未签名 setup，或安装包所在目录带低完整性标签导致进程被降权、建不了 `%TEMP%` 解压目录 —— 都表现为 `Error 5 拒绝访问` / exit 4），不再重试安装包：清标记、`installer_blocked_ = true`，本次会话挑包顺序改成「便携 zip 优先」，`status.installer_blocked` 给界面提示。
+   * **安装包被拦的降级（脚本路径）**：由脚本兜底安装时，安装程序退出码写进 `updates/apply.last_result`（`installer_exit=N`）。启动时若标记是 `mode=installer` 而退出码非 0（典型：安全软件拦未签名 setup，或安装包所在目录带低完整性标签导致进程被降权、建不了 `%TEMP%` 解压目录 —— 都表现为 `Error 5 拒绝访问` / exit 4），不再重试安装包：清标记、`installer_blocked_ = true`，本次会话挑包顺序改成「便携 zip 优先」，`status.installer_blocked` 给界面提示。走外壳路径时不产生退出码：外壳把安装包拉起后写 `apply.launched` 就退出，下次启动由外壳清掉标记（安装成功则已经是新版本；失败则重新检查更新即可，不会无限续装）。
    * **续装**：`apply.pending` 存在（归档形态还要求 `stage` 在，安装包形态要求安装包文件还在），说明上次没装成。下次启动 6 秒后自动重试（最多 2 次，避免「一启动就退出」的死循环）；`GET /music/update` 会给出 `pending_apply` / `apply_attempts` / `apply_hint`，设置页版本卡据此显示一条暖色提示；超过上限就只提示（安装包形态会给出安装包路径，方便手动双击）。
 
 7. **安装（Linux / macOS）**：可直接覆盖运行中的二进制，`apply` 覆盖后调用宿主重启回调（`execv`）拉起新版本。
@@ -1732,7 +1732,7 @@ Content-Type: application/json
 {
   "format": "radmusic-backup",
   "version": 1,
-  "generator": "Rad Music 0.17.1",
+  "generator": "Rad Music 0.17.2-canary",
   "created_at": 1795835293,
   "parts": ["library", "playlists", "cookies", "settings"],
   "counts": {"tracks": 60, "covers": 9, "playlists": 3, "albums": 4, "cookies": 2}
@@ -2089,3 +2089,4 @@ v0.10 是**纯增量**版本：老数据、老客户端、老插件都不需要�
 | v0.19 | 2026-11-22 | 搜索新增**补海报接口**（2.5）：`POST /music/search/covers` 给没有封面的搜索行补图——有现成 `url` 就直接下载，没有就向插件要 `get_pic`，统一落 `covers/<hash16>.<ext>` 并返回相对路径；本地行按「歌名 + 歌手 + 时长」走 identify 的匹配规则去音源找（只读，不写 `base.json`）；单次上限 24 条（本地 4 条），同一首歌本次运行内只处理一次 |
 | v0.20 | 2026-11-28 | 新增**用户数据备份 / 迁移 API（2.25）**：`POST /music/backup/export` 按类别（曲库信息 / 歌单专辑 / Cookie / 设置）打包 `.rdmbak`，`POST /music/backup/import`（`?dry_run=1` 预览）合并导入；新增**远程封面代理** `GET /music/img?u=`（带 UA 取图、魔数定类型、拒绝内网、12 MiB 上限）。同时修复：更新包下载**保留资源真实扩展名**（安装包不再被存成 `.zip` 导致 `Start-Process` 拿不到退出码、无限续装）、插件目录按**可执行文件所在目录**同步解析（面板文件 404）。 |
 | v0.21 | 2026-11-28 | 插件能力新增**扫码登录**（`login_qr_start` / `login_qr_check`，5.x 能力表）：插件返回二维码内容与轮询状态，宿主持久化 Cookie 后回调 `login_cookie`；安卓端哔哩哔哩插件已实现。插件 `status` 统一暴露 `cookie_present` / `cookie_masked` 供设置面板显示登录态。版本号推进到 `0.17.1`（正式版）。 |
+| v0.22 | 2026-11-29 | 设置新增白名单字段 **`favorite_artists`**（收藏歌手，按 `(platform, id)` 去重、限 300 条，随 `settings` 备份迁移），此前前端写入会被设置模型静默丢弃；检查更新（2.20）在**安装包形态**下改为「桌面壳直接拉起安装包」：服务端写 `updates/apply.pending` 后退出，外壳以 `shell.launch` + 单实例互斥体确认能力，拉起 setup 后写 `apply.launched`；`apply_update.ps1` 退为旧外壳 / 无外壳兜底，最多等 12 秒避免重复安装。版本号推进到 `0.17.2-canary`（金丝雀预发布）。 |

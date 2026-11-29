@@ -228,3 +228,50 @@ TEST_CASE(test_api_data_purge_dry_run_keeps_files) {
     CHECK(preview.data.get_int("removed_files", 0) >= 1);
     CHECK(std::filesystem::exists(f.paths->track_dir("sha-e") / "audio.flac"));
 }
+
+// 收藏歌手：写进 settings.json 才能在重启 / 换设备后还在（此前设置模型没有这个字段，
+// POST 会被白名单静默丢弃，表现为「收藏了但一刷新就没了」）。
+TEST_CASE(test_settings_favorite_artists_roundtrip) {
+    DataFixture f("favorite_artists");
+
+    json::Value entry = json::Value::object();
+    entry.set("platform", "netease");
+    entry.set("id", "6452");
+    entry.set("name", "周杰伦");
+    entry.set("pic", "https://p1.music.126.net/a.jpg");
+    entry.set("avatar", "https://p1.music.126.net/a.jpg");
+    json::Value alias = json::Value::array();
+    alias.push_back("Jay Chou");
+    entry.set("alias", alias);
+
+    json::Value list = json::Value::array();
+    list.push_back(entry);
+    list.push_back(entry);                                        // 重复项：只留一条
+    json::Value broken = json::Value::object();                   // 缺 id：丢弃
+    broken.set("platform", "netease");
+    list.push_back(broken);
+
+    json::Value patch = json::Value::object();
+    patch.set("favorite_artists", list);
+    const ApiResponse saved = f.api->call("POST /music/settings", patch);
+    CHECK(saved.ok());
+    const json::Value stored = saved.data.get("favorite_artists");
+    CHECK(stored.is_array());
+    CHECK_EQ(static_cast<long long>(stored.size()), 1LL);
+    CHECK_EQ(stored.as_array().front().get_string("name"), std::string("周杰伦"));
+
+    // 重新从磁盘加载：收藏必须还在
+    SettingsStore reloaded(*f.paths);
+    CHECK(reloaded.load().ok());
+    CHECK_EQ(static_cast<long long>(reloaded.values().favorite_artists.size()), 1LL);
+    CHECK_EQ(reloaded.values().favorite_artists.as_array().front().get_string("id"),
+             std::string("6452"));
+
+    // 取消收藏也要落盘（空数组不能当成「没提交」而忽略）
+    json::Value clear = json::Value::object();
+    clear.set("favorite_artists", json::Value::array());
+    CHECK(f.api->call("POST /music/settings", clear).ok());
+    SettingsStore cleared(*f.paths);
+    CHECK(cleared.load().ok());
+    CHECK(cleared.values().favorite_artists.empty());
+}
