@@ -89,9 +89,15 @@ Name: "{group}\{#MyAppName}"; Filename: "{app}\radmusic_desktop.exe"; WorkingDir
 Name: "{group}\{cm:UninstallIcon}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\radmusic_desktop.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
-; 静默更新（/VERYSILENT）时这条也会执行 —— 客户端更新完必须把程序重新拉起来。
-; 不要加 skipifsilent：那会让「点安装更新」之后程序直接消失。
+; 安装 / 应用内更新完成后都执行这一项 —— 客户端更新完必须把程序重新拉起来。
+; 不要加 skipifsilent：即便将来又用静默安装，也不能让「点安装更新」之后程序直接消失。
 [Run]
+; 某些沙箱 / 受保护目录（例如 G:\ 工作区）会给安装出来的文件继承「低完整性（Low）」标签，
+; 之后桌面壳和它拉起的安装程序都会被 Windows 降权：写不了 %TEMP%、也暂存不了更新包
+; （表现为 Error 5 拒绝访问 / 静默 exit 4）。这里把两个 exe 抬回 Medium；普通目录里
+; 文件本来就是 Medium，这两条是无害的 no-op。放在启动程序之前，保证新版本一运行就是正常权限。
+Filename: "{sys}\icacls.exe"; Parameters: """{app}\radmusic_desktop.exe"" /setintegritylevel Medium"; Flags: runhidden
+Filename: "{sys}\icacls.exe"; Parameters: """{app}\radmusic_server.exe"" /setintegritylevel Medium"; Flags: runhidden
 Filename: "{app}\radmusic_desktop.exe"; Description: "{cm:LaunchApp}"; WorkingDir: "{app}"; \
     Flags: nowait postinstall runasoriginaluser
 

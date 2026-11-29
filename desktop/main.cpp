@@ -505,7 +505,8 @@ std::wstring stage_installer(const std::wstring& installer) {
     if (name.empty()) return installer;
     const std::wstring target = join(dir, name.c_str());
     if (!CopyFileW(installer.c_str(), target.c_str(), FALSE)) {
-        log_line(L"安装包复制到临时目录失败（error=" + std::to_wstring(GetLastError()) + L"），直接从原位置运行");
+        log_line(L"安装包复制到临时目录失败（error=" + std::to_wstring(GetLastError()) +
+                 L"），直接从原位置运行；若安装程序报 Error 5，说明程序装在带低完整性标签的目录");
         return installer;
     }
     log_line(L"安装包已复制到 " + target);
@@ -514,9 +515,10 @@ std::wstring stage_installer(const std::wstring& installer) {
 
 bool launch_installer(const std::wstring& installer, const std::wstring& log_file) {
     const std::wstring staged = stage_installer(installer);
-    std::wstring args = L"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /NOCANCEL";
-    args += L" /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS";
-    args += L" /DIR=\"" + g_install_dir + L"\"";
+    // 只传安装目录和日志，不加 /VERYSILENT /SUPPRESSMSGBOXES 之类的静默开关：
+    // 更新是用户点的，安装向导就该正常显示出来（用户能选目录、能看到进度、能取消）。
+    // /DIR 只是把目录页预填成当前安装目录，用户仍可在向导里改。
+    std::wstring args = L"/DIR=\"" + g_install_dir + L"\"";
     args += L" /LOG=\"" + log_file + L"\"";
     std::wstring line = L"\"" + staged + L"\" " + args;
     std::vector<wchar_t> mutable_line(line.begin(), line.end());
@@ -524,8 +526,6 @@ bool launch_installer(const std::wstring& installer, const std::wstring& log_fil
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION pi{};
 
     // DETACHED_PROCESS：外壳马上要退出，安装程序不能跟着控制台 / 父进程的收尾一起结束。
@@ -606,7 +606,7 @@ void finish_update_and_exit() {
                 log_line(L"更新标记里的安装包不存在：" + installer + L"，交给服务端脚本处理");
             } else if (launch_installer(installer, join(updates, L"installer.log"))) {
                 write_small_text(join(updates, kApplyLaunchedName), "installer launched by desktop shell\n");
-                log_line(L"安装包已拉起，外壳退出（安装完成后由安装程序重新拉起程序）");
+                log_line(L"已拉起安装程序（显示安装向导），外壳退出（安装完成后由安装程序重新拉起程序）");
             } else {
                 log_line(L"安装包没能启动，外壳退出，由服务端脚本兜底重试");
             }

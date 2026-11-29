@@ -51,7 +51,7 @@
 | 系统集成 | Windows SMTC（任务栏 / 音量浮层 / 锁屏的曲目信息、封面、上一首/播放/下一首、进度拖动）；安卓 MediaSession + MediaStyle 媒体通知（小米 HyperOS 自动上超级岛）；运行日志分级分类、文件轮转与内存环形缓冲 |
 | 设置 | 6 套主题 × 深浅色、播放器圆角/紧凑模式、默认音质、折叠/隐藏不可用、插件启停、缓存、日志、API 文档 |
 | 多语言 | 中文（简体/繁体）、英语（英国/美国）、中文（萌猫语）五套内置语言包，设置页一键切换；语言包是 `.rlan`（JSON：中文原文 → 译文），可导入导出、可继承、可用替换规则整句改造；未收录的文案自动回落中文 |
-| 更新 | 设置页「版本」从 **GitHub / Gitee** 双源拉取版本号与发布历史（下载源可切换，仓库地址在页面最下方「仓库配置」里可改），支持 `release` / `dev` / `canary` 频道检查；**可选择任意版本安装**（含低于当前版本的降级回退、同版本重装）；多线程分段下载本平台安装包（线程数可调 1–16）。桌面端走 **安装包**（`*-win64-desktop-setup.exe`，静默安装后自动重启，外壳与服务端一起换），其余平台走归档解压覆盖；数据与设置不受影响 |
+| 更新 | 设置页「版本」从 **GitHub / Gitee** 双源拉取版本号与发布历史（下载源可切换，仓库地址在页面最下方「仓库配置」里可改），支持 `release` / `dev` / `canary` 频道检查；**可选择任意版本安装**（含低于当前版本的降级回退、同版本重装）；多线程分段下载本平台安装包（线程数可调 1–16）。桌面端走 **安装包**（`*-win64-desktop-setup.exe`，显示安装向导后自动重启，外壳与服务端一起换），其余平台走归档解压覆盖；数据与设置不受影响 |
 
 ### 架构
 
@@ -250,7 +250,7 @@ curl -X POST http://127.0.0.1:8765/music/search \
 
 | 客户端 | `mode` | 检查 / 下载 / 安装 |
 | --- | --- | --- |
-| 桌面壳（`radmusic_desktop.exe`） | `self` | 服务端自己查 Releases、分片下载 **安装包**（`-win64-desktop-setup.exe`），写 `updates/apply.pending` 后退出；**外壳看到标记就直接拉起安装程序（`/VERYSILENT /DIR=<安装目录>`），随即关闭自己**，装完由安装包重新拉起程序。安装包会先复制到 `%LOCALAPPDATA%\RadMusic\updates` 再运行（避开低完整性目录）。旧外壳 / 没有外壳时仍由 `updates/apply_update.ps1` 兜底；没装完下次启动会自动续装，最多 2 次。安装目录里有 `radmusic_desktop.exe` 才算桌面端，否则吃 web 版归档 |
+| 桌面壳（`radmusic_desktop.exe`） | `self` | 服务端自己查 Releases、分片下载 **安装包**（`-win64-desktop-setup.exe`），写 `updates/apply.pending` 后退出；**外壳看到标记就直接拉起安装程序（`/DIR=<安装目录> /LOG=<updates>/installer.log`，显示安装向导），随即关闭自己**，装完由安装包重新拉起程序。安装包会先复制到 `%LOCALAPPDATA%\RadMusic\updates` 再运行（避开低完整性目录）。旧外壳 / 没有外壳时仍由 `updates/apply_update.ps1` 兜底；没装完下次启动会自动续装，最多 2 次。安装目录里有 `radmusic_desktop.exe` 才算桌面端，否则吃 web 版归档 |
 | Windows/Linux/macOS 的 `radmusic_server`、浏览器直连本机服务 | `self` | 同上但吃归档（`-win64.zip` / `-linux-x86_64.tar.gz` / `-macos-*.tar.gz`）：解压后逐个文件覆盖并重启 |
 | 安卓（APK） | `external` | 服务端没有 `UpdateService`（进程换不掉自己的安装包），只回状态；检查与下载由壳程序完成（`UpdateClient`），下载走系统 `DownloadManager`，装包交系统安装器（需授予「安装未知应用」） |
 | 其它宿主（例如手机浏览器直连电脑上的服务） | `manual` | 只显示当前版本与发布页链接，安装包手动下载 |
@@ -387,7 +387,7 @@ build/radmusic_tests.exe -v           # 列出每个用例名
 5. **调音依赖 Web Audio**：EQ 的滤波链在浏览器端（`web/app.js` 的 `window.radmusicEQ`），参数同时存服务端与 localStorage；极少数不支持 Web Audio 的内核会退化为原生播放（声音正常，EQ 不生效）。
 6. **依赖平台账号与版权**：部分音质、VIP 曲目、MV 需要登录；接口与音质会随平台策略变化。
 7. **外部插件依赖 Python 3**：桌面端 / 服务端版未安装 Python 或插件进程未启动时，对应音源在设置页显示未就绪，搜索会跳过该源（不会导致整体失败）；安卓 APK 用内置 Java 插件替代，不需要 Python。
-8. **桌面端用安装包更新，安装程序本身未签名**：应用内更新下载的是 `-win64-desktop-setup.exe`，静默安装后自动重启，外壳与服务端一起换（旧的免安装版可以手动下载该安装包、把安装目录选成原目录来原地升级）。安装包未签名，安全软件可能拦一次。另外一种坑是**安装包被放在带「低完整性（Low）」标记的目录里**（某些沙箱 / 受保护目录会给里面新建的文件套上这个标签，Windows 随后会把进程一起降权，连 `%TEMP%` 都写不了，表现为 `Setup was unable to create the directory …\is-XXXX.tmp，Error 5: 拒绝访问`、或静默 exit 4 且没有任何日志）——现在桌面壳会把安装包先复制到 `%LOCALAPPDATA%\RadMusic\updates` 再运行，自动避开这个问题；走旧脚本兜底时，安装程序退出码非 0 仍会切到「免安装包覆盖」并提示一句。想手动跑安装包（含快捷方式 / 卸载项），把 setup.exe 复制到桌面（或 `icacls <文件> /setintegritylevel Medium`）再双击即可；长期正解是给安装包做代码签名。安卓仍然由应用自己下载、安装必须经用户确认系统安装器。
+8. **桌面端用安装包更新，安装程序本身未签名**：应用内更新下载的是 `-win64-desktop-setup.exe`，会显示安装向导，装完自动重启，外壳与服务端一起换（旧的免安装版可以手动下载该安装包、把安装目录选成原目录来原地升级）。安装包未签名，安全软件可能拦一次。另外一种坑是**安装包被放在带「低完整性（Low）」标记的目录里**（某些沙箱 / 受保护目录会给里面新建的文件套上这个标签，Windows 随后会把进程一起降权，连 `%TEMP%` 都写不了，表现为 `Setup was unable to create the directory …\is-XXXX.tmp，Error 5: 拒绝访问`、或静默 exit 4 且没有任何日志）——现在桌面壳会把安装包先复制到 `%LOCALAPPDATA%\RadMusic\updates` 再运行，自动避开这个问题；走旧脚本兜底时，安装程序退出码非 0 仍会切到「免安装包覆盖」并提示一句。想手动跑安装包（含快捷方式 / 卸载项），把 setup.exe 复制到桌面（或 `icacls <文件> /setintegritylevel Medium`）再双击即可；长期正解是给安装包做代码签名。安卓仍然由应用自己下载、安装必须经用户确认系统安装器。
 
 ### 常见问题
 
@@ -436,6 +436,12 @@ build/radmusic_tests.exe -v           # 列出每个用例名
 本项目采用 **MIT 许可证**。你可以在遵守许可证条款的前提下自由使用、修改、分发本软件。许可证全文见仓库根目录的 [`LICENSE`](LICENSE) 文件。
 
 ## 更新日志
+
+### v0.17.2-rc1-dev（`dev` 频道 / prerelease）
+
+- **桌面端更新不再静默安装**：外壳拉起安装包时不再传 `/VERYSILENT /SUPPRESSMSGBOXES /NOCANCEL /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS`，只保留 `/DIR=<安装目录> /LOG=<updates>\installer.log`，正常显示 Inno 安装向导（可以改目录、看进度、取消）；装完仍由安装包的 `[Run]` 项重新拉起程序。PowerShell 兜底脚本同步改成同样的参数。安装包仍会先复制到 `%LOCALAPPDATA%\RadMusic\updates` 再运行，避开低完整性目录。
+- **安装包自动修正 exe 的完整性标签**：某些沙箱 / 受保护目录（例如 `G:\` 工作区）会让安装出来的文件继承 Low 标签，之后桌面壳被降权，暂存更新包时写 `%LOCALAPPDATA%` 会失败（Error 5）。安装程序的 `[Run]` 现在会在启动程序前用 `icacls` 把 `radmusic_desktop.exe` / `radmusic_server.exe` 抬回 Medium；普通目录里本来就是 Medium，属于无害的 no-op。
+- **版本号**：回落值统一为 `0.17.2-rc1-dev`（`version.hpp` / `Makefile` / `CMakeLists.txt` / 安卓 `BuildConfigVersion`，versionCode `1702000`；发布流水线仍以 tag 为准）。
 
 ### v0.17.2-canary（`canary` 频道 / prerelease）
 

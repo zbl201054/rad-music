@@ -15,7 +15,7 @@
 </p>
 
 **仓库地址**：[GitHub](https://github.com/zbl201054/rad-music) · [Gitee 镜像](https://gitee.com/bolin2010/rad-music)  
-**当前发布**：`v0.17.2-canary`（金丝雀预览频道，稳定性低于正式版；正式版请到 Releases 首页取最新版本）
+**当前发布**：`v0.17.2-rc1-dev`（开发版 / prerelease，稳定性低于正式版；正式版请到 Releases 首页取最新版本）
 
 ---
 
@@ -36,16 +36,16 @@
 
 ### 安装
 
-所有预编译包都在 [GitHub Releases](https://github.com/zbl201054/rad-music/releases/tag/v0.17.2-canary)；GitHub 网络不通时可切到 [Gitee Releases](https://gitee.com/bolin2010/rad-music/releases)。同一个版本会同时发布桌面安装包、桌面免安装版、各平台网页版和安卓 APK。
+所有预编译包都在 [GitHub Releases](https://github.com/zbl201054/rad-music/releases/tag/v0.17.2-rc1-dev)；GitHub 网络不通时可切到 [Gitee Releases](https://gitee.com/bolin2010/rad-music/releases)。同一个版本会同时发布桌面安装包、桌面免安装版、各平台网页版和安卓 APK。
 
 #### Windows 桌面端（推荐）
 
 适合想要「双击就用、有窗口、系统媒体控件」的用户。
 
-1. 下载 `rad-music-v0.17.2-canary-win64-desktop-setup.exe`。
+1. 下载 `rad-music-v0.17.2-rc1-dev-win64-desktop-setup.exe`。
 2. 双击安装。安装向导可选简体中文 / English，安装位置可改，默认在 `%LOCALAPPDATA%\Programs\RadMusic`，普通权限安装不需要 UAC。
 3. 安装完成后会自动启动 Rad Music；以后从开始菜单或桌面快捷方式打开即可。
-4. 想收金丝雀更新：进入 **设置 → 版本 → 频道**，选「金丝雀」。
+4. 想收开发预览更新：进入 **设置 → 版本 → 频道**，选「开发版」（或「金丝雀」）。
 
 安装程序未做代码签名，安全软件可能拦一次；选择允许，或把安装目录加入信任列表。旧版免安装用户也可以下载这个 setup.exe，把安装目录选成原目录来原地升级。
 
@@ -107,12 +107,12 @@ Linux / macOS 用 `make`/`cmake` 即可，产物名不带 `.exe`。改过 `.hpp`
 
 ### 更新与卸载
 
-- **应用内更新**：**设置 → 版本**，先选频道（正式版 / 开发版 / 金丝雀），再检查更新。桌面端下载 `*-desktop-setup.exe` 并静默安装；其它平台下载归档解压覆盖；安卓由系统在下载完成后提示安装。
+- **应用内更新**：**设置 → 版本**，先选频道（正式版 / 开发版 / 金丝雀），再检查更新。桌面端下载 `*-desktop-setup.exe` 后**显示安装向导**（可以改安装目录、看进度、取消），装完由安装包重新拉起程序；其它平台下载归档解压覆盖；安卓由系统在下载完成后提示安装。
 - **同版本重装 / 降级**：版本页可展开发布列表，对任意版本点「安装此版本 / 回退到此版本 / 重装此版本」。
 - **Windows 卸载**：通过安装包添加的「卸载 Rad Music」入口；安装时会询问是否一并删除曲库。免安装版直接删目录即可。
 - **数据位置**：默认在安装目录旁的 `radmusic-data/`（桌面端）或服务端 `--root` 指定的目录。升级不会动曲库、设置和 Cookie。
 
-> v0.17.2-canary 修复了「桌面端点更新后窗口关掉、版本没变」的问题：现在由桌面壳直接拉起安装包再退出，PowerShell 脚本只作旧版兜底。
+> v0.17.2-rc1-dev 修复了「桌面端点更新后窗口关掉、版本没变」的问题：现在由桌面壳直接拉起安装包再退出，PowerShell 脚本只作旧版兜底；安装包会显示安装向导，不再静默安装。
 
 ### 常见问题
 
@@ -155,12 +155,12 @@ MIT。详见 [LICENSE](LICENSE)。
 
 Rad Music is a self-hostable music library that unifies local files and online sources in one UI.
 
-- **Windows desktop (recommended)**: download `*-win64-desktop-setup.exe`, run it, and open Rad Music from the start menu. For canary builds, switch **Settings → Version → Channel** to Canary.
+- **Windows desktop (recommended)**: download `*-win64-desktop-setup.exe`, run it, and open Rad Music from the start menu. For dev preview builds, switch **Settings → Version → Channel** to Developer (or Canary).
 - **Windows / Linux / macOS web**: unpack `*-win64.zip`, `*-linux-x86_64.tar.gz` or `*-macos-*.tar.gz`, run `radmusic_server(.exe)`, then open <http://127.0.0.1:8765/>.
 - **Android**: install `*-android-arm64.apk`. Local mode ships built-in Java source plugins; connecting to a desktop service reuses its sources and cookies.
 - **From source**: see [From source](#从源码构建) above, or read [Technical.md](Technical.md#从源码构建与运行细节).
 
-Prebuilt packages: [GitHub Releases](https://github.com/zbl201054/rad-music/releases/tag/v0.17.2-canary) · [Gitee mirror](https://gitee.com/bolin2010/rad-music/releases).  
+Prebuilt packages: [GitHub Releases](https://github.com/zbl201054/rad-music/releases/tag/v0.17.2-rc1-dev) · [Gitee mirror](https://gitee.com/bolin2010/rad-music/releases).  
 Architecture, API, data format, plugins, tests and the full changelog live in [Technical.md](Technical.md).
 
 Licensed under the [MIT License](LICENSE).
