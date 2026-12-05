@@ -46,6 +46,24 @@ export const CODE_MESSAGES = {
   1032: 'MV 不存在'
 };
 
+// 安卓 WebView 只认标准 MIME：.rsk / .rdm / .rdl / .rlan 这类自定义扩展会被 accept 过滤掉，
+// 系统文件选择器里一个都不显示，用户看到的就是「点了导入没反应」。
+// 点开之前先把 accept 去掉（内容由各导入逻辑自己按字节校验）；桌面端保留过滤。
+export const IS_ANDROID = typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent || '');
+
+export function openFilePicker(input) {
+  if (!input) return false;
+  if (IS_ANDROID) {
+    try { input.removeAttribute('accept'); } catch (error) { /* ignore */ }
+  }
+  try {
+    input.click();
+    return true;
+  } catch (error) {
+    return false;
+  }
+}
+
 export async function api(method, path, body, options = {}) {
   // 服务端是单线程的：播放 / 代理音频期间，普通接口可能排队很久。
   // GET 默认 12 秒超时，避免「设置页一直转圈」被当成功能缺失；上传（POST）不设超时。

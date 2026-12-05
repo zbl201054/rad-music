@@ -15,7 +15,7 @@
 </p>
 
 **仓库地址**：[GitHub](https://github.com/zbl201054/rad-music) · [Gitee 镜像](https://gitee.com/bolin2010/rad-music)  
-**当前发布**：`v0.17.3`（正式版 / latest，推荐稳定使用）
+**当前发布**：`v0.17.4`（正式版 / latest，推荐稳定使用）
 
 ---
 
@@ -36,13 +36,13 @@
 
 ### 安装
 
-所有预编译包都在 [GitHub Releases](https://github.com/zbl201054/rad-music/releases/tag/v0.17.3)；GitHub 网络不通时可切到 [Gitee Releases](https://gitee.com/bolin2010/rad-music/releases)。同一个版本会同时发布桌面安装包、桌面免安装版、各平台网页版和安卓 APK。
+所有预编译包都在 [GitHub Releases](https://github.com/zbl201054/rad-music/releases/tag/v0.17.4)；GitHub 网络不通时可切到 [Gitee Releases](https://gitee.com/bolin2010/rad-music/releases)。同一个版本会同时发布桌面安装包、桌面免安装版、各平台网页版和安卓 APK。
 
 #### Windows 桌面端（推荐）
 
 适合想要「双击就用、有窗口、系统媒体控件」的用户。
 
-1. 下载 `rad-music-v0.17.3-win64-desktop-setup.exe`。
+1. 下载 `rad-music-v0.17.4-win64-desktop-setup.exe`。
 2. 双击安装。安装向导可选简体中文 / English，安装位置可改，默认在 `%LOCALAPPDATA%\Programs\RadMusic`，普通权限安装不需要 UAC。
 3. 安装完成后会自动启动 Rad Music；以后从开始菜单或桌面快捷方式打开即可。
 4. 想收开发预览更新：进入 **设置 → 版本 → 频道**，选「开发版」（或「金丝雀」）。
@@ -112,7 +112,7 @@ Linux / macOS 用 `make`/`cmake` 即可，产物名不带 `.exe`。改过 `.hpp`
 - **Windows 卸载**：通过安装包添加的「卸载 Rad Music」入口；安装时会询问是否一并删除曲库。免安装版直接删目录即可。
 - **数据位置**：默认在安装目录旁的 `radmusic-data/`（桌面端）或服务端 `--root` 指定的目录。升级不会动曲库、设置和 Cookie。
 
-> v0.17.3 正式版包含：桌面端更新显示安装向导（不再静默安装）、低权限下导出文件与「打开所在文件夹」的明确提示与兜底、服务端端口占用提示与 socket 句柄继承修复。
+> v0.17.4 正式版包含：皮肤包封面与安卓文件选择修复、系统媒体遥控与后台切歌/音量修复、快速切歌时的封面与歌词竞态修复、移动端歌单详情排版。
 
 ### 常见问题
 
@@ -160,7 +160,7 @@ Rad Music is a self-hostable music library that unifies local files and online s
 - **Android**: install `*-android-arm64.apk`. Local mode ships built-in Java source plugins; connecting to a desktop service reuses its sources and cookies.
 - **From source**: see [From source](#从源码构建) above, or read [Technical.md](Technical.md#从源码构建与运行细节).
 
-Prebuilt packages: [GitHub Releases](https://github.com/zbl201054/rad-music/releases/tag/v0.17.3) · [Gitee mirror](https://gitee.com/bolin2010/rad-music/releases).  
+Prebuilt packages: [GitHub Releases](https://github.com/zbl201054/rad-music/releases/tag/v0.17.4) · [Gitee mirror](https://gitee.com/bolin2010/rad-music/releases).  
 Architecture, API, data format, plugins, tests and the full changelog live in [Technical.md](Technical.md).
 
 Licensed under the [MIT License](LICENSE).

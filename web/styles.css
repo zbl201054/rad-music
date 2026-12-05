@@ -1019,6 +1019,8 @@ textarea { resize: vertical; min-height: 96px; font-family: var(--mono); font-si
 .pp-controls { display: flex; align-items: center; gap: 20px; }
 .pp-controls .icon-btn:not(.big) { width: 56px; height: 56px; color: var(--md-on-surface-variant); }
 .pp-controls .icon-btn:not(.big) .ico { width: 26px; height: 26px; }
+/* 竖屏专用的播放列表按钮：桌面隐藏（队列入口在标题栏右上角） */
+.pp-controls .queue-btn { display: none; }
 /* 循环模式按钮：顺序播放灰显，列表循环/单曲循环点亮；单曲循环带角标 1 */
 .loop-btn { position: relative; }
 .loop-btn .loop-ico { display: inline-flex; opacity: .4; transition: opacity var(--motion-fast); }
@@ -1049,6 +1051,8 @@ textarea { resize: vertical; min-height: 96px; font-family: var(--mono); font-si
   transition: color 220ms, transform 220ms, opacity 220ms;
   transform-origin: left center;
   cursor: default;
+  /* 双击跳转：禁掉双击缩放，否则触屏上第二下会被当成缩放而不是 dblclick */
+  touch-action: manipulation;
 }
 .lyric-line .tr { display: block; margin-top: 4px; font-size: 13px; font-weight: 400; opacity: .8; }
 .lyric-line.active { color: var(--md-primary); transform: scale(1.02); }
@@ -1753,6 +1757,29 @@ textarea { resize: vertical; min-height: 96px; font-family: var(--mono); font-si
 .album-info h2 { font-size: 24px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; }
 .album-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 
+/* 歌单详情头部：结构和专辑头部一致（封面 + 信息 + 操作组），
+   但按钮只有 5 个、封面小一档。信息列给死一条最小宽度 —— 之前这里用
+   min-width:0 的无类内联样式，窄屏时被操作按钮一路挤到「一个汉字一行」。 */
+.pl-hero {
+  display: flex; align-items: center; gap: 18px; flex-wrap: wrap;
+  padding: 16px; margin-bottom: 20px;
+  border-radius: var(--shape-lg);
+  background: var(--md-surface-container-low);
+}
+.pl-art {
+  width: 96px; height: 96px; flex: none;
+  border-radius: var(--shape-md); overflow: hidden;
+  background: var(--md-surface-container-high);
+  display: grid; place-items: center;
+  color: var(--md-on-surface-variant);
+}
+.pl-art img { width: 100%; height: 100%; object-fit: cover; }
+.pl-art .ico { width: 34px; height: 34px; opacity: .8; }
+.pl-info { display: flex; flex-direction: column; gap: 5px; flex: 1 1 220px; min-width: 150px; }
+.pl-info h2 { font-size: 22px; font-weight: 750; line-height: 1.3; overflow-wrap: anywhere; }
+.pl-info .note { overflow-wrap: anywhere; }
+.pl-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
+
 @media (max-width: 760px) {
   .filter-row { align-items: flex-start; }
   .filter-label { min-width: 100%; }
@@ -1968,7 +1995,7 @@ html[data-appearance="on"] .topbar {
   background: var(--c-topbar);
   border-radius: var(--r-card);
 }
-html[data-appearance="on"] :is(.panel, .set-card, .media-card, .result-card, .album-hero,
+html[data-appearance="on"] :is(.panel, .set-card, .media-card, .result-card, .album-hero, .pl-hero,
   .artist-hero, .filter-panel, .version-hero, .version-channel, .version-source, .mv-hint, .discover-control-panel) {
   background: var(--c-card);
   border-radius: var(--r-card);
@@ -1982,14 +2009,14 @@ html[data-bgimg="1"][data-appearance="on"] .sidebar,
 html[data-bgimg="1"][data-appearance="on"] .topbar,
 html[data-bgimg="1"][data-appearance="on"] .player-bar,
 html[data-bgimg="1"][data-appearance="on"] :is(.panel, .set-card, .media-card, .result-card,
-  .album-hero, .artist-hero, .filter-panel, .version-hero, .version-channel, .version-source) {
+  .album-hero, .pl-hero, .artist-hero, .filter-panel, .version-hero, .version-channel, .version-source) {
   -webkit-backdrop-filter: blur(var(--c-blur)) saturate(1.12);
   backdrop-filter: blur(var(--c-blur)) saturate(1.12);
 }
 /* 各区块恒定一道极淡描边：自定义外观允许把区块色调到和底色几乎一样，
    没有这道线就分不清侧边栏/卡片/播放栏的边界 */
 html[data-appearance="on"] :is(.panel, .set-card, .media-card, .result-card,
-  .album-hero, .artist-hero, .filter-panel, .version-hero, .version-channel, .version-source) {
+  .album-hero, .pl-hero, .artist-hero, .filter-panel, .version-hero, .version-channel, .version-source) {
   border: 1px solid color-mix(in srgb, var(--md-on-surface) 8%, transparent);
 }
 html[data-appearance="on"] .player-bar {
@@ -2004,7 +2031,7 @@ html[data-bgimg="1"][data-appearance="on"] .player-bar {
   border-color: color-mix(in srgb, var(--md-on-surface) 12%, transparent);
 }
 html[data-bgimg="1"][data-appearance="on"] :is(.panel, .set-card, .media-card, .result-card,
-  .album-hero, .artist-hero, .filter-panel, .version-hero, .version-channel, .version-source) {
+  .album-hero, .pl-hero, .artist-hero, .filter-panel, .version-hero, .version-channel, .version-source) {
   border-color: color-mix(in srgb, var(--md-on-surface) 10%, transparent);
 }
 
@@ -2526,7 +2553,10 @@ html[data-theme="custom"] { --seed: #9a7bff; --seed-2: #6a5bff; --seed-3: #c9a6f
   .pp-quality-row .tag-text { max-width: 160px; }
   .pp-progress { gap: 8px; width: 100%; }
   .pp-controls { gap: 8px; }
-  .pp-controls .icon-btn { width: 44px; height: 44px; }
+  /* 必须带 :not(.big)：基础规则 .pp-controls .icon-btn:not(.big) 的特异性更高，
+     只写 .pp-controls .icon-btn 在手机上根本不生效，按钮会保持 56px ——
+     320px 窄屏上「下一首」和右侧循环键会叠在一起。 */
+  .pp-controls .icon-btn:not(.big) { width: 44px; height: 44px; }
   .pp-controls .icon-btn.big { width: 62px; height: 62px; border-radius: 20px; }
   .pp-controls .icon-btn.big .ico { width: 26px; height: 26px; }
   .pp-extra { justify-content: center; flex-wrap: wrap; gap: 6px; }
@@ -2742,6 +2772,17 @@ html[data-theme="custom"] { --seed: #9a7bff; --seed-2: #6a5bff; --seed-3: #c9a6f
 
 /* ---------- 竖屏（≤900）---------- */
 @media (max-width: 900px) {
+  /* 播放列表按钮：竖屏放在「上一首」左边。用绝对定位钉在行首，
+     播放键才能继续保持在整行正中（和右侧循环键对称）。
+     桌面仍然用标题栏右上角的 #pp-queue-toggle。 */
+  #pp-queue-toggle { display: none; }
+  .pp-controls { position: relative; }
+  .pp-controls .queue-btn {
+    display: inline-flex;
+    position: absolute; left: 0; top: 50%;
+    transform: translateY(-50%);
+    margin: 0;
+  }
   /* 壁纸模式：竖屏 —— 方形封面原图不裁切。
      背景用同一张图做模糊氛围并压暗，前景按 1:1 显示整张封面，
      下面依次是 标题 / 当前句 / 播放条 / 按钮。 */
@@ -3091,4 +3132,46 @@ html[data-theme="custom"] { --seed: #9a7bff; --seed-2: #6a5bff; --seed-3: #c9a6f
     overflow-wrap: anywhere;
     line-height: 1.25;
   }
+}
+
+/* 超窄屏控制条收尾（必须放在文件最后）：
+   竖屏播放页的控制条两端是绝对定位的「播放列表 / 循环」按钮，
+   320px 级别屏幕上 46/56px 会把中间的「上一首 / 播放 / 下一首」挤到一起。
+   这里统一缩到 36px（壁纸模式的 46px 规则更具体，所以用同权选择器 + 文件末尾覆盖）。 */
+@media (max-width: 380px) {
+  .pp-controls .icon-btn.queue-btn,
+  .pp-controls .icon-btn.loop-btn,
+  .player-page[data-pp-mode="cover"] .pp-controls .icon-btn.queue-btn,
+  .player-page[data-pp-mode="cover"] .pp-controls .icon-btn.loop-btn { width: 36px; height: 36px; }
+  .pp-controls .icon-btn.queue-btn .ico,
+  .pp-controls .icon-btn.loop-btn .ico { width: 22px; height: 22px; }
+  .player-page[data-pp-mode="cover"] .pp-controls { gap: 14px; }
+}
+
+/* 歌单详情头部收尾（文件末尾覆盖）：
+   竖屏下 5 个操作按钮的宽度（≈430px）加起来永远塞不进「封面 + 标题」那一行，
+   以前硬挤的结果是标题被压缩成竖排单字、按钮还被裁到卡片外。
+   这里让操作组独占一行靠左铺开，标题列保留最小可读宽度。 */
+@media (max-width: 900px) {
+  .pl-hero { padding: 14px; gap: 12px; align-items: flex-start; }
+  .pl-art { width: 84px; height: 84px; }
+  .pl-art .ico { width: 30px; height: 30px; }
+  /* 用一个小 flex-basis：basis=220 时 320 屏会算成「一行放不下」，
+     封面被迫独占一行。basis 放小后靠 grow 撑满，min-width 兜底防挤压。 */
+  .pl-info { flex: 1 1 150px; min-width: 120px; }
+  .pl-info h2 { font-size: 19px; }
+  .pl-actions { flex: 1 1 100%; margin-left: 0; }
+  .pl-actions .btn { height: 34px; padding: 0 14px; font-size: 13px; gap: 6px; }
+  .pl-actions .btn .ico { width: 16px; height: 16px; }
+  /* 专辑头部同理：basis 260 在竖屏算不下「封面 + 信息」一行，封面会独占一行 */
+  .album-hero { gap: 14px; padding: 16px; }
+  .album-info { flex: 1 1 150px; min-width: 120px; }
+}
+
+/* 320~380：封面和信息继续收一档，保证一行放得下 */
+@media (max-width: 380px) {
+  .pl-art { width: 72px; height: 72px; }
+  .pl-info { flex-basis: 130px; min-width: 108px; }
+  .pl-info h2 { font-size: 17px; }
+  .pl-actions .btn { padding: 0 12px; }
 }

@@ -4,7 +4,7 @@
 //   .rdl 歌单（JSON）：服务端给内容，前端用 Blob 直接落盘（几十 KB）
 //   .rdm 音频包（zip）：音频可能有几百 MB，服务端写到 <曲库>/exports/ 再由这里给下载链接
 // 导入统一走 POST /music/share/import?filename=（原始字节），服务端按扩展名分流。
-import { api, esc, errText, fmtBytes, toast, API_BASE } from './api.js';
+import { api, esc, errText, fmtBytes, toast, API_BASE, openFilePicker } from './api.js';
 import { icon } from './icons.js';
 import { $, openModal, closeModal, contextMenu, promptDialog } from './app.js';
 import { getAuthor, setAuthor } from './skinbackup.js';
@@ -290,7 +290,8 @@ export function pickAndImportShare({ onDone } = {}) {
   input.type = 'file';
   input.multiple = true;
   input.accept = SHARE_ACCEPT;
-  input.style.display = 'none';
+  // 不用 display:none：部分安卓 ROM 的 WebView 对不可见的 file input 不弹选择器
+  input.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0';
   document.body.appendChild(input);
   input.addEventListener('change', async () => {
     const files = Array.from(input.files || []);
@@ -300,5 +301,5 @@ export function pickAndImportShare({ onDone } = {}) {
     toast(describeImportSummary(summary), summary.failed || summary.tampered ? 'error' : 'ok');
     if (onDone) onDone(summary);
   });
-  input.click();
+  openFilePicker(input);
 }

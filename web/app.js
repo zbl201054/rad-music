@@ -16,6 +16,15 @@ export const $$ = (selector, root = document) => Array.from(root.querySelectorAl
 
 const safeArray = (value) => (Array.isArray(value) ? value : []);
 
+// 判断一次点击是否落在某个选择器内。
+// 必须走 composedPath：按钮在自己的 click 里同步重画 innerHTML（播放/暂停图标）时，
+// 事件冒泡到外层的瞬间 event.target 已经被摘出 DOM，closest() 会得到 null。
+// composedPath 在事件派发时就固定了，不受重画影响。
+export function eventHits(event, selector) {
+  const path = (event && typeof event.composedPath === 'function') ? event.composedPath() : [event && event.target];
+  return path.some((node) => node && typeof node.closest === 'function' && node.closest(selector));
+}
+
 export function el(tag, attrs = {}, html = '') {
   const node = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs || {})) {
@@ -89,6 +98,8 @@ export const player = {
   quality: 'auto',
   playing: false,
   loading: false,
+  // 切歌解析途中用户按了暂停：解析完成后不要再自动播放
+  pausedWhileLoading: false,
   position: 0,
   duration: 0,
   volume: 0.8,
@@ -125,6 +136,9 @@ function bindAudioListeners(audio) {
   });
   audio.addEventListener('pause', (event) => {
     if (!isCurrent(event)) return;
+    // 切歌流程会主动暂停旧音频（playItem 开头），这时播放状态由 playItem 接管，
+    // 不能在这里改成「暂停」—— 否则进度条 / 系统面板会在切歌途中闪一下暂停。
+    if (player.loading) return;
     if (player.audio && player.audio.ended) return;
     player.playing = false; renderPlayer();
     gaplessSync();
@@ -163,14 +177,25 @@ function coverImgTag(pic) {
 // CSS 背景图没有 onerror：预探测一次，直连失败就把背景换成同源代理
 function setCoverBackground(el, pic) {
   if (!el) return;
-  if (!pic) { el.style.removeProperty('background-image'); return; }
+  if (!pic) {
+    el.style.removeProperty('background-image');
+    el.dataset.coverKey = '';
+    return;
+  }
   const apply = (url) => { el.style.backgroundImage = 'url("' + String(url).replace(/"/g, '%22') + '")'; };
   const direct = coverUrl(pic);
+  // 记下当前是「哪张图」：快速切歌时上一张的探测可能晚一步才失败，
+  // 那时不能再把背景改回上一张的代理地址（这就是切快了背景图不同步的原因）。
+  const key = String(pic);
+  el.dataset.coverKey = key;
   apply(direct);
   const proxy = coverProxyUrl(pic);
   if (!proxy) return;
   const probe = new Image();
-  probe.onerror = () => apply(proxy);
+  probe.onerror = () => {
+    if (el.dataset.coverKey !== key) return;
+    apply(proxy);
+  };
   probe.src = direct;
 }
 
@@ -610,14 +635,17 @@ api('GET', '/music/eq').then((r) => { if (r && r.code === 0) eqLoadState(r.data)
 
 // ---------------------------------------------------------------- 音量淡入淡出
 // 切换曲目 / 暂停 / 恢复时对音量做平滑过渡，避免突兀的爆音或静音截断。
-let fadeRAF = null;
+// 用定时器而不是 requestAnimationFrame：页面切到后台后 rAF 会完全停摆，
+// 淡入就会永远停在音量 0 —— 表现正是「后台切歌没声音，回到应用才出声」。
+// 隐藏页面的定时器最多被节流到 1s 一次，对 0.8s 的淡入也就是一两拍，音量一定能到位。
+let fadeTimer = null;
 let fadeToken = 0;
 
 // 取消正在进行的淡入淡出（用户手动调音量 / 切换设置时应立即接管）
 export function cancelFade() {
-  if (fadeRAF) {
-    cancelAnimationFrame(fadeRAF);
-    fadeRAF = null;
+  if (fadeTimer) {
+    clearInterval(fadeTimer);
+    fadeTimer = null;
   }
   fadeToken += 1;
 }
@@ -644,15 +672,29 @@ function fadeGainTo(toGain, durationMs, onDone) {
   const fromGain = audio.volume;
   const start = performance.now();
   const token = fadeToken;
-  const step = (now) => {
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    if (fadeTimer) { clearInterval(fadeTimer); fadeTimer = null; }
+    if (onDone) onDone();
+  };
+  const step = () => {
     if (token !== fadeToken) return; // 已被新的过渡或用户操作取消
-    const t = Math.min(1, (now - start) / durationMs);
+    const t = Math.min(1, (performance.now() - start) / durationMs);
     const eased = (1 - Math.cos(t * Math.PI)) / 2;
     setAudioGain(fromGain + (toGain - fromGain) * eased);
-    if (t < 1) fadeRAF = requestAnimationFrame(step);
-    else { fadeRAF = null; if (onDone) onDone(); }
+    if (t >= 1) finish();
   };
-  fadeRAF = requestAnimationFrame(step);
+  fadeTimer = setInterval(step, 16);
+  step();
+  // 后台定时器被极端节流时的兜底：到点直接把音量交给目标值（并让 onDone 只跑一次）
+  setTimeout(() => {
+    if (token !== fadeToken || finished) return;
+    setAudioGain(toGain);
+    fadeToken += 1;
+    finish();
+  }, durationMs + 1500);
 }
 
 function fadeDurationMs() {
@@ -1249,6 +1291,27 @@ function syncControl(action, extra) {
   api('POST', '/music/' + action, body).catch(() => {});
 }
 
+// 系统媒体面板（Windows SMTC / 安卓 MediaSession）：播放状态一变就立刻推给宿主。
+// 不能只依赖 media.js 里 700ms 的轮询 —— 页面切到后台后浏览器会把定时器节流到
+// 分钟级，锁屏 / 通知栏 / 任务栏浮层就会一直停在上一个状态，按钮也按着「旧状态」发指令，
+// 表现就是「切歌、暂停没反应，而且显示的歌曲和实际播放的不一样」。
+function syncMediaPanel() {
+  try {
+    const bridge = window.RadMusicMedia;
+    if (bridge && typeof bridge.sync === 'function') bridge.sync();
+  } catch (error) {
+    // 普通浏览器里没有宿主，忽略
+  }
+}
+
+// 页面在后台（App 切走 / 锁屏）时不要更新封面 DOM：<img>/background-image 一换 src
+// 就会发请求，CDN 直连失败还会落到 /music/img 的同步代理上，把单线程服务端堵住 ——
+// 后台按「下一首」时 /music/load 就排在它后面，表现是「只换了信息，歌没换」。
+// 回到前台时统一 renderPlayer() 补一次（见 bindPlayerUi 里的 visibilitychange）。
+function isPageHidden() {
+  return typeof document !== 'undefined' && !!document.hidden;
+}
+
 function onAudioProgress(event) {
   // 预取元素也会有 timeupdate：只认当前播放元素，别让进度被另一首覆盖
   if (event && event.currentTarget && event.currentTarget !== player.audio) return;
@@ -1376,6 +1439,17 @@ export async function playItem(item, {quality = undefined, autoplay = true} = {}
   gaplessCancel();
   const token = ++player.token;
   player.loading = true;
+  player.pausedWhileLoading = false;
+  // 先把上一首停掉，再去解析新地址。在线音源要等 /music/load + get_url，解析慢或失败时
+  // 旧音频会一直在响，而界面 / 系统媒体面板已经显示新歌 —— 就是「只换了信息，歌没换」。
+  // 标记 loading 之后再暂停：下面的 pause 监听看到 loading 会跳过，避免把切换过程误判成用户暂停。
+  const previousAudio = player.audio;
+  if (previousAudio && !previousAudio.paused) {
+    try { previousAudio.pause(); } catch (error) { /* 忽略 */ }
+  }
+  // 旧音频已经停了，状态也如实回到「暂停」：系统媒体面板在这段解析时间里
+  // 显示暂停，而不是「正在播放新歌但没声音」。新音频起来后 play 事件会再置 true。
+  player.playing = false;
   player.current = item;
   player.base = null;
   player.quality = quality === undefined ? defaultQualityFor(item) : quality;
@@ -1387,28 +1461,47 @@ export async function playItem(item, {quality = undefined, autoplay = true} = {}
   renderProgress();
   renderLyrics();
 
+  // 解析失败：旧音频已经停掉，这里把播放器彻底拉回「暂停、没有音源」，
+  // 否则界面显示新歌、按播放键却会放出上一首（audio 里还留着旧 src）。
+  const failPlayback = (message) => {
+    player.loading = false;
+    if (token !== player.token) return false;
+    const audio = player.audio;
+    if (audio) {
+      try { audio.pause(); } catch (error) { /* 忽略 */ }
+      try { audio.removeAttribute('src'); audio.load(); } catch (error) { /* 忽略 */ }
+    }
+    player.playing = false;
+    player.position = 0;
+    player.duration = 0;
+    renderPlayer();
+    renderProgress();
+    toast(String(message || '切换歌曲失败'), 'error');
+    return false;
+  };
+
   let url = '';
+  let corsSafe = true;
   try {
     const resolved = await resolveItemPlayback(item, player.quality);
     if (token !== player.token) return false;
     url = resolved.url;
     if (resolved.base) player.base = resolved.base;
     if (resolved.serverLoaded) player.serverLoaded = true;
-  } catch (error) {
-    player.loading = false;
+    // 音质档位列表只影响播放页的徽章 / 菜单，拿不到不该挡住播放。
+    // 注意先校验代号再写入：快速连续切歌时上一首的 variants 可能晚回来，
+    // 直接赋值会让音质徽章停在上一首。
+    const variants = await variantsFor(item).catch(() => []);
     if (token !== player.token) return false;
-    toast(String(error && error.message || error), 'error');
-    player.playing = false;
-    renderPlayer();
-    return false;
+    player.variants = variants;
+    const normalized = await normalizePlayableUrl(url);
+    if (token !== player.token) return false;
+    url = normalized.url;
+    corsSafe = normalized.corsSafe;
+  } catch (error) {
+    return failPlayback(error && error.message || error);
   }
 
-  if (token !== player.token) return false;
-  player.variants = await variantsFor(item);
-  const normalized = await normalizePlayableUrl(url);
-  if (token !== player.token) return false;
-  url = normalized.url;
-  const corsSafe = normalized.corsSafe;
   currentMediaCorsSafe = corsSafe;
   const audio = prepareAudioElement(corsSafe);
   if (corsSafe) {
@@ -1416,30 +1509,35 @@ export async function playItem(item, {quality = undefined, autoplay = true} = {}
     eqResume();
   }
   const dur = fadeDurationMs();
-  // 切换曲目时，先把上一首淡出再加载新音源，避免突兀的爆音 / 截断
-  if (player.playing && autoplay && dur > 0) {
-    await new Promise((resolve) => fadeGainTo(0, dur, resolve));
-    if (token !== player.token) return false;
-    audio.pause();
-  }
   audio.src = url;
   const fadeIn = autoplay && dur > 0;
   audio.volume = fadeIn ? 0 : targetGain();
   if (autoplay) {
-    try {
-      await audio.play();
-      player.playing = true;
-      if (fadeIn) fadeGainTo(targetGain(), dur, null);
-      else setAudioGain(targetGain());
-    } catch (error) {
-      player.playing = false;
+    // 解析途中用户按过暂停：地址已经就绪，但不要自动播放（按播放键直接接着放）
+    if (player.pausedWhileLoading) {
       setAudioGain(targetGain());
-      // NotSupportedError 的真实含义是「这个地址给不出可解码的音频」：文件被删、音源没授权、
-      // 或者代理回了一段 JSON/HTML。浏览器原文只有一句 no supported sources，对用户毫无信息量。
-      if (error && error.name === 'NotSupportedError') {
-        toast('无法播放：音频源不可用（文件缺失、音源未授权或格式不支持）', 'error');
-      } else {
-        toast('无法开始播放：' + String(error && error.message || error), 'error');
+    } else {
+      try {
+        await audio.play();
+        player.playing = true;
+        if (fadeIn) {
+          // 后台不做淡入：定时器 / rAF 都可能被节流，音量会卡在 0（听不到声音）。
+          // 直接给目标音量，保证后台切歌一开声就是正常响度。
+          if (isPageHidden()) setAudioGain(targetGain());
+          else fadeGainTo(targetGain(), dur, null);
+        } else {
+          setAudioGain(targetGain());
+        }
+      } catch (error) {
+        player.playing = false;
+        setAudioGain(targetGain());
+        // NotSupportedError 的真实含义是「这个地址给不出可解码的音频」：文件被删、音源没授权、
+        // 或者代理回了一段 JSON/HTML。浏览器原文只有一句 no supported sources，对用户毫无信息量。
+        if (error && error.name === 'NotSupportedError') {
+          toast('无法播放：音频源不可用（文件缺失、音源未授权或格式不支持）', 'error');
+        } else {
+          toast('无法开始播放：' + String(error && error.message || error), 'error');
+        }
       }
     }
   }
@@ -1567,7 +1665,7 @@ export function renderPlayer() {
   const coverHtml = current && current.pic ? coverImgTag(current.pic) : icon('music', 22);
 
   const pbCover = $('#pb-cover');
-  if (pbCover) pbCover.innerHTML = coverHtml;
+  if (pbCover && !isPageHidden()) pbCover.innerHTML = coverHtml;
   const pbTitle = $('#pb-title');
   if (pbTitle) {
     pbTitle.textContent = title;
@@ -1598,6 +1696,8 @@ export function renderPlayer() {
   if (pbVolume && document.activeElement !== pbVolume) pbVolume.value = String(Math.round((player.muted ? 0 : player.volume) * 100));
   renderQualityButton();
   renderPlayerPage();
+  // 播放 / 暂停 / 切歌 / 换音质都会走到这里：顺手把系统媒体面板刷新掉
+  syncMediaPanel();
 }
 
 function renderQualityButton() {
@@ -1720,6 +1820,9 @@ export async function loadLibrary(force = false) {
 }
 
 export async function loadLyric(item) {
+  // 记下当前曲目的代号：快速切歌时上一次的歌词请求可能晚回来，
+  // 不能让它把新歌的歌词覆盖掉（表现就是歌词和歌对不上）。
+  const token = player.token;
   player.lyric = [];
   player.lyricActive = -1;
   if (!item) { renderLyrics(); return; }
@@ -1728,11 +1831,13 @@ export async function loadLyric(item) {
     ? api('GET', '/music/lyric?sha=' + encodeURIComponent(item.sha || ''))
     : api('GET', '/music/lyric?source=' + encodeURIComponent(item.platform) + '&id=' + encodeURIComponent(item.itemId));
   const result = await request;
+  if (token !== player.token) return;
   if (result.code === 0) data = result.data;
   if ((!data || !data.lyric) && item.platform !== 'local') {
     const fallback = await api('POST', '/music/request', {
       source: item.platform, op: 'get_lyric', params: {id: item.itemId, item_id: item.itemId}
     });
+    if (token !== player.token) return;
     if (fallback.code === 0) {
       const value = fallback.data && fallback.data.result;
       if (value) {
@@ -1761,8 +1866,12 @@ export function renderLyrics() {
       i18nText(player.current ? '暂无歌词，或歌词还在获取中。' : '选择一首歌开始播放，歌词会显示在这里。') + '</div>';
   if (host) host.innerHTML = markup;
   if (host) {
+    // 双击才跳转：歌词区整块也是「点空白处切模式」的热区，单击容易误触，
+    // 而且触屏上单指滚歌词时经常带出一次 click。
     $$('.lyric-line', host).forEach((node) => {
-      node.addEventListener('click', () => {
+      node.title = '双击跳转到这一句';
+      node.addEventListener('dblclick', (event) => {
+        event.stopPropagation();
         const index = Number(node.dataset.line);
         const line = player.lyric[index];
         if (line) seek(line.time_ms / 1000);
@@ -1807,19 +1916,24 @@ export function renderPlayerPage() {
   if (!page || page.hidden) return;
   const current = player.current;
   page.dataset.ppMode = player.pageMode;
+  // 后台不碰封面 / 壁纸：换图会发网络请求，CDN 失败时还会落到单线程的 /music/img
+  // 代理上，把后台切歌要用的 /music/load 堵住。回到前台时 renderPlayer() 会整体补一次。
+  const hidden = isPageHidden();
   const cover = $('#pp-cover');
-  if (cover) {
+  if (cover && !hidden) {
     cover.innerHTML = current && current.pic ? coverImgTag(current.pic) : icon('music', 56);
   }
   // 相对路径的封面（covers/xxx）必须走宿主 /music/cover/ 路由，否则浏览器会 404
   const bgUrl = current && current.pic ? coverUrl(current.pic) : '';
   const bg = $('#pp-bg');
-  setCoverBackground(bg, current && current.pic);
-  if (bg && !bgUrl) bg.style.removeProperty('background-image');
+  if (!hidden) setCoverBackground(bg, current && current.pic);
+  if (bg && !bgUrl && !hidden) bg.style.removeProperty('background-image');
   // 壁纸层：清晰原图铺满（壁纸模式可见），没有封面时留空让毛玻璃渐变兜底
   const wall = $('#pp-wall');
-  setCoverBackground(wall, current && current.pic);
-  if (wall && !bgUrl) wall.style.removeProperty('background-image');
+  if (!hidden) {
+    setCoverBackground(wall, current && current.pic);
+    if (wall && !bgUrl) wall.style.removeProperty('background-image');
+  }
   renderSingleLyric();
   const title = $('#pp-title');
   if (title) title.textContent = current ? current.title : i18nText('未在播放');
@@ -1847,6 +1961,8 @@ export function renderPlayerPage() {
   if (close) close.innerHTML = icon('chevronDown', 22);
   const queueToggle = $('#pp-queue-toggle');
   if (queueToggle) queueToggle.innerHTML = icon('queue', 20);
+  const queueButton = $('#pp-queue-btn');
+  if (queueButton) queueButton.innerHTML = icon('queue', 20);
   const vol = $('#pp-vol-icon');
   if (vol) vol.innerHTML = icon(player.muted || player.volume === 0 ? 'mute' : 'volume', 18);
   renderLoopButtons();
@@ -1991,7 +2107,7 @@ export function openPlayerPage() {
     if (!localStorage.getItem(PP_MODE_HINT_KEY)) {
       localStorage.setItem(PP_MODE_HINT_KEY, '1');
       setTimeout(() => {
-        if (player.pageOpen) toast('点空白处可切换「壁纸 / 歌词」两种样式', 'ok');
+        if (player.pageOpen) toast('点空白处切换「壁纸 / 歌词」；双击歌词跳到那一句', 'ok');
       }, 420);
     }
   } catch (error) { /* 忽略 */ }
@@ -2320,22 +2436,43 @@ export function togglePlay() {
 
 export function resume() {
   if (!player.current) { togglePlay(); return; }
+  // 解析途中按的播放：交给还在这轮 playItem 里等地址的流程去放，
+  // 这里不要拿旧 src 先响一下（那会放出上一首）
+  if (player.loading) { player.pausedWhileLoading = false; return; }
   const audio = audioEl();
   if (!audio.src) { playItem(player.current); return; }
   audio.play().then(() => {
     player.playing = true; renderPlayer(); syncControl('resume');
     const dur = fadeDurationMs();
-    if (dur > 0) fadeGainTo(targetGain(), dur, null);
+    // 后台不做淡入（定时器被节流时音量会卡在 0），直接给目标音量
+    if (dur > 0 && !isPageHidden()) fadeGainTo(targetGain(), dur, null);
     else setAudioGain(targetGain());
-  }).catch((error) => toast('播放失败：' + String(error && error.message || error), 'error'));
+  }).catch((error) => {
+    // 播放没起来：把状态和系统媒体面板一起拉回「暂停」，
+    // 否则通知栏 / 锁屏会一直显示正在播放，按钮也就跟着发错指令。
+    player.playing = false;
+    renderPlayer();
+    toast('播放失败：' + String(error && error.message || error), 'error');
+  });
 }
 
 export function pause() {
   const dur = fadeDurationMs();
-  if (player.audio && player.playing && dur > 0) {
+  const audio = player.audio;
+  // 切歌解析途中按暂停：记住这个意图，playItem 解析完不要又把歌放起来
+  if (player.loading) player.pausedWhileLoading = true;
+  // 后台不做淡出（定时器被节流时可能一直停不下来），直接暂停
+  if (audio && player.playing && dur > 0 && !isPageHidden()) {
     fadeGainTo(0, dur, () => { if (player.audio) player.audio.pause(); });
-  } else if (player.audio) {
-    player.audio.pause();
+    // 兜底：淡出过程中一旦有别的操作调了 cancelFade()（例如用户拖音量），
+    // 上面那个回调就永远不会执行 —— 声音还在放，但状态已经是「暂停」，
+    // 系统媒体面板、进度条、歌词全都停在暂停态。这里按时间补一刀：
+    // 只要期间没有重新播放（player.playing 仍为 false），到点就真的停。
+    setTimeout(() => {
+      if (!player.playing && player.audio === audio && !audio.paused) audio.pause();
+    }, dur + 80);
+  } else if (audio) {
+    audio.pause();
   }
   player.playing = false;
   renderPlayer();
@@ -3029,8 +3166,13 @@ async function gaplessAdvance() {
   try {
     await audio.play();
   } catch (error) {
-    // 浏览器不放行（例如临时元素没拿到播放权限）：退回完整切歌流程，宁可停顿也要有声音
-    if (token === player.token) playItem(item);
+    // 浏览器不放行（例如临时元素没拿到播放权限）：退回完整切歌流程，宁可停顿也要有声音。
+    // 注意先把旧元素停掉：它在 gaplessAdvance 里已经被 player.audio 顶替，
+    // 不 dispose 的话会继续出声，而 pause() 只能停掉新元素 —— 表现就是「暂停没用、歌也没换」。
+    if (token === player.token) {
+      if (old && old !== audio) gaplessDispose(old);
+      playItem(item);
+    }
     return false;
   }
   if (token !== player.token) return false;
@@ -3157,6 +3299,8 @@ export function seek(seconds) {
     player.position = audio.currentTime * 1000;
     renderProgress();
     syncControl('seek', {seconds: Number(seconds) || 0});
+    // 系统面板的进度条要跟着走（尤其是从锁屏拖动后回到页面再拖）
+    syncMediaPanel();
   }
 }
 
@@ -3315,8 +3459,8 @@ function bindPlayerUi() {
       togglePlayerMode();
     });
     // 播放队列：竖屏是底部抽屉，桌面是右栏切到队列
-    $('#pp-queue-toggle') && $('#pp-queue-toggle').addEventListener('click', (event) => {
-      event.stopPropagation();
+    const toggleQueuePanel = (event) => {
+      if (event) event.stopPropagation();
       if (isHandheld()) {
         player.queueOpen = !player.queueOpen;
         renderQueue();
@@ -3326,7 +3470,10 @@ function bindPlayerUi() {
       if (player.pageMode === 'cover') setPlayerMode('lyric');
       player.pageTab = player.pageTab === 'queue' ? 'lyric' : 'queue';
       renderQueue(); renderPlayerPage();
-    });
+    };
+    $('#pp-queue-toggle') && $('#pp-queue-toggle').addEventListener('click', toggleQueuePanel);
+    // 竖屏：队列按钮挪到控制条左侧（「上一首」左边），和桌面共用同一个动作
+    $('#pp-queue-btn') && $('#pp-queue-btn').addEventListener('click', toggleQueuePanel);
     $('#pp-queue-backdrop') && $('#pp-queue-backdrop').addEventListener('click', () => closeQueueDrawer());
     $('#pp-add-playlist') && $('#pp-add-playlist').addEventListener('click', () => {
       if (player.current) addToPlaylistFlow([player.current]);
@@ -3343,16 +3490,18 @@ function bindPlayerUi() {
       openAlbumFromCurrent(tag);
     });
     $('#pp-vol-icon') && $('#pp-vol-icon').addEventListener('click', toggleMute);
-    $('#pp-lyrics') && $('#pp-lyrics').addEventListener('dblclick', openQualityMenu);
     // 点空白处切换「壁纸 / 歌词」两种模式。
-    // 按钮、进度条、歌词行（点它要跳转到那句）等交互元素不触发；
-    // 用 200ms 的延迟判定，让「双击歌词区打开音质菜单」不被误判成两次切换。
+    // 按钮、进度条、歌词行（双击它才跳转到那句）等交互元素不触发。
+    // 注意：必须用 composedPath 而不是 event.target —— 播放键这类按钮会在自己的
+    // click 里同步重画 innerHTML（播放/暂停图标），等冒泡到这里时 target（里面的 svg）
+    // 已经从 DOM 上摘掉了，closest('button') 会返回 null，于是点播放键就被误判成
+    // 「点空白处」而切了模式。composedPath 在事件派发时就固定下来，不受重画影响。
+    const interactiveSelector = 'button, a, input, textarea, select, label, .lyric-line, .pp-queue, ' +
+      '.quality-menu, .ctx-menu, .modal, .pp-queue-backdrop, .track-row';
+    const hitInteractive = (event) => eventHits(event, interactiveSelector);
     let modeClickTimer = null;
-    const hitInteractive = (target) => !!(target && target.closest &&
-      target.closest('button, a, input, textarea, select, label, .lyric-line, .pp-queue, ' +
-        '.quality-menu, .ctx-menu, .modal, .pp-queue-backdrop, .track-row'));
     page.addEventListener('click', (event) => {
-      if (hitInteractive(event.target)) return;
+      if (hitInteractive(event)) return;
       if (modeClickTimer) return;
       modeClickTimer = setTimeout(() => {
         modeClickTimer = null;
@@ -3368,6 +3517,11 @@ function bindPlayerUi() {
   const pbVolIcon = $('#pb-vol-icon');
   if (pbVolIcon) pbVolIcon.addEventListener('click', toggleMute);
 
+  // 页面在后台时不更新封面 / 壁纸（见 isPageHidden 的说明），回到前台补一次
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) renderPlayer();
+  });
+
   // 封面兜底：直连失败 → 同源 /music/img 代理重试一次 → 再失败才交给行内 onerror 收尾。
   // error 事件不冒泡，只能在捕获阶段拦；捕获里 stopPropagation 能顺带阻止行内 onerror
   // 在第一次失败时就把图删掉（否则「换源重试」永远没机会执行）。
@@ -3382,10 +3536,10 @@ function bindPlayerUi() {
   }, true);
 
   document.addEventListener('click', (event) => {
-    if (!event.target.closest('#quality-menu') && !event.target.closest('#pb-quality') && !event.target.closest('#pp-quality-btn')) closeQualityMenu();
-    if (!event.target.closest('#mv-quality-menu') && !event.target.closest('#mvs-quality')) closeMvQualityMenu();
+    if (!eventHits(event, '#quality-menu') && !eventHits(event, '#pb-quality') && !eventHits(event, '#pp-quality-btn')) closeQualityMenu();
+    if (!eventHits(event, '#mv-quality-menu') && !eventHits(event, '#mvs-quality')) closeMvQualityMenu();
     // 打开菜单的那次点击不参与「点外面关闭」，否则菜单刚出来就被收起
-    if (!event.target.closest('#ctx-menu') && Date.now() - ctxMenuOpenedAt > 120) closeContextMenu();
+    if (!eventHits(event, '#ctx-menu') && Date.now() - ctxMenuOpenedAt > 120) closeContextMenu();
   });
   document.addEventListener('keydown', (event) => {
     // MV 全窗口播放时，快捷键交给视频自己（空格 = 视频播放/暂停，Esc = 关 MV）

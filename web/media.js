@@ -2,7 +2,8 @@
 //
 // 网页播放器是唯一的播放真相来源，系统媒体面板（Windows 任务栏 / 手机锁屏与超级岛）
 // 只做「显示 + 遥控」：
-//   · 页面 → 宿主：每 1 秒把当前曲目与进度发出去（k=v&，值用 encodeURIComponent 编码）；
+//   · 页面 → 宿主：状态一变就推（renderPlayer / seek 里主动调 sync），
+//     另外 700ms 兜底轮询一次进度（后台会被浏览器节流，所以不能只靠轮询）；
 //   · 宿主 → 页面：宿主收到系统按钮后调用 window.RadMusicMedia.command(action, positionMs)，
 //     这里再转给播放器的既有函数（togglePlay / next / prev / seek …）。
 //
@@ -44,10 +45,18 @@ function encodePayload(fields) {
 }
 
 function post(payload) {
-  if (host === 'desktop') {
-    window.chrome.webview.postMessage('media|' + payload);
-  } else if (host === 'android') {
-    window.RadMusicNative.mediaUpdate(payload);
+  if (!host) return false;
+  try {
+    if (host === 'desktop') {
+      window.chrome.webview.postMessage('media|' + payload);
+    } else if (host === 'android') {
+      window.RadMusicNative.mediaUpdate(payload);
+    }
+    return true;
+  } catch (error) {
+    // 宿主接口偶发不可用（页面正在销毁 / 桥还没注入）：返回失败，
+    // 让 sync() 不要把这次状态记成「已发送」，下一次还会重试。
+    return false;
   }
 }
 
@@ -64,6 +73,9 @@ function buildState() {
   const playing = !!player.playing;
   const duration = Number(player.duration) || 0;
   const position = Math.max(0, Number(player.position) || 0);
+  // 队列里只有一首歌时，列表循环 / 随机 仍然允许「下一首」（会重播或重新洗牌）
+  const canSkip = !!player.queue && (player.queue.length > 1 ||
+    (player.queue.length === 1 && (player.loop === 'all' || player.loop === 'one' || player.shuffle)));
   return {
     has: 1,
     state: playing ? 'playing' : 'paused',
@@ -73,8 +85,8 @@ function buildState() {
     cover: absoluteCover(current.pic),
     duration: Math.round(duration),
     position: Math.round(position > duration && duration > 0 ? duration : position),
-    canNext: player.queue && player.queue.length > 1 ? 1 : 0,
-    canPrev: player.queue && player.queue.length > 1 ? 1 : 0,
+    canNext: canSkip ? 1 : 0,
+    canPrev: canSkip ? 1 : 0,
     key: current.key || ''
   };
 }
@@ -92,10 +104,15 @@ function sync(force = false) {
   const due = state.state === 'playing' && now - lastSentAt >= 1000;
   if (!force && !metadataChanged && !positionJumped && !due) return;
 
+  if (!post(encodePayload(state))) {
+    // 没发出去：把签名清掉，下一轮（或下一次状态变化）必须重发，
+    // 否则系统面板会永远停在这一帧。
+    lastSignature = '';
+    return;
+  }
   lastSignature = signature;
   lastPosition = state.position;
   lastSentAt = now;
-  post(encodePayload(state));
 }
 
 // 宿主 → 页面：桌面壳回报下载（导出 .rsk、分享文件）的落盘结果。
@@ -112,40 +129,61 @@ function onShellMessage(event) {
   }
 }
 
+// 系统按钮 → 页面。两点必须注意：
+//   1. 不要用 player.playing 做「已经在播就不 play」这种门禁。系统面板上的按钮样式
+//      是上一次推过去的状态决定的，页面状态一旦慢半拍，门禁就会把命令吃掉，
+//      用户看到的是「按了没反应」，再按一次还是同样结果。
+//      resume() / pause() 本身是幂等的，直接执行最稳。
+//   2. 执行完立刻回推状态，不能等 700ms 的轮询 —— 页面在后台时定时器会被节流到
+//      一分钟一次，锁屏 / 通知栏 / 任务栏浮层会长时间停在旧歌旧状态。
+//      切歌是异步的（要解析地址、换封面），所以再补几次延迟回推。
+const SYNC_AFTER_COMMAND = [0, 180, 650, 1600, 3200];
+
 function command(action, positionMs) {
   if (!api) return;
-  switch (String(action || '')) {
-    case 'toggle':
-      api.togglePlay();
-      break;
-    case 'play':
-      if (!api.player.playing) {
-        if (api.player.current) api.resume();
-        else api.togglePlay();
+  const name = String(action || '');
+  try {
+    switch (name) {
+      case 'toggle':
+        api.togglePlay();
+        break;
+      case 'play':
+        // resume() 在没有当前曲目时会退化成 togglePlay()
+        api.resume();
+        break;
+      case 'pause':
+        api.pause();
+        break;
+      case 'next':
+        api.next();
+        break;
+      case 'prev':
+        api.prev();
+        break;
+      case 'seek': {
+        const seconds = Math.max(0, Number(positionMs) || 0) / 1000;
+        api.seek(seconds);
+        break;
       }
-      break;
-    case 'pause':
-      if (api.player.playing) api.pause();
-      break;
-    case 'next':
-      api.next();
-      break;
-    case 'prev':
-      api.prev();
-      break;
-    case 'seek': {
-      const seconds = Math.max(0, Number(positionMs) || 0) / 1000;
-      api.seek(seconds);
-      break;
+      case 'stop':
+        api.stop();
+        break;
+      default:
+        return;
     }
-    case 'stop':
-      api.stop();
-      break;
-    default:
-      return;
+  } catch (error) {
+    // 命令在页面里执行失败（音源异常等）：不要让异常冒到宿主那层 ——
+    // 宿主会把它当成「没送达」再重试一次，可能造成重复切歌。
+    try { console.warn('[media] 系统命令执行失败:', error); } catch (ignored) { /* 忽略 */ }
+  } finally {
+    for (const delay of SYNC_AFTER_COMMAND) {
+      if (delay === 0) {
+        sync(true);
+        continue;
+      }
+      setTimeout(() => sync(true), delay);
+    }
   }
-  // 系统按钮触发的状态变化不必等下一次轮询
-  setTimeout(() => sync(true), 80);
 }
 
 export function initMediaBridge(playbackApi) {
@@ -171,6 +209,12 @@ export function initMediaBridge(playbackApi) {
     post(encodePayload({has: 0, state: 'stopped', title: '', artist: '', album: '', cover: '',
       duration: 0, position: 0, canNext: 0, canPrev: 0}));
   });
+
+  // 从后台回到前台：补一次完整状态。后台期间定时器被节流，进度和状态都可能落后。
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) sync(true);
+  });
+  window.addEventListener('pageshow', () => sync(true));
 
   if (timer) clearInterval(timer);
   timer = setInterval(() => sync(false), 700);

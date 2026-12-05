@@ -3,6 +3,7 @@ package com.radmusic.app;
 import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
+import android.webkit.ValueCallback;
 import android.webkit.WebView;
 
 import org.json.JSONObject;
@@ -30,6 +31,11 @@ final class MediaBridge {
     static final String ACTION_STOP = "stop";
     static final String ACTION_SEEK = "seek";
 
+    private static final String TAG = "RadMusicMedia";
+    /** 页面桥还没就绪时的重试次数 / 间隔：页面重载完成后命令才不会白丢 */
+    private static final int MAX_ATTEMPTS = 3;
+    private static final long RETRY_DELAY_MS = 450;
+
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static WeakReference<WebView> webRef = new WeakReference<>(null);
 
@@ -46,15 +52,42 @@ final class MediaBridge {
     /** 系统侧发来的控制命令：转到页面执行（页面是播放状态的唯一真相）。 */
     static void command(Context context, String action, long positionMs) {
         final WebView web = webRef.get();
-        if (web == null || action == null) return;
-        android.util.Log.i("RadMusicMedia", "系统命令: " + action + " pos=" + positionMs);
+        if (web == null || action == null) {
+            android.util.Log.w(TAG, "系统命令被丢弃（WebView 已销毁）: " + action);
+            return;
+        }
+        android.util.Log.i(TAG, "系统命令: " + action + " pos=" + positionMs);
+        deliver(web, action, positionMs, 0);
+    }
+
+    private static void deliver(final WebView web, final String action, final long positionMs, final int attempt) {
         MAIN.post(new Runnable() {
             @Override
             public void run() {
                 try {
-                    String script = "window.RadMusicMedia&&RadMusicMedia.command(" +
-                            JSONObject.quote(action) + "," + positionMs + ")";
-                    web.evaluateJavascript(script, null);
+                    // 用 IIFE 返回标记：页面桥还没注入（正在重载）时返回 '0'，
+                    // 由 Java 侧重试，避免「点了下一首没反应」。
+                    String script = "(function(){try{var b=window.RadMusicMedia;"
+                            + "if(!b||typeof b.command!=='function')return '0';"
+                            + "b.command(" + JSONObject.quote(action) + "," + positionMs + ");"
+                            + "return '1';}catch(e){return '0';}})()";
+                    web.evaluateJavascript(script, new ValueCallback<String>() {
+                        @Override
+                        public void onReceiveValue(String value) {
+                            final boolean ok = value != null && value.indexOf('1') >= 0;
+                            if (ok) return;
+                            if (attempt + 1 < MAX_ATTEMPTS) {
+                                MAIN.postDelayed(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        deliver(web, action, positionMs, attempt + 1);
+                                    }
+                                }, RETRY_DELAY_MS);
+                            } else {
+                                android.util.Log.w(TAG, "命令未送达页面（页面可能还在加载）: " + action);
+                            }
+                        }
+                    });
                 } catch (Throwable ignored) {
                     // WebView 正在销毁：命令丢掉即可，下一次页面加载会重建会话
                 }

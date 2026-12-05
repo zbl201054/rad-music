@@ -1,5 +1,5 @@
 // Rad Music - 设置页（主题 / 播放 / 音源 / 插件 / 调音 / 缓存 / 日志 / 数据 / API）
-import { api, esc, errText, fmtBytes, fmtTime, toast,
+import { api, esc, errText, fmtBytes, fmtTime, toast, openFilePicker,
   qualityLabel, qualityDetail, sortQualities, pluginCategory } from './api.js';
 import { icon } from './icons.js';
 import {
@@ -10,7 +10,7 @@ import {
 import {
   DEFAULT_APPEARANCE, APPEARANCE_PRESETS, RAINBOW_SPEED_OPTIONS, normalizeAppearance, applyAppearance,
   derivePalette, readLocalBg, writeLocalBg, shrinkImage, appearanceImage, pickColorFromImage,
-  backgroundKind, backgroundSnapshot, clampBgSpeed, setBackgroundSpeed,
+  backgroundKind, backgroundSnapshot, mediaPoster, clampBgSpeed, setBackgroundSpeed,
   BG_SPEED_MIN, BG_SPEED_MAX
 } from './appearance.js';
 import { buildSkinFile, parseSkinFile, downloadBytes, safeFileName } from './skinfile.js';
@@ -444,7 +444,11 @@ function skinFileRow() {
       '导出时可填密码：填了就是整包加密（AES-256-GCM + PBKDF2），别人必须输入密码才能导入；留空则谁都能用',
       '<button class="btn small ghost" id="ap-export">' + icon('download', 14) + '导出 .rsk</button>' +
       '<button class="btn small ghost" id="ap-import">' + icon('upload', 14) + '导入</button>' +
-      '<input type="file" id="ap-import-file" accept=".rsk,application/zip" hidden />'),
+      // 不写 accept：安卓把「.rsk」这种自定义扩展当成未知类型，WebView 只把 application/zip
+      // 交给系统文件选择器，下载目录里的 .rsk 直接被过滤掉（用户看到的就是「点了导入没反应」）。
+      // 也不用 hidden（display:none）：部分 ROM 的 WebView 对不可见的 file input 不弹选择器，
+      // 这里改成「渲染出来但挪到屏幕外」。文件类型交给 parseSkinFile 按 zip 魔数校验。
+      '<input type="file" id="ap-import-file" style="position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0" />'),
     fieldRow('自动备份',
       '<span id="skin-backup-note">正在读取备份目录…</span>',
       '<button class="btn small ghost" id="skin-backup-now">立即备份</button>' +
@@ -501,7 +505,7 @@ function appearanceEditor() {
         '<span> · 静态图存本机浏览器（URL 可跨设备同步）；GIF / MP4 体积大，上传后存到曲库目录，换图会自动清掉旧文件</span></span></div>' +
         '<div class="field-control"><button class="btn small ghost" id="ap-bg-upload">上传</button>' +
         '<button class="btn small ghost" id="ap-bg-clear">清除</button>' +
-        '<input type="file" id="ap-bg-file" accept="image/*,video/mp4,video/webm,.gif" hidden /></div></div>' +
+        '<input type="file" id="ap-bg-file" accept="image/*,video/mp4,video/webm,.gif" style="position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0" /></div></div>' +
         (videoIssue
           ? '<p class="note" style="margin:8px 0 0"><strong>提示：</strong>' +
             '这台设备没能播放当前视频壁纸（4K / HEVC 编码最常见），背景只会显示底色。' +
@@ -580,6 +584,21 @@ async function currentSkinRecord(name, author) {
 // 上限淘汰），导入后就是一个加载失败的 <video>，内核画个灰白播放图标了事。
 // 现在导出时把文件本身打进包，导入时再上传回本机曲库，皮肤才算真正能带走。
 const RSK_MEDIA_MAX_BYTES = 64 * 1024 * 1024;   // 再大就别塞进皮肤包了
+// 手机 WebView 的内存撑不住「任意大文件」：超过这个尺寸基本可以断定选错了文件
+const RSK_FILE_MAX_BYTES = 128 * 1024 * 1024;
+
+// 读本地文件：老一点的 WebView 没有 File.arrayBuffer()，退回 FileReader
+function readFileBytes(file) {
+  if (file && typeof file.arrayBuffer === 'function') {
+    return file.arrayBuffer().then((buffer) => new Uint8Array(buffer));
+  }
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(new Uint8Array(reader.result || new ArrayBuffer(0)));
+    reader.onerror = () => reject(new Error((reader.error && reader.error.message) || '读取文件失败'));
+    reader.readAsArrayBuffer(file);
+  });
+}
 
 async function packDynamicWallpaper(appearance) {
   const ap = normalizeAppearance(appearance);
@@ -753,6 +772,7 @@ async function exportCurrentSkin(host) {
       colorScheme: record.color_scheme,
       appearance: record.appearance,
       imageDataUrl: record.imageDataUrl,
+      coverDataUrl: record.thumb,
       mediaBytes: media ? media.bytes : null,
       mediaMime: media ? media.mime : '',
       password: opts.password
@@ -778,6 +798,8 @@ async function exportStoredSkin(id) {
       name: opts.name,
       author: opts.author,
       password: opts.password,
+      // 皮肤栏里存的缩略图就是现成的封面；视频皮肤没有静态壁纸，全靠它
+      coverDataUrl: skin.thumb || payload.imageDataUrl,
       mediaBytes: media ? media.bytes : null,
       mediaMime: media ? media.mime : ''
     }));
@@ -925,7 +947,12 @@ async function applyParsedSkin(parsed, {saveName = ''} = {}) {
   const wallpaper = bundledImage
     ? await shrinkDataUrl(parsed.imageDataUrl, 1600, 0.82).catch(() => parsed.imageDataUrl)
     : '';
-  const thumb = bundledImage ? await makeThumb(parsed.imageDataUrl) : '';
+  // 封面：新皮肤包里有导出方截好的 cover.jpg；老包（只有 mp4 的那种）就地从刚上传到本机的
+  // 视频里抓一帧，否则皮肤卡在每一端都只剩一块纯色渐变。
+  let cover = parsed.coverDataUrl || '';
+  if (!cover && mediaApplied) cover = await mediaPoster(next.bg_image, next.bg_media);
+  if (!cover && bundledImage) cover = parsed.imageDataUrl;
+  const thumb = cover ? await makeThumb(cover, 320, 0.8).catch(() => '') : '';
   const saved = saveSkin({
     name,
     author: meta.author || parsed.author || '',
@@ -976,6 +1003,36 @@ async function applySkinById(id, host) {
   renderAppearance(host);
 }
 
+// 皮肤栏里「没有封面」的老条目：视频皮肤在导入时还不会截封面，卡片就只剩一块渐变。
+// 这里按皮肤自己的壁纸地址抓一帧补上（静态图直接缩一张），每张皮肤每次会话只试一次。
+const thumbBackfillTried = new Set();
+let thumbBackfillBusy = false;
+
+async function backfillSkinThumbs(host) {
+  if (thumbBackfillBusy) return;
+  const pending = listSkins().filter((skin) => !skin.thumb && !thumbBackfillTried.has(skin.id));
+  if (!pending.length) return;
+  thumbBackfillBusy = true;
+  let changed = false;
+  try {
+    for (const skin of pending) {
+      thumbBackfillTried.add(skin.id);
+      const ap = normalizeAppearance(skin.appearance);
+      // 用皮肤自己存的那份壁纸：bg_use_local 读的是「当前」缓存，对别的皮肤不成立
+      const source = skin.wallpaper || (ap.bg_use_local ? '' : ap.bg_image);
+      if (!source) continue;
+      const poster = await mediaPoster(source, skin.wallpaper ? 'image' : ap.bg_media);
+      if (!poster) continue;
+      const thumb = await makeThumb(poster, 320, 0.8).catch(() => '');
+      if (!thumb) continue;
+      if (updateSkinContent(skin.id, {thumb}).ok) changed = true;
+    }
+  } finally {
+    thumbBackfillBusy = false;
+  }
+  if (changed) renderAppearance(host);
+}
+
 function renderAppearance(host) {
   apDraft = normalizeAppearance(state.settings.appearance);
   apPaletteScheme = null;
@@ -1006,7 +1063,8 @@ function renderAppearance(host) {
           '<button class="btn small primary" id="ap-open">开始自定义</button></div>') +
     card('皮肤与分享', '我的皮肤里可以应用 / 修改 / 导出任意一套；删除在主题栏的卡片上。' +
       '.rsk 是一个 zip：内含 skin.json（配色 + 署名 + 签名）与壁纸，填了密码就整包加密，别人必须输入密码才能导入；' +
-      '动态壁纸（GIF / MP4）体积太大不打包进去，皮肤只记住它的地址，换机器需要重新上传。' +
+      '动态壁纸（GIF / MP4）会把文件本身一起打包（≤ ' + Math.round(RSK_MEDIA_MAX_BYTES / 1024 / 1024) + ' MB），换台设备导入后直接能用；' +
+      '包里还会附一张封面，皮肤卡在没装这份壁纸的设备上也能显示预览。' +
       '导出/导入都会存进上方主题栏（最多 ' + MAX_SKINS + ' 个）。' +
       '改动自定义外观还会自动在曲库目录下留一份 .rsk 备份，改崩了用「恢复最近」找回。',
       skinManager() + skinFileRow()) +
@@ -1190,12 +1248,20 @@ function renderAppearance(host) {
   const importBtn = $('#ap-import', host);
   const importFile = $('#ap-import-file', host);
   if (importBtn && importFile) {
-    importBtn.addEventListener('click', () => importFile.click());
+    importBtn.addEventListener('click', () => openFilePicker(importFile));
     importFile.addEventListener('change', async () => {
       const file = importFile.files && importFile.files[0];
       if (!file) return;
       try {
-        const bytes = new Uint8Array(await file.arrayBuffer());
+        // 手机上读几十 MB + 上传要一两秒，先给个反馈，别让人以为点了没反应
+        toast('正在导入皮肤包…');
+        // 注意：安卓上某些 provider 不报 size（file.size = 0），不能拿它判断空文件；
+        // 只有读出来的字节数才是准的
+        if (file.size > RSK_FILE_MAX_BYTES) {
+          throw new Error('文件超过 ' + Math.round(RSK_FILE_MAX_BYTES / 1024 / 1024) + ' MB，不像是皮肤包');
+        }
+        const bytes = await readFileBytes(file);
+        if (!bytes.length) throw new Error('这个文件是空的（云盘占位文件？先下载到本机再导入）');
         let parsed = await parseSkinFile(bytes);
         if (parsed.needPassword) {
           let password = '';
@@ -1449,6 +1515,9 @@ function renderAppearance(host) {
   $('#set-compact', host).addEventListener('change', async (event) => {
     await saveSettings({compact_player: event.target.checked});
   });
+
+  // 老皮肤（没有封面）在后台补一张，补完会在下一轮渲染里出现
+  backfillSkinThumbs(host);
 }
 
 // 单个外观字段变化：先即时预览，停手 400ms 后再落盘（避免拖动滑块把服务器打满）
@@ -1542,7 +1611,7 @@ async function renderLanguage(host) {
       '<div class="row" style="gap:8px;flex-wrap:wrap">' +
       '<button class="btn primary" id="lang-import">' + icon('upload', 16) + '导入语言包（.rlan）</button>' +
       '<button class="btn ghost" id="lang-export">' + icon('download', 16) + '导出当前语言包</button>' +
-      '<input type="file" id="lang-file" accept=".rlan,application/json" hidden />' +
+      '<input type="file" id="lang-file" accept=".rlan,application/json" style="position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0" />' +
       '</div>' +
       '<p class="note" style="margin:12px 0 0">.rlan 就是一个 JSON 文件：<code>{ "format": "rlan", "id": "xx-XX", ' +
       '"name": "语言名", "strings": { "中文原文": "译文" } }</code>。</p>' +
@@ -1613,7 +1682,7 @@ async function renderLanguage(host) {
   const importButton = $('#lang-import', host);
   const fileInput = $('#lang-file', host);
   if (importButton && fileInput) {
-    importButton.addEventListener('click', () => fileInput.click());
+    importButton.addEventListener('click', () => openFilePicker(fileInput));
     fileInput.addEventListener('change', async () => {
       const file = fileInput.files && fileInput.files[0];
       fileInput.value = '';
@@ -2372,7 +2441,7 @@ async function renderData(host) {
       '<div class="row wrap" style="gap:10px;margin-top:12px">' +
         '<button class="btn primary" id="backup-export">' + icon('download', 16) + '导出备份</button>' +
         '<button class="btn" id="backup-import-pick">' + icon('upload', 16) + '导入备份…</button>' +
-        '<input type="file" id="backup-file" accept=".rdmbak,.zip,application/zip" hidden />' +
+        '<input type="file" id="backup-file" accept=".rdmbak,.zip,application/zip" style="position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0" />' +
       '</div>' +
       '<div id="backup-status" class="note" style="margin-top:10px"></div>') +
     card('选择要清除的数据', '取消勾选即可只清部分内容，例如只清日志而保留曲库。',
@@ -2529,7 +2598,7 @@ async function renderData(host) {
   });
 
   const backupFile = $('#backup-file', host);
-  $('#backup-import-pick', host).addEventListener('click', () => backupFile.click());
+  $('#backup-import-pick', host).addEventListener('click', () => openFilePicker(backupFile));
   backupFile.addEventListener('change', async () => {
     const file = backupFile.files && backupFile.files[0];
     backupFile.value = '';

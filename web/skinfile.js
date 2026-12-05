@@ -6,6 +6,8 @@
 //              skin.json（明文头：名字/署名/KDF 参数）+ payload.enc + wallpaper.enc
 //              加密算法 AES-256-GCM，密钥 PBKDF2-HMAC-SHA256(password, salt, 150000)；
 //              只有知道密码的人才能读出外观与壁纸，头里留名字是方便导入时先显示「谁的皮肤」。
+//   封面 cover.jpg / cover.enc：皮肤卡上的缩略图，由导出方截当前画面生成；
+//   视频壁纸的包里没有静态图，不打封面的话，导入方只能画一块纯色渐变。
 // 浏览器没有内置 zip 读写，这里手写最小实现：
 //   * 写：只用 store（不压缩）。壁纸本身是 jpg/png，已有压缩，再 deflate 意义不大。
 //   * 读：支持 store 与 deflate（别人用系统/第三方工具重新打包也能读），deflate 走 DecompressionStream。
@@ -359,9 +361,11 @@ export function skinSignature({name, author, theme, colorScheme, appearance, ima
  * 生成 .rsk 的字节。
  * @param {{name: string, author?: string, note?: string, theme: string, colorScheme: string,
  *          appearance: object, imageDataUrl?: string, mediaBytes?: Uint8Array, mediaMime?: string,
- *          password?: string}} skin
+ *          coverDataUrl?: string, password?: string}} skin
  *   mediaBytes 给动态壁纸（视频 / GIF）用：以前 .rsk 只记壁纸地址，换台设备就是 404，
  *   导入后只剩一个「放不出来」的播放占位图。现在原文件直接打进包里。
+ *   coverDataUrl 是皮肤卡封面（导出时截的当前画面）：视频包里只有 mp4，导入方没法凭空
+ *   画出一张缩略图，不打封面就会变成一块纯色渐变。
  * @returns {Promise<Uint8Array>}
  */
 export async function buildSkinFile(skin) {
@@ -389,6 +393,19 @@ export async function buildSkinFile(skin) {
     }
   }
 
+  // 封面与壁纸分开存：壁纸可能是几十 MB 的视频，封面只是一张几百 px 的 jpg
+  let coverBytes = null;
+  let coverMime = '';
+  let coverName = '';
+  if (skin.coverDataUrl) {
+    const parsedCover = dataUrlToBytes(skin.coverDataUrl);
+    if (parsedCover && parsedCover.bytes.length) {
+      coverMime = parsedCover.mime || 'image/jpeg';
+      coverName = 'cover.' + extFromMime(coverMime);
+      coverBytes = parsedCover.bytes;
+    }
+  }
+
   if (!password) {
     const signature = skinSignature({name, author, theme, colorScheme, appearance, image: imageName});
     const meta = {
@@ -410,6 +427,11 @@ export async function buildSkinFile(skin) {
       meta.image = imageName;
       meta.image_mime = imageMime;
       entries.push({name: imageName, data: imageBytes});
+    }
+    if (coverBytes) {
+      meta.cover = coverName;
+      meta.cover_mime = coverMime;
+      entries.push({name: coverName, data: coverBytes});
     }
     entries.unshift({name: 'skin.json', data: new TextEncoder().encode(JSON.stringify(meta, null, 2))});
     return buildZip(entries);
@@ -449,6 +471,14 @@ export async function buildSkinFile(skin) {
     meta.image_nonce = bytesToBase64(sealedImage.nonce);
     meta.image_mime = imageMime;
   }
+  if (coverBytes) {
+    // 封面也算外观的一部分：不加密的话，一张图就能把整套皮肤「看个大概」
+    const sealedCover = await aesEncrypt(key, coverBytes);
+    entries.push({name: 'cover.enc', data: sealedCover.data});
+    meta.cover = 'cover.enc';
+    meta.cover_nonce = bytesToBase64(sealedCover.nonce);
+    meta.cover_mime = coverMime;
+  }
   entries.unshift({name: 'skin.json', data: new TextEncoder().encode(JSON.stringify(meta, null, 2))});
   return buildZip(entries);
 }
@@ -458,7 +488,7 @@ export async function buildSkinFile(skin) {
  * @param {Uint8Array} bytes
  * @param {{password?: string}} [options]
  * @returns {Promise<{meta: object, imageDataUrl: string, mediaBytes: Uint8Array|null, mediaMime: string,
- *                    signatureOk: boolean|null, encrypted: boolean,
+ *                    coverDataUrl: string, signatureOk: boolean|null, encrypted: boolean,
  *                    needPassword: boolean, author: string}>}
  */
 export async function parseSkinFile(bytes, {password = ''} = {}) {
@@ -478,7 +508,7 @@ export async function parseSkinFile(bytes, {password = ''} = {}) {
   if (meta.encrypted) {
     if (!password) {
       return {
-        meta, imageDataUrl: '', mediaBytes: null, mediaMime: '',
+        meta, imageDataUrl: '', mediaBytes: null, mediaMime: '', coverDataUrl: '',
         signatureOk: null, encrypted: true, needPassword: true, author
       };
     }
@@ -519,6 +549,19 @@ export async function parseSkinFile(bytes, {password = ''} = {}) {
         }
       }
     }
+    // 封面是小图，解不出来不影响导入（老包 / 手改包都可能没有）
+    let coverDataUrl = '';
+    if (meta.cover && meta.cover_nonce) {
+      const coverEntry = entries.find((entry) => entry.name === meta.cover);
+      if (coverEntry) {
+        try {
+          const rawCover = await aesDecrypt(key, base64ToBytes(meta.cover_nonce), coverEntry.data);
+          coverDataUrl = bytesToDataUrl(rawCover, meta.cover_mime || 'image/jpeg');
+        } catch (error) {
+          coverDataUrl = '';
+        }
+      }
+    }
     const expected = skinSignature({
       name: meta.name, author: meta.author, theme: meta.theme,
       colorScheme: meta.color_scheme, appearance: meta.appearance, image: meta.image || ''
@@ -528,6 +571,7 @@ export async function parseSkinFile(bytes, {password = ''} = {}) {
       imageDataUrl,
       mediaBytes,
       mediaMime,
+      coverDataUrl,
       signatureOk: meta.signature ? meta.signature === expected : false,
       encrypted: true,
       needPassword: false,
@@ -562,7 +606,15 @@ export async function parseSkinFile(bytes, {password = ''} = {}) {
     });
     signatureOk = meta.signature === expected;
   }
-  return {meta, imageDataUrl, mediaBytes, mediaMime, signatureOk, encrypted: false, needPassword: false, author};
+  let coverDataUrl = '';
+  if (meta.cover) {
+    const coverEntry = entries.find((entry) => entry.name === meta.cover);
+    if (coverEntry) {
+      const coverExt = String(meta.cover).split('.').pop().toLowerCase();
+      coverDataUrl = bytesToDataUrl(coverEntry.data, meta.cover_mime || MIME_BY_EXT[coverExt] || 'image/jpeg');
+    }
+  }
+  return {meta, imageDataUrl, mediaBytes, mediaMime, coverDataUrl, signatureOk, encrypted: false, needPassword: false, author};
 }
 
 // 触发浏览器下载（webview 里会走默认下载行为）
