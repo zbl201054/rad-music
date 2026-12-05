@@ -41,3 +41,11 @@ struct SmtcState {
 bool smtc_init(HWND hwnd);
 void smtc_shutdown();
 void smtc_apply(const SmtcState& state);
+
+// 系统按钮事件是否订阅成功（失败时媒体面板只能显示、不能遥控）。
+bool smtc_button_events_ok();
+
+// 收到系统按钮后先把播放状态翻过来：媒体浮层的按钮是按 PlaybackStatus 画的，
+// 等页面执行完再更新会让按钮停留在旧状态（用户以为没按成功，再按一次还是旧指令）。
+// 页面随后用 media.js 推回的准确状态覆盖。
+void smtc_reflect_command(UINT command);

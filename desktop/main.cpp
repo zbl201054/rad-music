@@ -1533,7 +1533,9 @@ HRESULT ControllerHandler::Invoke(HRESULT result, ICoreWebView2Controller* contr
 
     // 系统媒体控件：窗口句柄关联 SMTC（失败只是没有任务栏媒体浮层，不影响播放）
     if (smtc_init(g_hwnd)) {
-        log_line(L"SMTC 已启用（任务栏 / 音量浮层媒体控制）");
+        log_line(smtc_button_events_ok()
+                     ? L"SMTC 已启用（任务栏 / 音量浮层媒体控制）"
+                     : L"SMTC 已启用，但按钮事件订阅失败（媒体面板只能显示、不能遥控）");
     } else {
         log_line(L"SMTC 初始化失败，已跳过系统媒体控制");
     }
@@ -1743,6 +1745,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
             return 0;
         case kSmtcMessage: {
             if (g_webview != nullptr) {
+                // 先按按钮翻一下本地状态：浮层的按钮样式来自 PlaybackStatus，
+                // 页面执行完（切歌要解析地址）之前不能一直停在旧状态，否则用户
+                // 再按一次发的还是旧指令，看起来就是「按了没反应」。
+                smtc_reflect_command(static_cast<UINT>(wparam));
                 std::wstring script;
                 switch (wparam) {
                     case kSmtcToggle: script = L"window.RadMusicMedia&&RadMusicMedia.command('toggle')"; break;
@@ -1757,7 +1763,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
                         break;
                     default: break;
                 }
-                if (!script.empty()) g_webview->ExecuteScript(script.c_str(), nullptr);
+                if (!script.empty()) {
+                    log_line(L"系统媒体按钮: " + std::to_wstring(static_cast<int>(wparam)));
+                    g_webview->ExecuteScript(script.c_str(), nullptr);
+                }
             }
             return 0;
         }

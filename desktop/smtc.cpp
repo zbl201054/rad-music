@@ -243,7 +243,6 @@ bool smtc_init(HWND hwnd) {
         g_has_button_token = true;
     }
     buttons->Release();
-
     if (g_smtc2 != nullptr) {
         auto* seek = new SeekHandler();
         if (SUCCEEDED(g_smtc2->add_PlaybackPositionChangeRequested(seek, &g_seek_token))) {
@@ -252,6 +251,11 @@ bool smtc_init(HWND hwnd) {
         seek->Release();
     }
     return true;
+}
+
+// 系统按钮事件是否订阅成功：失败时面板只能显示、不能遥控，日志里要能看出来。
+bool smtc_button_events_ok() {
+    return g_has_button_token;
 }
 
 void smtc_apply(const SmtcState& state) {
@@ -353,6 +357,20 @@ void smtc_apply(const SmtcState& state) {
             g_smtc2->UpdateTimelineProperties(g_timeline);
         }
     }
+}
+
+void smtc_reflect_command(UINT command) {
+    if (g_smtc == nullptr) return;   // 没接系统媒体控件时什么都不用做
+    int status = g_last_status;
+    if (command == kSmtcPlay) status = MediaPlaybackStatus_Playing;
+    else if (command == kSmtcPause || command == kSmtcStop) status = MediaPlaybackStatus_Paused;
+    else return;   // 切歌 / 进度：等页面回推，别猜
+    if (status == g_last_status) return;
+    g_smtc->put_PlaybackStatus(static_cast<MediaPlaybackStatus>(status));
+    const BOOL playing = status == MediaPlaybackStatus_Playing;
+    g_smtc->put_IsPlayEnabled(!playing);
+    g_smtc->put_IsPauseEnabled(playing);
+    g_last_status = status;
 }
 
 void smtc_shutdown() {

@@ -11,8 +11,8 @@ package com.radmusic.app;
  * 装上更旧的包。注入规则见 android/build_apk.sh 的 version_code()。
  */
 final class BuildConfigVersion {
-    static final String NAME = "0.17.3-android";
-    static final int CODE = 1703090;
+    static final String NAME = "0.17.4-android";
+    static final int CODE = 1704090;
 
     private BuildConfigVersion() {}
 }

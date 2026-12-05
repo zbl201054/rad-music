@@ -252,9 +252,7 @@ public class MainActivity extends Activity {
                 if (fileCallback != null) fileCallback.onReceiveValue(null);
                 fileCallback = callback;
                 try {
-                    Intent intent = params.createIntent();
-                    intent.addCategory(Intent.CATEGORY_OPENABLE);
-                    startActivityForResult(intent, REQ_FILE);
+                    startActivityForResult(chooserIntent(params), REQ_FILE);
                 } catch (ActivityNotFoundException e) {
                     // 部分 ROM 的 accept 过滤过严（.rdm / .rsk 之类自定义扩展），退回任意文件
                     Intent fallback = new Intent(Intent.ACTION_GET_CONTENT);
@@ -297,6 +295,53 @@ public class MainActivity extends Activity {
                 }
             }
         });
+    }
+
+    /**
+     * 给网页里的 &lt;input type=file&gt; 配一个系统选择器。
+     *
+     * .rsk（皮肤包）/ .rlan（语言包）是自定义扩展，WebView 会把认不出的扩展名直接从 accept
+     * 里丢掉，只把 application/zip / application/json 交给系统。DocumentsUI 按 MIME 过滤之后，
+     * 下载目录里的 .rsk 一个都不显示 —— 用户看到的就是「点了导入没反应」。
+     * 这类「按扩展名约定」的文件一律放开成通配，内容由导入逻辑自己校验；
+     * 图片 / 音频仍用 WebView 生成的 intent，保留它们该有的过滤。
+     */
+    private Intent chooserIntent(WebChromeClient.FileChooserParams params) {
+        Intent intent = params != null ? params.createIntent() : null;
+        if (intent == null) {
+            intent = new Intent(Intent.ACTION_GET_CONTENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+        }
+        boolean loose = false;
+        String[] accepts = params != null ? params.getAcceptTypes() : null;
+        if (accepts != null) {
+            for (String accept : accepts) {
+                if (accept == null) continue;
+                String value = accept.trim().toLowerCase();
+                if ("application/zip".equals(value) || "application/json".equals(value)
+                        || "application/octet-stream".equals(value)) {
+                    loose = true;
+                    break;
+                }
+            }
+        }
+        if (loose) {
+            intent = new Intent(Intent.ACTION_GET_CONTENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+        } else {
+            String type = intent.getType();
+            // 个别 ROM 不认 "a/b,c/d" 这种多类型写法，直接放开
+            if (type != null && type.indexOf(',') >= 0) {
+                intent.setType("*/*");
+                intent.removeExtra(Intent.EXTRA_MIME_TYPES);
+            }
+        }
+        if (params != null && params.getMode() == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE) {
+            intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        }
+        return intent;
     }
 
     // ------------------------------------------------------------ 全面屏（edge-to-edge）

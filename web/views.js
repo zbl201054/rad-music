@@ -1,7 +1,7 @@
 // Rad Music - 各功能页面视图
 import { api, esc, errText, fmtTime, fmtDuration, fmtBytes, toast, formatDate,
   qualityBadge, qualityLabel, qualityDetail, sortQualities, qualityRank,
-  lyricLinesFromData, coverUrl, coverProxyUrl, isAudioSourcePlugin } from './api.js';
+  lyricLinesFromData, coverUrl, coverProxyUrl, isAudioSourcePlugin, openFilePicker } from './api.js';
 import { icon } from './icons.js';
 import {
   state, player, $, $$, openModal, closeModal, confirmDialog, promptDialog,
@@ -2439,19 +2439,20 @@ async function renderPlaylistDetail(root, id, opts = {}) {
   // 搜索关键词（移除曲目后重渲染时沿用）
   let keyword = String((opts && opts.keyword) || '');
   root.innerHTML =
-    '<div class="panel" style="display:flex;gap:18px;align-items:center;margin-bottom:20px">' +
-      '<div class="media-art" style="width:96px;height:96px;flex:none">' + coverMarkup(playlist.pic, 34) + '</div>' +
-      '<div class="col" style="gap:6px;min-width:0">' +
-        '<h2 style="font-size:22px;font-weight:750">' + esc(playlist.name || '未命名歌单') + '</h2>' +
+    '<div class="pl-hero">' +
+      '<div class="pl-art">' + coverMarkup(playlist.pic, 34) + '</div>' +
+      '<div class="pl-info">' +
+        '<h2>' + esc(playlist.name || '未命名歌单') + '</h2>' +
         '<p class="note">' + esc(playlist.description || '没有描述') + '</p>' +
         '<p class="note" id="pl-meta">' + tracks.length + ' 首 · ' + fmtDuration(playlist.total_duration) + ' · 更新于 ' + esc(formatDate(playlist.updated_at) || '—') + '</p>' +
       '</div>' +
-      '<span class="spacer"></span>' +
-      '<button class="btn primary" id="pl-detail-play">' + icon('play', 16) + '播放全部</button>' +
-      '<button class="btn" id="pl-detail-share">' + icon('upload', 16) + '分享</button>' +
-      '<button class="btn" id="pl-detail-add">' + icon('plus', 16) + '从曲库添加</button>' +
-      '<button class="btn" id="pl-detail-sync">' + icon('refresh', 16) + '同步</button>' +
-      '<button class="btn danger" id="pl-detail-delete">' + icon('trash', 16) + '删除</button>' +
+      '<div class="pl-actions">' +
+        '<button class="btn primary" id="pl-detail-play">' + icon('play', 16) + '播放全部</button>' +
+        '<button class="btn" id="pl-detail-share">' + icon('upload', 16) + '分享</button>' +
+        '<button class="btn" id="pl-detail-add">' + icon('plus', 16) + '从曲库添加</button>' +
+        '<button class="btn" id="pl-detail-sync">' + icon('refresh', 16) + '同步</button>' +
+        '<button class="btn danger" id="pl-detail-delete">' + icon('trash', 16) + '删除</button>' +
+      '</div>' +
     '</div>' +
     (tracks.length
       ? '<div class="toolbar pl-toolbar">' +
@@ -3280,7 +3281,7 @@ export async function renderImport(root) {
             '选 <code>.rdl</code> 歌单或 <code>.rdm</code> 音频包则按对应格式导入。可一次选多个。</p>' +
           '<div class="row" style="gap:10px"><button class="btn primary" id="im-pick">' + icon('upload', 16) + '选择文件</button>' +
           '<span class="note" id="im-upload-state">未选择文件</span></div>' +
-          '<input type="file" id="im-file" multiple accept="' + esc(SHARE_ACCEPT) + '" hidden />' +
+          '<input type="file" id="im-file" multiple accept="' + esc(SHARE_ACCEPT) + '" style="position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0" />' +
         '</div>' +
         '<div class="set-card">' +
           '<h4>导入歌单 / 音频包</h4>' +
@@ -3317,7 +3318,7 @@ export async function renderImport(root) {
     '</div>';
 
   const fileInput = $('#im-file', root);
-  $('#im-pick', root).addEventListener('click', () => fileInput.click());
+  $('#im-pick', root).addEventListener('click', () => openFilePicker(fileInput));
   fileInput.addEventListener('change', async () => {
     const files = Array.from(fileInput.files || []);
     if (!files.length) return;

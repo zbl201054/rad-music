@@ -1045,6 +1045,25 @@ export async function backgroundSnapshot(ap) {
   return '';
 }
 
+/**
+ * 从壁纸地址取一张静帧（视频 / GIF 抓一帧，静态图原样返回）。
+ * 用途：给没有封面的老皮肤包、或者只存了地址的动态壁纸补一张皮肤卡缩略图。
+ * 失败一律返回 ''，调用方继续用渐变兜底。
+ */
+export async function mediaPoster(url, kind) {
+  const text = String(url || '');
+  if (!text) return '';
+  const actual = backgroundKind(text, kind || '');
+  if (actual === 'video') return captureVideoPoster(text).catch(() => '');
+  if (actual === 'gif') {
+    const frame = await captureGifPoster(text).catch(() => '');
+    // 没有 ImageDecoder 的老内核：把 GIF 地址交回去，调用方用 <img> 截第一帧也能用
+    return frame || text;
+  }
+  if (actual === 'image') return text;
+  return '';
+}
+
 function drawToDataUrl(source, width, height) {
   const canvas = document.createElement('canvas');
   const ratio = Math.min(1, 1600 / Math.max(width, height));

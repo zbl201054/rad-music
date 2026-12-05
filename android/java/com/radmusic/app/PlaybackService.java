@@ -63,7 +63,7 @@ public class PlaybackService extends Service {
     private static final String CHANNEL_ID = "radmusic_playback";
     private static final int NOTIFICATION_ID = 1002;
 
-    private static PlaybackService instance;
+    private static volatile PlaybackService instance;
 
     private final Handler main = new Handler(Looper.getMainLooper());
 
@@ -73,20 +73,28 @@ public class PlaybackService extends Service {
     private boolean playing = false;
     private boolean stopped = true;
     private boolean hasTrack = false;
+    /** 是否已经调用过 startForeground（服务被通知按钮从后台重新拉起时要补一次） */
+    private boolean foreground = false;
     private String title = "";
     private String artist = "";
     private String album = "";
-    private String coverUrl = "";
+    private volatile String coverUrl = "";
     private String lastAppliedCover = "";
     private long durationMs = 0;
     private long positionMs = 0;
 
     private Bitmap artwork;
     private volatile String loadingCover = "";
-    private final Map<String, Bitmap> artworkCache = new HashMap<>();
+    // 主线程读、封面线程写：必须用并发容器，普通 HashMap 在多线程下会损坏
+    private final Map<String, Bitmap> artworkCache = new java.util.concurrent.ConcurrentHashMap<>();
+    /** 上次下载失败的封面 URL → 失败时间。失败后短时间内别再重试，避免每 700ms 一个下载线程。 */
+    private final Map<String, Long> coverFailedAt = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final long COVER_RETRY_MS = 5 * 60 * 1000L;
     private String lastAppliedTitle = "";
     private String lastAppliedArtist = "";
     private String lastAppliedAlbum = "";
+    /** 上次真正重建通知时用的关键字段：进度每秒都在变，没必要跟着重画通知 */
+    private String lastNotificationKey = "";
 
     private final BroadcastReceiver noisyReceiver = new BroadcastReceiver() {
         @Override
@@ -118,32 +126,34 @@ public class PlaybackService extends Service {
         session.setCallback(new MediaSession.Callback() {
             @Override
             public void onPlay() {
-                MediaBridge.command(PlaybackService.this, "play", 0);
+                reflectCommand(MediaBridge.ACTION_PLAY);
+                MediaBridge.command(PlaybackService.this, MediaBridge.ACTION_PLAY, 0);
             }
 
             @Override
             public void onPause() {
-                MediaBridge.command(PlaybackService.this, "pause", 0);
+                reflectCommand(MediaBridge.ACTION_PAUSE);
+                MediaBridge.command(PlaybackService.this, MediaBridge.ACTION_PAUSE, 0);
             }
 
             @Override
             public void onSkipToNext() {
-                MediaBridge.command(PlaybackService.this, "next", 0);
+                MediaBridge.command(PlaybackService.this, MediaBridge.ACTION_NEXT, 0);
             }
 
             @Override
             public void onSkipToPrevious() {
-                MediaBridge.command(PlaybackService.this, "prev", 0);
+                MediaBridge.command(PlaybackService.this, MediaBridge.ACTION_PREV, 0);
             }
 
             @Override
             public void onSeekTo(long position) {
-                MediaBridge.command(PlaybackService.this, "seek", position);
+                MediaBridge.command(PlaybackService.this, MediaBridge.ACTION_SEEK, position);
             }
 
             @Override
             public void onStop() {
-                MediaBridge.command(PlaybackService.this, "stop", 0);
+                MediaBridge.command(PlaybackService.this, MediaBridge.ACTION_STOP, 0);
             }
         });
         session.setActive(true);
@@ -173,6 +183,21 @@ public class PlaybackService extends Service {
         if (MediaBridge.ACTION_PLAY.equals(action) || MediaBridge.ACTION_PAUSE.equals(action) ||
                 MediaBridge.ACTION_NEXT.equals(action) || MediaBridge.ACTION_PREV.equals(action) ||
                 MediaBridge.ACTION_TOGGLE.equals(action)) {
+            // 服务可能是被这条 PendingIntent 从后台重新拉起来的：这时还没进前台，
+            // 不补 startForeground 的话系统很快就会把它当普通后台服务收掉，
+            // 通知和媒体会话一起消失（页面里的歌还在放，两边就彻底断了）。
+            reflectCommand(action);
+            if (!foreground) {
+                startForegroundSafely();
+                // 被通知按钮从后台拉起、但页面已经不在（或没有任何曲目）时，
+                // 别留一条「空通知」常驻：几秒内还没有页面状态就自己收掉。
+                main.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!hasTrack && instance == PlaybackService.this) stopMedia();
+                    }
+                }, 4000);
+            }
             MediaBridge.command(this, action, 0);
             return START_STICKY;
         }
@@ -238,6 +263,7 @@ public class PlaybackService extends Service {
                         update(app, payload);
                         return;
                     }
+                    if (!current.foreground) current.startForegroundSafely();
                     current.parse(payload);
                     current.applyStateToSystem();
                     if (current.stopped) current.stopMedia();
@@ -327,8 +353,40 @@ public class PlaybackService extends Service {
         }
     }
 
+    /**
+     * 系统按钮按下时先把「播放 / 暂停」翻过来。
+     *
+     * 真正的播放仍在 WebView 里，页面执行完会通过 mediaUpdate 把准确状态推回来覆盖它。
+     * 之所以要先翻：通知栏 / 锁屏 / 超级岛的按钮样式是按 PlaybackState 画的，
+     * 页面执行慢半拍（切歌要解析地址、封面）时按钮会一直停在旧状态 ——
+     * 用户再按一次，系统发出的还是同一个「旧指令」，看起来就是「按了没反应」。
+     */
+    private void reflectCommand(String action) {
+        if (!hasTrack) return;
+        boolean changed = false;
+        if (MediaBridge.ACTION_PLAY.equals(action)) {
+            playing = true;
+            changed = true;
+        } else if (MediaBridge.ACTION_PAUSE.equals(action) || MediaBridge.ACTION_STOP.equals(action)) {
+            playing = false;
+            changed = true;
+        } else if (MediaBridge.ACTION_TOGGLE.equals(action)) {
+            playing = !playing;
+            changed = true;
+        }
+        if (changed) applyStateToSystem();
+    }
+
     private void applyStateToSystem() {
         if (session == null || stopped) return;
+
+        // 先把封面准备好，再看要不要重建 metadata。
+        // 快速连续切歌时新封面很可能已经在缓存里：原来的顺序是「先写 metadata、后查缓存」，
+        // 命中缓存时会把上一首的 bitmap 写进新歌的 metadata，之后条件不再满足、
+        // 也不会再重建 —— 表现就是「向左切快了，通知栏 / 锁屏的图片还是上一首」。
+        Bitmap cachedArtwork = (coverUrl == null || coverUrl.isEmpty()) ? null : artworkCache.get(coverUrl);
+        if (cachedArtwork != null) artwork = cachedArtwork;
+        loadArtwork(coverUrl);
 
         if (!title.equals(lastAppliedTitle) || !artist.equals(lastAppliedArtist) ||
                 !album.equals(lastAppliedAlbum) || !coverUrl.equals(lastAppliedCover) || artwork == null) {
@@ -348,7 +406,6 @@ public class PlaybackService extends Service {
             lastAppliedAlbum = album;
             lastAppliedCover = coverUrl;
         }
-        loadArtwork(coverUrl);
 
         long actions = PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE |
                 PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_STOP |
@@ -409,9 +466,11 @@ public class PlaybackService extends Service {
         Notification notification = buildNotification();
         try {
             startForeground(NOTIFICATION_ID, notification);
+            foreground = true;
         } catch (Throwable t) {
             Log.e(TAG, "startForeground 失败", t);
             CrashLog.write(this, t);
+            foreground = false;
             // 前台服务起不来就不要留一个后台服务（系统会以「未调用 startForeground」杀掉进程）
             stopSelf();
         }
@@ -421,8 +480,14 @@ public class PlaybackService extends Service {
         if (stopped) return;
         NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (manager == null) return;
+        // 只有通知上真正会变的东西才触发重建：标题 / 歌手 / 专辑 / 播放状态 / 封面。
+        // media.js 每 700ms～1s 推一次状态，每次都 notify 会让通知栏（尤其 MIUI）无谓抖动。
+        final String key = title + "\u0001" + artist + "\u0001" + album + "\u0001" + playing + "\u0001" +
+                (artwork != null ? System.identityHashCode(artwork) : 0);
+        if (key.equals(lastNotificationKey)) return;
         try {
             manager.notify(NOTIFICATION_ID, buildNotification());
+            lastNotificationKey = key;
         } catch (Throwable t) {
             Log.w(TAG, "更新媒体通知失败", t);
         }
@@ -501,6 +566,8 @@ public class PlaybackService extends Service {
         } catch (Throwable ignored) {
             // 已经不在前台
         }
+        foreground = false;
+        lastNotificationKey = "";
         stopSelf();
     }
 
@@ -516,6 +583,12 @@ public class PlaybackService extends Service {
             artwork = cached;
             return;
         }
+        Long failedAt = coverFailedAt.get(url);
+        if (failedAt != null && System.currentTimeMillis() - failedAt < COVER_RETRY_MS) {
+            // 这张封面刚刚失败过：先空着，别每个状态推送都重新下一遍
+            artwork = null;
+            return;
+        }
         if (url.equals(loadingCover)) return;
         loadingCover = url;
         final String target = url;
@@ -525,9 +598,11 @@ public class PlaybackService extends Service {
                 Bitmap bitmap = downloadArtwork(target);
                 if (bitmap == null) {
                     if (target.equals(loadingCover)) loadingCover = "";
+                    coverFailedAt.put(target, System.currentTimeMillis());
                     return;
                 }
                 artworkCache.put(target, bitmap);
+                coverFailedAt.remove(target);
                 main.post(new Runnable() {
                     @Override
                     public void run() {
@@ -535,15 +610,8 @@ public class PlaybackService extends Service {
                         loadingCover = "";
                         artwork = bitmap;
                         if (session == null || stopped) return;
-                        MediaMetadata.Builder meta = new MediaMetadata.Builder()
-                                .putString(MediaMetadata.METADATA_KEY_TITLE, title)
-                                .putString(MediaMetadata.METADATA_KEY_ARTIST, artist)
-                                .putString(MediaMetadata.METADATA_KEY_ALBUM, album)
-                                .putLong(MediaMetadata.METADATA_KEY_DURATION, Math.max(0, durationMs))
-                                .putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, bitmap)
-                                .putBitmap(MediaMetadata.METADATA_KEY_ART, bitmap);
-                        session.setMetadata(meta.build());
-                        updateNotification();
+                        lastAppliedCover = "";   // 让 applyStateToSystem 重新写一次带封面的 metadata
+                        applyStateToSystem();
                     }
                 });
             }
@@ -554,20 +622,11 @@ public class PlaybackService extends Service {
         if (url == null || url.isEmpty()) return null;
         // data:image/... 的封面（皮肤 / 内嵌图）不能走 HttpURLConnection，直接解码 base64
         if (url.startsWith("data:")) return decodeDataUrl(url);
-        Bitmap direct = fetchArtwork(url);
-        if (direct != null) return direct;
-        // 直连失败（防盗链 / 明文被拦 / UA 被拒）：换本机服务端的同源图片代理再试一次。
-        // 通知栏 / 锁屏 / 超级岛 读的是这里给的 Bitmap，拿不到就只剩一个灰块。
-        if (url.startsWith("http://") || url.startsWith("https://")) {
-            try {
-                String proxied = "http://127.0.0.1:" + LocalServer.PORT + "/music/img?u="
-                        + java.net.URLEncoder.encode(url, "UTF-8");
-                return fetchArtwork(proxied);
-            } catch (Exception ignored) {
-                return null;
-            }
-        }
-        return null;
+        // 只直连，不再回落到本机 /music/img 代理：服务端是单线程的，图片代理会
+        // 同步等对端 CDN（连接 4s + 读取 6s），期间 /music/load 之类的接口全部堵在后面。
+        // 后台切歌时通知栏正好在换封面，一次代理就能让「下一首」卡上十秒 ——
+        // 表现就是「只换了信息，歌没停也没换」。拿不到封面就空着，比卡住播放强。
+        return fetchArtwork(url);
     }
 
     private static Bitmap decodeDataUrl(String url) {
