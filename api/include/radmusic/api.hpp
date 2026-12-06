@@ -238,6 +238,13 @@ private:
     //   POST /music/backup/export  {parts:[library|playlists|cookies|settings], cookies?, note?}
     //   POST /music/backup/import  原始 .rdmbak 字节（?dry_run=1 只预览）
     ApiResponse h_backup(const ApiRequest&);
+    // 格式转换（ffmpeg 功能插件）：
+    //   GET  /music/convert/status   → 插件状态（ffmpeg 是否就绪、当前任务进度）
+    //   GET  /music/convert/formats  → 可选输出格式与默认参数
+    //   POST /music/convert/install  → 自动下载 / 解压 ffmpeg
+    //   POST /music/convert/start    → {tracks:[{sha,...}], format, bitrate, ...} 曲目 sha → 绝对路径后交给插件
+    //   POST /music/convert/cancel   → 取消当前批次
+    ApiResponse h_convert(const ApiRequest&);
     // 原始字节导入（.rdl / .rdm / 普通音频），由 HTTP 层在解析 JSON 之前直接调用
 
     const LibraryPaths& paths_;

@@ -24,6 +24,10 @@
 namespace radmusic {
 namespace {
 
+// 歌单 / 专辑 / 歌手这类 op 会把整份集合抓回来（上千首还要按 id 分批补详情），
+// 用搜索用的 15 秒超时必然失败，单列一个宽松上限（宿主单线程，导入期间会阻塞，属预期）。
+constexpr int kHeavyOpTimeoutMs = 180000;
+
 // 把插件返回的业务错误码直接映射成宿主错误码（插件与宿主共用 Readme 第 3 节错误码）
 Status status_from_code(int64_t code, const std::string& message) {
     if (code == 0) return Status::success();
@@ -67,15 +71,6 @@ public:
         manifest_.settings_schema = options_.settings_schema;
         if (manifest_.capabilities.empty()) {
             manifest_.capabilities = {"search", "get_song", "get_url", "get_qualities", "get_lyric"};
-        }
-        std::string host;
-        uint16_t port = 80;
-        std::string prefix;
-        if (parse_endpoint(options_.endpoint, &host, &port, &prefix)) {
-            host_ = host;
-            port_ = port;
-            prefix_ = prefix;
-            endpoint_ok_ = true;
         }
     }
 
@@ -173,55 +168,15 @@ public:
         return Result<std::vector<Quality>>::success(std::move(out));
     }
 
-private:
     // 一次 JSON-RPC 调用，返回插件回包里的 data
     Result<json::Value> call(std::string_view op, const json::Value& params) {
-        if (!endpoint_ok_) {
-            return Result<json::Value>::failure(ErrorCode::PluginDisabled,
-                                                "插件 endpoint 不合法: " + options_.endpoint);
+        // 歌单 / 专辑这类「一把抓全量」的 op 天然慢（上千首要分批补详情），
+        // 沿用 15 秒的搜索超时会被截断成「插件请求失败」，所以单独放宽。
+        int timeout_ms = options_.timeout_ms;
+        if (op == "get_playlist" || op == "get_album" || op == "get_artist") {
+            if (timeout_ms < kHeavyOpTimeoutMs) timeout_ms = kHeavyOpTimeoutMs;
         }
-        json::Value request = json::Value::object();
-        request.set("op", std::string(op));
-        request.set("params", params);
-        const std::string body = request.dump();
-        const std::string path = prefix_ + "/request";
-        std::string raw = "POST " + path + " HTTP/1.1\r\n";
-        raw += "Host: " + host_ + ":" + std::to_string(port_) + "\r\n";
-        raw += "Content-Type: application/json; charset=utf-8\r\n";
-        raw += "Content-Length: " + std::to_string(body.size()) + "\r\n";
-        raw += "Connection: close\r\n\r\n";
-        raw += body;
-
-        auto response = http_roundtrip(host_, port_, raw, options_.timeout_ms);
-        if (!response.ok()) {
-            return Result<json::Value>::failure(
-                ErrorCode::PluginDisabled,
-                "插件进程未响应（" + options_.endpoint + "）。请先启动插件：" + start_hint());
-        }
-        int http_status = 0;
-        std::string payload;
-        if (!split_http_response(response.value(), &http_status, &payload)) {
-            return Result<json::Value>::failure(ErrorCode::RequestFailed, "插件返回的 HTTP 响应无法解析");
-        }
-        if (http_status != 200) {
-            return Result<json::Value>::failure(ErrorCode::RequestFailed,
-                                                "插件返回 HTTP " + std::to_string(http_status));
-        }
-        json::Value reply = json::Value::parse(payload);
-        if (reply.is_null()) {
-            return Result<json::Value>::failure(ErrorCode::RequestFailed, "插件返回的不是合法 JSON");
-        }
-        const int64_t code = reply.get_int("code", 0);
-        const std::string message = reply.get_string("message");
-        if (code != 0) {
-            Status status = status_from_code(code, message.empty() ? ("插件请求失败: " + std::string(op)) : message);
-            if (status.code == ErrorCode::PluginDisabled) {
-                status.message += "（" + options_.endpoint + "）";
-            }
-            return Result<json::Value>(status);
-        }
-        if (const json::Value* data = reply.find("data")) return Result<json::Value>::success(*data);
-        return Result<json::Value>::success(json::Value::object());
+        return remote_plugin_call(options_.endpoint, op, params, timeout_ms, start_hint());
     }
 
     std::string start_hint() const {
@@ -301,10 +256,6 @@ private:
 
     RemoteSourceOptions options_;
     PluginManifest manifest_;
-    std::string host_;
-    uint16_t port_ = 80;
-    std::string prefix_;
-    bool endpoint_ok_ = false;
 };
 
 }  // namespace
@@ -334,6 +285,60 @@ bool parse_endpoint(const std::string& endpoint, std::string* host, uint16_t* po
     if (port) *port = port_part;
     if (path_prefix) *path_prefix = path;
     return true;
+}
+
+// 通用的一次插件 JSON-RPC 调用（播放源插件与功能插件共用同一套协议）：
+//   POST <endpoint>/request  {"op": ..., "params": {...}}  →  {"code": 0, "data": {...}}
+// start_hint 只在「插件进程没起来」时拼进错误文案，告诉用户该手动启动哪个脚本。
+Result<json::Value> remote_plugin_call(const std::string& endpoint, std::string_view op,
+                                       const json::Value& params, int timeout_ms,
+                                       const std::string& start_hint) {
+    std::string host;
+    uint16_t port = 80;
+    std::string prefix;
+    if (!parse_endpoint(endpoint, &host, &port, &prefix)) {
+        return Result<json::Value>::failure(ErrorCode::PluginDisabled, "插件 endpoint 不合法: " + endpoint);
+    }
+    json::Value request = json::Value::object();
+    request.set("op", std::string(op));
+    request.set("params", params);
+    const std::string body = request.dump();
+    std::string raw = "POST " + prefix + "/request HTTP/1.1\r\n";
+    raw += "Host: " + host + ":" + std::to_string(port) + "\r\n";
+    raw += "Content-Type: application/json; charset=utf-8\r\n";
+    raw += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+    raw += "Connection: close\r\n\r\n";
+    raw += body;
+
+    auto response = http_roundtrip(host, port, raw, timeout_ms);
+    if (!response.ok()) {
+        std::string message = "插件进程未响应（" + endpoint + "）";
+        if (!start_hint.empty()) message += "。请先启动插件：" + start_hint;
+        return Result<json::Value>::failure(ErrorCode::PluginDisabled, message);
+    }
+    int http_status = 0;
+    std::string payload;
+    if (!split_http_response(response.value(), &http_status, &payload)) {
+        return Result<json::Value>::failure(ErrorCode::RequestFailed, "插件返回的 HTTP 响应无法解析");
+    }
+    if (http_status != 200) {
+        return Result<json::Value>::failure(ErrorCode::RequestFailed,
+                                            "插件返回 HTTP " + std::to_string(http_status));
+    }
+    json::Value reply = json::Value::parse(payload);
+    if (reply.is_null()) {
+        return Result<json::Value>::failure(ErrorCode::RequestFailed, "插件返回的不是合法 JSON");
+    }
+    const int64_t code = reply.get_int("code", 0);
+    const std::string message = reply.get_string("message");
+    if (code != 0) {
+        Status status = status_from_code(
+            code, message.empty() ? ("插件请求失败: " + std::string(op)) : message);
+        if (status.code == ErrorCode::PluginDisabled) status.message += "（" + endpoint + "）";
+        return Result<json::Value>(status);
+    }
+    if (const json::Value* data = reply.find("data")) return Result<json::Value>::success(*data);
+    return Result<json::Value>::success(json::Value::object());
 }
 
 bool remote_source_ping(const std::string& endpoint, int timeout_ms) {

@@ -88,3 +88,9 @@ desktop/使用说明.txt
 
 # 本机启动脚本（写死了本机的绝对路径，只适合本机）
 start_radmusic.bat
+
+# ---------------------------------------------------------------- ffmpeg 插件运行时产物
+# 自动下载的 ffmpeg/ffprobe（约 100 MB，每台机器自己下）
+plugins/ffmpeg/bin/
+# 插件本地配置（可能含本机绝对路径）
+plugins/ffmpeg/config.json

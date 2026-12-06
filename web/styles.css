@@ -3175,3 +3175,16 @@ html[data-theme="custom"] { --seed: #9a7bff; --seed-2: #6a5bff; --seed-3: #c9a6f
   .pl-info h2 { font-size: 17px; }
   .pl-actions .btn { padding: 0 12px; }
 }
+
+/* ---------------------------------------------------------------- 格式转换（ffmpeg 插件页）
+   整页 iframe：面板自带完整样式与主题跟随，这里只负责撑满可视区。
+   min-height 兜住小屏（否则 .view 的 height:100% 会算出很矮的一条）。 */
+.convert-frame { height: 100%; min-height: 560px; display: flex; }
+.convert-frame iframe {
+  flex: 1 1 auto; width: 100%; border: 0;
+  border-radius: var(--r-card, 18px); background: var(--surface);
+  box-shadow: var(--shadow-1, none);
+}
+@media (max-width: 900px) {
+  .convert-frame { min-height: 520px; }
+}

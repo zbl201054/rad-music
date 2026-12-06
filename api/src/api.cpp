@@ -25,6 +25,7 @@
 #include "radmusic/log.hpp"
 #include "radmusic/merge.hpp"
 #include "radmusic/migrate.hpp"
+#include "radmusic/remote_source.hpp"
 #include "radmusic/settings.hpp"
 #include "radmusic/share.hpp"
 #include "radmusic/update.hpp"
@@ -282,6 +283,8 @@ ApiResponse ApiDispatcher::handle(const ApiRequest& request_in) {
     if (group == "wallpaper") return h_wallpaper(request);
     // 多语言语言包（.rlan）：列表 / 读取 / 导入 / 删除
     if (group == "langs" || group == "language") return h_langs(request);
+    // 格式转换（ffmpeg 功能插件）
+    if (group == "convert" || group == "transcode") return h_convert(request);
 
     return ApiResponse::failure(ErrorCode::RequestFailed, "未知接口: " + path);
 }
@@ -3335,7 +3338,158 @@ ApiResponse ApiDispatcher::h_open_folder(const ApiRequest& request) {
     return ApiResponse::success(data);
 }
 
-// ---------------------------------------------------------------- 歌单分享 / 曲库导出（v0.13）
+// ---------------------------------------------------------------- 格式转换（ffmpeg 功能插件，v0.18）
+//
+// 转码这件事本身交给 plugins/ffmpeg（Python 进程，通过 ffmpeg 命令行干活）；宿主只做三件事：
+//   1. 找到声明了 convert 能力的功能插件，转发 op；
+//   2. 把前端给的曲目 sha 解析成真实文件路径（浏览器拿不到本地路径，插件也不该猜到曲库在哪）；
+//   3. 把进度 / 取消原样回传。
+// 插件不在线时返回 1013 并给出启动提示，前端据此展示「自动安装 / 手动启动」引导。
+namespace {
+
+const PluginManifest* find_convert_plugin(const PluginRegistry& plugins) {
+    for (const auto& manifest : plugins.manifests()) {
+        if (manifest.type != PluginType::Function) continue;
+        if (!manifest.has_capability("convert")) continue;
+        return plugins.manifest_of(manifest.id);
+    }
+    return nullptr;
+}
+
+std::string plugin_command_hint(const PluginManifest& manifest) {
+    std::string hint;
+    for (size_t i = 0; i < manifest.command.size(); ++i) {
+        if (i > 0) hint += ' ';
+        hint += manifest.command[i];
+    }
+    return hint;
+}
+
+}  // namespace
+
+ApiResponse ApiDispatcher::h_convert(const ApiRequest& request) {
+    const PluginManifest* tool = find_convert_plugin(plugins_);
+    if (tool == nullptr) {
+        return ApiResponse::failure(ErrorCode::UnsupportedCapability,
+                                    "没有可用的格式转换插件：把插件目录 plugins/ffmpeg 放到 --plugin-dir 指向的目录后重启宿主");
+    }
+    if (!plugins_.is_enabled(tool->id)) {
+        return ApiResponse::failure(ErrorCode::PluginDisabled, "格式转换插件已禁用: " + tool->id);
+    }
+    if (tool->transport != "http" || tool->endpoint.empty()) {
+        return ApiResponse::failure(ErrorCode::UnsupportedCapability,
+                                    "格式转换插件未声明本地服务地址（transport=http + endpoint）");
+    }
+
+    const std::string endpoint = tool->endpoint;
+    const std::string hint = plugin_command_hint(*tool);
+    const std::string action = request.segment(2);
+
+    auto invoke = [&](std::string_view op, const json::Value& params, int timeout_ms) {
+        return remote_plugin_call(endpoint, op, params, timeout_ms, hint);
+    };
+
+    if (action.empty() || action == "status") {
+        auto reply = invoke("status", json::Value::object(), 15000);
+        if (!reply.ok()) return ApiResponse::from_status(reply.status());
+        return ApiResponse::success(reply.value());
+    }
+    if (action == "formats") {
+        auto reply = invoke("formats", json::Value::object(), 30000);
+        if (!reply.ok()) return ApiResponse::from_status(reply.status());
+        return ApiResponse::success(reply.value());
+    }
+    if (action == "install") {
+        const json::Value params = request.body.is_object() ? request.body : json::Value::object();
+        auto reply = invoke("install", params, 30000);
+        if (!reply.ok()) return ApiResponse::from_status(reply.status());
+        return ApiResponse::success(reply.value());
+    }
+    if (action == "cancel") {
+        auto reply = invoke("cancel", json::Value::object(), 15000);
+        if (!reply.ok()) return ApiResponse::from_status(reply.status());
+        return ApiResponse::success(reply.value());
+    }
+    if (action == "settings") {
+        // 插件自身的默认值（ffmpeg 路径 / 下载源 / 默认输出目录 / 文件名模板）
+        const json::Value params = request.body.is_object() ? request.body : json::Value::object();
+        auto reply = invoke("settings", params, 15000);
+        if (!reply.ok()) return ApiResponse::from_status(reply.status());
+        return ApiResponse::success(reply.value());
+    }
+    if (action == "open-dir") {
+        // 转换完成 / 输出目录：直接复用「打开所在文件夹」
+        ApiRequest sub = request;
+        json::Value body = json::Value::object();
+        body.set("path", request.body.get_string("path", request.body.get_string("out_dir")));
+        if (body.get_string("path").empty()) {
+            return ApiResponse::failure(ErrorCode::InvalidMetadata, "缺少输出目录");
+        }
+        sub.body = body;
+        return h_open_folder(sub);
+    }
+    if (action == "start") {
+        const json::Value* tracks = request.body.find("tracks");
+        if (tracks == nullptr || !tracks->is_array() || tracks->as_array().empty()) {
+            return ApiResponse::failure(ErrorCode::InvalidMetadata, "缺少 tracks（要转换的曲目列表）");
+        }
+        json::Value jobs = json::Value::array();
+        json::Value skipped = json::Value::array();
+        for (const json::Value& item : tracks->as_array()) {
+            if (!item.is_object()) continue;
+            const std::string sha = item.get_string("sha");
+            const std::string title = item.get_string("name", item.get_string("title"));
+            if (sha.empty()) {
+                json::Value miss = json::Value::object();
+                miss.set("name", title);
+                miss.set("reason", "缺少 sha");
+                skipped.push_back(miss);
+                continue;
+            }
+            auto resolved = audio_path_for(sha);
+            if (!resolved.ok()) {
+                json::Value miss = json::Value::object();
+                miss.set("name", title);
+                miss.set("reason", resolved.status().message);
+                skipped.push_back(miss);
+                continue;
+            }
+            json::Value job = json::Value::object();
+            job.set("path", resolved.value());
+            job.set("title", title);
+            job.set("artist", item.get_string("author", item.get_string("artist")));
+            job.set("album", item.get_string("album"));
+            job.set("sha", sha);
+            jobs.push_back(job);
+        }
+        if (jobs.as_array().empty()) {
+            ApiResponse response = ApiResponse::failure(ErrorCode::FileNotFound,
+                                                        "所选曲目都没有本地文件（先在曲库下载后再转换）");
+            response.data.set("skipped", skipped);
+            return response;
+        }
+        json::Value params = json::Value::object();
+        params.set("tracks", jobs);
+        // 其余输出参数原样透传，具体取值由插件校验（格式 / 码率 / 采样率 / 声道 / 输出目录 / 覆盖策略）
+        static const char* kPassthrough[] = {"format", "codec", "bitrate", "sample_rate", "channels",
+                                             "bit_depth", "out_dir", "overwrite", "copy_tags",
+                                             "normalize", "gain_db", "name_template", "verify"};
+        for (const char* key : kPassthrough) {
+            if (const json::Value* value = request.body.find(key); value != nullptr) {
+                params.set(key, *value);
+            }
+        }
+        auto reply = invoke("convert", params, 30000);
+        if (!reply.ok()) return ApiResponse::from_status(reply.status());
+        json::Value data = reply.value().is_object() ? reply.value() : json::Value::object();
+        data.set("accepted", static_cast<long long>(jobs.as_array().size()));
+        data.set("skipped", skipped);
+        return ApiResponse::success(data);
+    }
+    return ApiResponse::failure(ErrorCode::RequestFailed, "未知转换操作: " + action);
+}
+
+
 // .rdl = JSON 歌单（几十 KB，前端直接 Blob 下载）；.rdm = zip（base.json + music/ + covers/）。
 // 导入走 share_import（原始字节，HTTP 层在解析 JSON 之前分流）。
 

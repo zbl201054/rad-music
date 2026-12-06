@@ -15,7 +15,7 @@
 </p>
 
 **仓库地址**：[GitHub](https://github.com/zbl201054/rad-music) · [Gitee 镜像](https://gitee.com/bolin2010/rad-music)  
-**当前发布**：`v0.17.4`（正式版 / latest，推荐稳定使用）
+**当前发布**：`v0.18.0-canary`（金丝雀预览频道，稳定性低于正式版；正式版请到 Releases 首页取最新版本）
 
 ---
 
@@ -36,13 +36,13 @@
 
 ### 安装
 
-所有预编译包都在 [GitHub Releases](https://github.com/zbl201054/rad-music/releases/tag/v0.17.4)；GitHub 网络不通时可切到 [Gitee Releases](https://gitee.com/bolin2010/rad-music/releases)。同一个版本会同时发布桌面安装包、桌面免安装版、各平台网页版和安卓 APK。
+所有预编译包都在 [GitHub Releases](https://github.com/zbl201054/rad-music/releases/tag/v0.18.0-canary)；GitHub 网络不通时可切到 [Gitee Releases](https://gitee.com/bolin2010/rad-music/releases)。同一个版本会同时发布桌面安装包、桌面免安装版、各平台网页版和安卓 APK。
 
 #### Windows 桌面端（推荐）
 
 适合想要「双击就用、有窗口、系统媒体控件」的用户。
 
-1. 下载 `rad-music-v0.17.4-win64-desktop-setup.exe`。
+1. 下载 `rad-music-v0.18.0-canary-win64-desktop-setup.exe`。
 2. 双击安装。安装向导可选简体中文 / English，安装位置可改，默认在 `%LOCALAPPDATA%\Programs\RadMusic`，普通权限安装不需要 UAC。
 3. 安装完成后会自动启动 Rad Music；以后从开始菜单或桌面快捷方式打开即可。
 4. 想收开发预览更新：进入 **设置 → 版本 → 频道**，选「开发版」（或「金丝雀」）。
@@ -82,7 +82,7 @@ radmusic_server.exe \
 
 #### 从源码构建
 
-需要 C++17 编译器、Make 或 CMake；在线音源还需要 Python 3（只用标准库）。
+需要 C++17 编译器、Make 或 CMake；在线音源与格式转换还需要 Python 3（只用标准库），转换功能另外需要 ffmpeg（没装时插件会自动下载）。
 
 ```bash
 cd api
@@ -102,6 +102,8 @@ Linux / macOS 用 `make`/`cmake` 即可，产物名不带 `.exe`。改过 `.hpp`
 2. 进 **设置 → 音源** 看网易云 / 哔哩哔哩 / 智能推荐是否就绪；点「刷新音源信息」可重新探活。
 3. 可选：网易云扫码登录可提升音质、解锁部分曲目；哔哩哔哩在插件设置里用扫码或 Cookie 登录。
 4. 到 **搜索** 页跨音源找歌；到 **导入** 页扫描本地音乐入库。
+5. 需要换格式（MP3 / FLAC / WAV / M4A …）就到 **格式转换** 页：勾选曲目、选格式与码率后批量转码。
+   第一次使用会提示下载 ffmpeg（约 80 MB，自动解压到 `plugins/ffmpeg/bin/`）；已经装过 ffmpeg 的话也可以在插件设置里填路径。
 
 本地曲目直接存在数据目录的 `tracks/`；在线曲目下载后才会落盘。清理缓存不会删除已入库音频。
 
@@ -112,7 +114,7 @@ Linux / macOS 用 `make`/`cmake` 即可，产物名不带 `.exe`。改过 `.hpp`
 - **Windows 卸载**：通过安装包添加的「卸载 Rad Music」入口；安装时会询问是否一并删除曲库。免安装版直接删目录即可。
 - **数据位置**：默认在安装目录旁的 `radmusic-data/`（桌面端）或服务端 `--root` 指定的目录。升级不会动曲库、设置和 Cookie。
 
-> v0.17.4 正式版包含：皮肤包封面与安卓文件选择修复、系统媒体遥控与后台切歌/音量修复、快速切歌时的封面与歌词竞态修复、移动端歌单详情排版。
+> v0.18.0-canary 金丝雀预览包含：批量格式转换（ffmpeg 插件）、歌单全量拉取修复、插件 RPC 超时放宽，以及设置页插件面板入口与「关于」页项目 / 开发者介绍。
 
 ### 常见问题
 
@@ -120,7 +122,7 @@ Linux / macOS 用 `make`/`cmake` 即可，产物名不带 `.exe`。改过 `.hpp`
 项目放在 `G:` 等受限目录时可能出现。把可执行文件复制到本地盘（如 `%LOCALAPPDATA%\RadMusic\`）再运行，并用 `--root`、`--web`、`--plugin-dir` 指回原目录。
 
 **端口被占用？**  
-换 `--port 8766`；插件默认用 8848 / 8849 / 8850，也别冲突。
+换 `--port 8766`；插件默认用 8848 / 8849 / 8850 / 8852（格式转换），也别冲突。
 
 **「音源未就绪」？**  
 确认 `python --version` 可用；手动运行 `python plugins/netease/main.py --port 8848` 看报错，或访问 <http://127.0.0.1:8848/health>。
@@ -160,7 +162,7 @@ Rad Music is a self-hostable music library that unifies local files and online s
 - **Android**: install `*-android-arm64.apk`. Local mode ships built-in Java source plugins; connecting to a desktop service reuses its sources and cookies.
 - **From source**: see [From source](#从源码构建) above, or read [Technical.md](Technical.md#从源码构建与运行细节).
 
-Prebuilt packages: [GitHub Releases](https://github.com/zbl201054/rad-music/releases/tag/v0.17.4) · [Gitee mirror](https://gitee.com/bolin2010/rad-music/releases).  
+Prebuilt packages: [GitHub Releases](https://github.com/zbl201054/rad-music/releases/tag/v0.18.0-canary) · [Gitee mirror](https://gitee.com/bolin2010/rad-music/releases).  
 Architecture, API, data format, plugins, tests and the full changelog live in [Technical.md](Technical.md).
 
 Licensed under the [MIT License](LICENSE).

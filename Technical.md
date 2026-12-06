@@ -45,6 +45,7 @@
 | MV | 与曲目同构的 `mv/<sha>/` 目录，`sha` 与 `(platform, item_id)` 双唯一，支持搜索与播放地址解析 |
 | 下载 | 任务队列、同曲同质去重、校验后落盘 `tracks/` 并入索引（网络取流需宿主注入，见「已知限制」） |
 | 导入 | 扫描本地音乐，解析 ID3v2 / FLAC / MP4 / APE / WAV / Ogg 标签与音频参数，失败回退文件名；冲突检测、dry-run 报告 |
+| 转换 | 批量把本地曲目转成 MP3 / FLAC / WAV / M4A / AAC / OGG / Opus / WMA / ALAC / AIFF：码率、位深、采样率、声道、标签与封面、响度归一化；实时进度与取消（由 `ffmpeg` 插件调用 ffmpeg 完成，缺 ffmpeg 时自动下载） |
 | 缓存 | meta/audio/stream/lyric/cover/tmp 分层统计，分层限额、LRU 淘汰、按条目重建，清理不碰用户数据 |
 | 调音 | 10 段 EQ、前置增益、预设保存；浏览器 Web Audio 实时处理，桌面与安卓同一套链路 |
 | 智能推荐 | 每日推荐、漫游（发现）、探索、相似歌曲、心情电台、推荐流、偏好与反馈（由 `recommend` 插件提供） |
@@ -64,6 +65,7 @@ flowchart LR
   R -->|"HTTP JSON-RPC :8848"| N["netease.source<br/>Python 标准库"]
   R -->|"HTTP JSON-RPC :8849"| V["bilibili.source<br/>Python 标准库"]
   R -->|"HTTP JSON-RPC :8850"| C["recommend.assistant<br/>Python 标准库"]
+  R -->|"HTTP JSON-RPC :8852"| F["ffmpeg.tools<br/>批量转码 / 自动装 ffmpeg"]
   N --> W["平台 Web API"]
   V --> W
   C --> W
@@ -111,7 +113,8 @@ Rad music/
 
 - **编译器**：支持 C++17 的 g++ / clang++ / MSVC（Windows 上推荐 MSYS2 MinGW-w64，实测 g++ 16.1.0）
 - **构建工具**：`mingw32-make`（Windows）或 `make`；也可用 CMake ≥ 3.16
-- **Python 3**：仅音源插件需要，且只用标准库（网易云默认端口 8848，B 站 8849，智能推荐 8850）
+- **Python 3**：音源插件与格式转换插件需要，且只用标准库（网易云默认端口 8848，B 站 8849，智能推荐 8850，格式转换 8852）
+- **ffmpeg**：格式转换用；没装的话插件会自己下载静态版到 `plugins/ffmpeg/bin/`（也可以指定已有路径）
 - 可选：`curl` 用于命令行调试接口
 
 > 不想自己编译？从 [Releases](https://github.com/zbl201054/rad-music/releases) 下载对应平台的预编译包（Windows x64 / Linux x86_64 / macOS arm64 + x86_64），解压即用。
@@ -328,7 +331,7 @@ curl -X POST http://127.0.0.1:8765/music/search \
 
 ### 插件机制
 
-播放源插件是**独立进程**，通过本地 HTTP JSON-RPC 与宿主通信；`plugin.json` 声明平台、能力、音质与启动命令。**仓库内每个插件占 `plugins/` 下的一个子目录**：三个 `type: "source"` 的 Python 插件，以及一个 `type: "function"` 的调音面板插件（只有 `panel.html`，由后端托管，不开进程）。
+播放源插件是**独立进程**，通过本地 HTTP JSON-RPC 与宿主通信；`plugin.json` 声明平台、能力、音质与启动命令。**仓库内每个插件占 `plugins/` 下的一个子目录**：三个 `type: "source"` 的 Python 插件，以及两个 `type: "function"` 插件 —— 调音面板（只有 `panel.html`，由后端托管，不开进程）和格式转换（`panel.html` + 独立进程，面板只是壳，转码后端跑在 8852）。
 
 ```json
 {
@@ -348,6 +351,7 @@ curl -X POST http://127.0.0.1:8765/music/search \
 - 插件只需实现 `GET /health`、`POST /request`（`{"op": "...", "params": {...}}`），可选 `GET /login` 提供登录页。
 - 宿主按 `capabilities` 路由 `request`，未声明的 op 返回 `1012`；音质等级由插件声明，宿主只做归一化比较，不编造平台音质。
 - 宿主会扫描插件目录下**每个子目录的 `plugin.json`**；`source` 插件若声明 `transport: "http"` 就必须有 `endpoint`，功能插件可只提供 `panel.html`，清单校验失败则跳过并记日志。
+- 功能插件也可以声明 `transport: "http"` + `endpoint` + `command`：宿主会像播放源插件一样探活并自动拉起它（`step_plugin_autostart`），面板通过宿主转发请求（业务接口，如 `/music/convert/*`），功能插件就拥有了自己的后端进程（例如 `ffmpeg.tools` 的 `/music/convert/*`）。
 - 新增音源 = 在 `plugins/` 下加一个目录 + `plugin.json` + 实现，无需改动后端。
 
 **已内置的四个插件：**
@@ -358,6 +362,7 @@ curl -X POST http://127.0.0.1:8765/music/search \
 | `bilibili.source`（哔哩哔哩） | 8849 | bilibili | source | 搜索/歌曲/播放地址/音质/歌词/封面/歌单/MV/登录 |
 | `recommend.assistant`（智能推荐） | 8850 | recommend | source | 每日推荐/漫游/探索/相似/心情电台/推荐流/偏好/反馈 |
 | `equalizer.dsp`（调音面板） | — | — | function | `panel.html`，由 `/music/plugins/{id}/panel` 托管，Web Audio 链路在前端 |
+| `ffmpeg.tools`（格式转换） | 8852 | — | function | `panel.html` + 独立进程：`convert` / `formats` / `install` / `status` / `cancel`，调用 ffmpeg 批量转码，缺 ffmpeg 时自动下载 |
 
 > 仓库早期文档曾建议按 `plugins/source/`、`plugins/function/` 分层摆放，但该约定从未在代码中落地，实际始终为扁平目录。本文档以当前代码结构为准。
 
@@ -395,7 +400,7 @@ build/radmusic_tests.exe -v           # 列出每个用例名
 项目放在 `G:` 等受限/网络盘符时可能直接退出。把可执行文件复制到本地盘（例如 `%LOCALAPPDATA%\RadMusic\`）再运行，并用 `--root`、`--web`、`--plugin-dir` 指向原来的数据与页面目录。
 
 **端口被占用？**
-换 `--port 8766`；同时注意插件端口（8848 / 8849 / 8850）不要与其他程序冲突。
+换 `--port 8766`；同时注意插件端口（8848 / 8849 / 8850 / 8852）不要与其他程序冲突。
 
 **页面能打开但没有声音 / 无法拖动进度？**
 音频由 `GET /music/audio/{sha}` 提供，必须支持 `Range`。确认曲目已在 `tracks/` 落盘（未下载的在线曲目需要先取到播放地址）。
@@ -457,6 +462,16 @@ build/radmusic_tests.exe -v           # 列出每个用例名
 本项目采用 **MIT 许可证**。你可以在遵守许可证条款的前提下自由使用、修改、分发本软件。许可证全文见仓库根目录的 [`LICENSE`](LICENSE) 文件。
 
 ## 更新日志
+
+### v0.18.0-canary（`canary` 频道 / prerelease）
+
+v0.18.0-canary 主打批量格式转换与歌单全量拉取。到「设置 → 版本」切到「金丝雀」频道即可收到预览包；正式版仍以 Releases 首页的 latest 为准。
+
+- **新增格式转换页与 ffmpeg 功能插件**：`plugins/ffmpeg` 是带 `panel.html` 的独立 Python 进程（8852），宿主新增 `/music/convert/{status,formats,install,start,cancel,settings,open-dir}` 把曲目 `sha` 解析成本地路径后转发给插件。支持 MP3 / FLAC / WAV / M4A / AAC / OGG / Opus / WMA / ALAC / AIFF，可调码率、位深、采样率、声道、标签与封面、响度归一化，批次进度实时可查、可取消；ffmpeg 缺失时插件自动下载静态版，也可在设置里指定已有路径。
+- **功能插件也能自动拉起**：`transport: "http"` + `endpoint` + `command` 的功能插件现在和播放源插件一样参与探活 / 自动启动，面板打开即是就绪后端；设置页给带面板的插件加了直达按钮，转码插件的面板直接嵌进「格式转换」页。
+- **歌单不再被截断**：哔哩哔哩收藏夹 / UP 投稿 / 合集改为按页拉全量（20 / 50 / 100 条一页，带去重与防御上限），安卓网易云按 `trackIds` 分批补齐曲目详情，超过 1000 首的歌单也能拿全；`get_playlist` / `get_album` / `get_artist` 的插件 RPC 超时放宽到 180 秒。
+- **「关于」页补充项目与开发者介绍**：新增项目定位 / 技术栈 / 仓库入口卡与开发者卡，外链统一走系统浏览器。
+- **版本号**：回落值统一为 `0.18.0-canary`（`version.hpp` / `Makefile` / `CMakeLists.txt` / 安卓 `BuildConfigVersion`，versionCode `1800050`；发布流水线仍以 tag 为准）。
 
 ### v0.17.4（`release` 频道 / 正式版）
 
@@ -573,7 +588,7 @@ v0.17.3 是 rc1 的正式发布版：包含 `v0.17.2-rc1-dev` 的桌面更新安
   - `updates/apply.pending` 现在记 `mode` 与安装包路径，续装直接重跑安装包（最多 2 次），超过后提示里直接给出安装包路径。
   - **安装包被安全软件拦下时自动降级**：安装脚本把安装程序的退出码写进 `updates/apply.last_result`；下次启动读到 `mode=installer` 且退出码非 0 就不再重试，而是清掉标记、把本次会话切成「免安装包覆盖」（`pick_release_asset(..., prefer_archive=true)`，挑包里 zip 排到安装包前面），状态里给出 `installer_blocked` 与一句人话提示。覆盖文件不会被拦，所以 360 环境下仍然能升上去。
   - 桌面壳新增服务端看门狗：自己拉起的服务端退出后，若存在未完成的更新标记就立刻跟着退出（否则窗口一直开着、exe 一直被锁，安装程序没法替换）；不是更新的退出则给新进程 3 秒，端口没回来才退。
-- **退出程序时插件同步关闭**：插件是宿主用 `DETACHED_PROCESS` 拉起的独立进程，以前程序退出后它们继续挂在后台占内存、占端口（8848/8849/8850），下次启动还得靠 ping 认领回来。现在：
+- **退出程序时插件同步关闭**：插件是宿主用 `DETACHED_PROCESS` 拉起的独立进程，以前程序退出后它们继续挂在后台占内存、占端口（8848/8849/8850/8852），下次启动还得靠 ping 认领回来。现在：
   - 宿主记账两类插件：自己拉起的（保留进程句柄，退出时 `TerminateProcess` 兜底）和启动时 ping 到并认领的（`remember_adopted_plugin`）。
   - 退出路径（`/music/shutdown`、更新安装）统一调 `shutdown_plugin_processes()`：先给认领来的插件发 `POST /shutdown`，再给子进程 1.5 秒自然退出、超时强杀。**纯重启（数据迁移 / 设置页重启）不关插件**——新实例会认领它们，关了反而让新实例面对一个死掉的 endpoint。
   - 三个 Python 插件（netease / bilibili / recommend）都加了 `POST /shutdown`：回 200 后在后台线程调 `server.shutdown()` 正常收尾。

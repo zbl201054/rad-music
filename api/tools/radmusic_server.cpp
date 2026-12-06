@@ -668,6 +668,16 @@ int load_remote_plugins(const Options& options, const LibraryPaths& paths, Plugi
                 if (plugins.has_implementation(manifest.id)) continue;  // 更高优先级目录已加载
                 plugins.add_manifest(manifest);
                 if (!settings.plugin_enabled(manifest.id, true)) plugins.set_enabled(manifest.id, false);
+                // 有些功能插件（如 ffmpeg 转码）本体是外部进程：面板只是个壳，真正干活的后端
+                // 要宿主像播放源插件那样探活 / 拉起，否则面板打开就是「后端未就绪」。
+                if (manifest.transport == "http" && !manifest.endpoint.empty() && !manifest.command.empty()) {
+                    PendingPlugin pending;
+                    pending.id = manifest.id;
+                    pending.endpoint = manifest.endpoint;
+                    pending.command = manifest.command;
+                    pending.cwd = entry.path().u8string();
+                    pending_plugins().push_back(std::move(pending));
+                }
                 ++loaded;
                 continue;
             }
