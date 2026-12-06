@@ -4445,6 +4445,37 @@ export async function renderDiscover(root) {
 }
 
 // 视图注册表（新增页面在此登记）
+// ---------------------------------------------------------------- 格式转换（ffmpeg 功能插件）
+// 界面本身是插件自带的 panel.html：它和宿主同源（/music/plugins/{id}/panel），
+// 所以能直接调 /music/convert/*，也能读到宿主的主题变量。这里只负责挂一个整页 iframe。
+export async function renderConvert(root) {
+  root.innerHTML = spinnerRow('检查转换插件…');
+  const result = await api('GET', '/music/plugins');
+  const plugins = (result.code === 0 && result.data && result.data.plugins) || [];
+  const tool = plugins.find((plugin) => plugin.type === 'function' &&
+    safeArray(plugin.capabilities).indexOf('convert') >= 0);
+  if (!tool) {
+    root.innerHTML = emptyState('格式转换插件未安装',
+      '把 plugins/ffmpeg 目录放进宿主加载的插件目录（--plugin-dir 或 <曲库>/plugins）后重启宿主即可。', 'sliders');
+    return;
+  }
+  if (!tool.enabled) {
+    root.innerHTML = emptyState('格式转换插件已禁用', '到「设置 → 插件」里启用「' + (tool.name || tool.id) + '」后回来。', 'sliders');
+    return;
+  }
+  // 安卓壳里没有 Python 插件进程，转码需要 PC 端：与其让面板一直转圈，这里直接说清楚
+  if (/Android/i.test(navigator.userAgent || '')) {
+    root.innerHTML = emptyState('安卓端暂不支持格式转换',
+      '转码依赖桌面端的 ffmpeg 插件；在 Windows / macOS / Linux 的桌面版里可用。', 'sliders');
+    return;
+  }
+  root.innerHTML = '<div class="convert-frame">' +
+    '<iframe id="convert-panel" src="/music/plugins/' + encodeURIComponent(tool.id) + '/panel"' +
+    ' title="格式转换" loading="lazy"></iframe>' +
+    '</div>';
+}
+
+// ---------------------------------------------------------------- 视图注册
 export const VIEWS = {
   library: renderLibrary,
   search: renderSearch,
@@ -4455,6 +4486,7 @@ export const VIEWS = {
   mv: renderMv,
   downloads: renderDownloads,
   import: renderImport,
+  convert: renderConvert,
   discover: renderDiscover
 };
 

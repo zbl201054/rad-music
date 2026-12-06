@@ -1627,20 +1627,31 @@ class NeteaseClient(object):
             raise PluginError(1030, "歌单不存在或不可访问: %s" % playlist_id)
 
         track_ids = []
+        seen_ids = set()
         for entry in playlist.get("trackIds") or []:
             if isinstance(entry, dict) and entry.get("id") is not None:
-                track_ids.append(str(entry.get("id")))
+                key = str(entry.get("id"))
+                if key in seen_ids:
+                    continue
+                seen_ids.add(key)
+                track_ids.append(key)
         songs = {}
         for song in playlist.get("tracks") or []:
             if isinstance(song, dict) and song.get("id") is not None:
                 songs[str(song.get("id"))] = song
-        # 歌单超过接口单页返回上限时，用 trackIds 补齐（保持原顺序）
+        # /api/v6/playlist/detail 的 tracks 只回首页几条，但 trackIds 是完整列表；
+        # 按 trackIds 补齐缺失详情（分批，DETAIL_CHUNK=200），这样上千首、上万首的歌单都能拿全。
         missing = [value for value in track_ids if value not in songs]
         if missing:
             extra = self.details(missing)
             for key, pair in extra.items():
                 if pair and pair[0]:
                     songs[key] = pair[0]
+        expected = as_int(playlist.get("trackCount"), 0)
+        if expected > len(track_ids):
+            # 极少数歌单的 trackIds 也会被服务端截断，此时只能拿到多少算多少，先记日志便于排查
+            log("歌单 %s 的 trackIds 只有 %d 条（trackCount=%d），接口侧被截断"
+                % (playlist_id, len(track_ids), expected))
         order = track_ids or list(songs.keys())
         if limit and limit > 0:
             order = order[:limit]

@@ -49,6 +49,15 @@
   - [2.15 专辑 API（album）](#215-专辑-apialbum补充)
   - [2.16 MV API（mv）](#216-mv-apimv补充)
   - [2.17 日志 API（logs）](#217-日志-apilogs补充)
+  - [2.18 数据管理 API（data）](#218-数据管理-apidata补充)
+  - [2.19 曲库合并 API（library merge）](#219-曲库合并-apilibrary-merge补充)
+  - [2.20 检查更新 API（update）](#220-检查更新-apiupdate补充)
+  - [2.21 服务控制 API（restart / shutdown）](#221-服务控制-apirestart--shutdown补充)
+  - [2.22 分享与导出 API（share）](#222-分享与导出-apishare补充)
+  - [2.23 皮肤备份与分享增强 API（skin）](#223-皮肤备份与分享增强-apiskin补充)
+  - [2.24 动态壁纸 API（wallpaper）](#224-动态壁纸-apiwallpaper)
+  - [2.25 用户数据备份 / 迁移 API（backup）](#225-用户数据备份--迁移-apibackup)
+  - [2.26 格式转换 API（convert）](#226-格式转换-apiconvert)
 - [3. 错误码](#3-错误码补充)
 - [4. 文件与目录约定](#4-文件与目录约定补充)
 - [5. Function 插件标准](#5-function-插件标准补充)
@@ -2090,3 +2099,57 @@ v0.10 是**纯增量**版本：老数据、老客户端、老插件都不需要�
 | v0.20 | 2026-11-28 | 新增**用户数据备份 / 迁移 API（2.25）**：`POST /music/backup/export` 按类别（曲库信息 / 歌单专辑 / Cookie / 设置）打包 `.rdmbak`，`POST /music/backup/import`（`?dry_run=1` 预览）合并导入；新增**远程封面代理** `GET /music/img?u=`（带 UA 取图、魔数定类型、拒绝内网、12 MiB 上限）。同时修复：更新包下载**保留资源真实扩展名**（安装包不再被存成 `.zip` 导致 `Start-Process` 拿不到退出码、无限续装）、插件目录按**可执行文件所在目录**同步解析（面板文件 404）。 |
 | v0.21 | 2026-11-28 | 插件能力新增**扫码登录**（`login_qr_start` / `login_qr_check`，5.x 能力表）：插件返回二维码内容与轮询状态，宿主持久化 Cookie 后回调 `login_cookie`；安卓端哔哩哔哩插件已实现。插件 `status` 统一暴露 `cookie_present` / `cookie_masked` 供设置面板显示登录态。版本号推进到 `0.17.1`（正式版）。 |
 | v0.22 | 2026-11-29 | 设置新增白名单字段 **`favorite_artists`**（收藏歌手，按 `(platform, id)` 去重、限 300 条，随 `settings` 备份迁移），此前前端写入会被设置模型静默丢弃；检查更新（2.20）在**安装包形态**下改为「桌面壳直接拉起安装包」：服务端写 `updates/apply.pending` 后退出，外壳以 `shell.launch` + 单实例互斥体确认能力，拉起 setup 后写 `apply.launched`；`apply_update.ps1` 退为旧外壳 / 无外壳兜底，最多等 12 秒避免重复安装。版本号推进到 `0.17.2-canary`（金丝雀预发布）。 |
+
+### 2.26 格式转换 API（convert） ###
+
+**对应模块**：`plugins/ffmpeg`（`type: "function"` 的外部进程插件）。宿主不内置编码器，只做三件事：找到声明了
+`convert` 能力的功能插件、把前端给的曲目 `sha` 解析成**绝对路径**、把 op 转发给插件进程并回传进度。
+ffmpeg 的安装（缺失时自动下载静态版）、调用与输出全部由插件负责，详见 `plugins/ffmpeg/README.md`。
+
+| 接口 | HTTP | 说明 |
+| --- | --- | --- |
+| `convert_status` | `GET /music/convert/status` | 转发插件 `status`：ffmpeg 是否就绪（路径 / 版本 / 来源）、安装进度、当前批次与逐曲进度、最近日志 |
+| `convert_formats` | `GET /music/convert/formats` | 转发 `formats`：可选输出格式、默认码率 / 位深 / 采样率、声道选项 |
+| `convert_install` | `POST /music/convert/install` | 转发 `install`：开始自动下载 ffmpeg（`{mirror}` 可指定直链）；返回后轮询 `status.install` 看进度 |
+| `convert_start` | `POST /music/convert/start` | 曲目 `sha` → 本地文件路径后转发 `convert`，参数见下 |
+| `convert_cancel` | `POST /music/convert/cancel` | 转发 `cancel`：终止当前 ffmpeg，未开始的标记 `skipped` |
+| `convert_settings` | `POST /music/convert/settings` | 转发 `settings`：保存插件默认值（ffmpeg 路径 / 下载源 / 输出目录 / 文件名模板） |
+| `convert_open_dir` | `POST /music/convert/open-dir` | 在系统文件管理器里打开输出目录（`{path}`，复用 `open-folder`） |
+
+**`/music/convert/start` 参数**
+
+```json
+{
+  "tracks": [{"sha": "…", "name": "歌名", "author": "歌手", "album": "专辑"}],
+  "format": "mp3",
+  "bitrate": 320,
+  "bit_depth": 16,
+  "sample_rate": 0,
+  "channels": 0,
+  "out_dir": "D:/Music/转换输出",
+  "name_template": "{artist} - {title}",
+  "overwrite": false,
+  "copy_tags": true,
+  "copy_cover": true,
+  "normalize": false,
+  "gain_db": 0
+}
+```
+
+**行为**
+
+1. 只有**已落盘**的曲目能转：`sha` 解析不到本地文件（在线未下载、文件被删）时该曲目进 `skipped[]` 并附原因，不影响其它曲目。
+2. `format` 决定用 `bitrate`（有损，kbps）还是 `bit_depth`（无损）；`sample_rate: 0` / `channels: 0` 表示保持原样，具体取值由插件钳到该格式支持的集合。
+3. 插件未安装 / 被禁用 / 进程未就绪都返回 `1013`（附启动提示），前端据此显示「下载 ffmpeg」「重启宿主」引导。
+4. 转换是**异步批次**：`start` 立即返回 `{started, total, out_dir, format, skipped[]}`，进度靠轮询 `status`。
+5. 宿主单线程，但转码跑在插件进程里，不占宿主主循环；只有 `install` 与超大歌单这类长操作会拉长单次 RPC（`get_playlist` / `get_album` / `get_artist` 已放宽到 180 秒）。
+
+**响应示例**
+
+```json
+{ "code": 0, "message": "ok",
+  "data": { "started": true, "total": 2, "out_dir": "D:/Music/转换输出", "format": "mp3",
+            "label": "MP3", "accepted": 2, "skipped": [] } }
+```
+
+| v0.23 | 2026-12-06 | 新增**格式转换 API（2.26）**：`/music/convert/{status,formats,install,start,cancel,settings,open-dir}` 把曲目 `sha` 解析成本地路径后转发给 `ffmpeg.tools` 功能插件，ffmpeg 缺失时由插件自动下载；功能插件支持 `transport: http` + `command` 自动拉起；`get_playlist` / `get_album` / `get_artist` 的插件 RPC 超时放宽到 180 秒（超大歌单不再超时）；歌单曲目数不再受 1000 首限制（bilibili 收藏夹 / 合集 / UP 投稿改为分页拉全量，安卓端网易云按 `trackIds` 补齐详情）。 |

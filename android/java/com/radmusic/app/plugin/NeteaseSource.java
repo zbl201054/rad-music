@@ -854,13 +854,66 @@ final class NeteaseSource implements Source {
         JSONObject data = get("/api/v6/playlist/detail", query);
         JSONObject playlist = data.optJSONObject("playlist");
         if (playlist == null) throw new PluginError(1004, "歌单不存在: " + id);
+
+        // 接口只回首页的 tracks，trackIds 才是完整列表（上千 / 上万首都靠它）。
+        // 以前只用 tracks，歌单超过 1000 首就被截断；这里按 trackIds 补齐缺失的曲目详情。
+        java.util.LinkedHashMap<String, JSONObject> byId = new java.util.LinkedHashMap<>();
         JSONArray rawTracks = playlist.optJSONArray("tracks");
-        JSONArray tracks = new JSONArray();
         if (rawTracks != null) {
             for (int i = 0; i < rawTracks.length(); i++) {
                 JSONObject song = rawTracks.optJSONObject(i);
-                if (song != null) tracks.put(trackOf(song, "netease"));
+                if (song != null) byId.put(song.optString("id", song.optString("id_str", "")), song);
             }
+        }
+        java.util.List<String> order = new java.util.ArrayList<>();
+        java.util.HashSet<String> seen = new java.util.HashSet<>();
+        JSONArray trackIds = playlist.optJSONArray("trackIds");
+        if (trackIds != null) {
+            for (int i = 0; i < trackIds.length(); i++) {
+                JSONObject entry = trackIds.optJSONObject(i);
+                if (entry == null) continue;
+                String key = entry.optString("id", "");
+                if (key.isEmpty() || !seen.add(key)) continue;
+                order.add(key);
+            }
+        }
+        if (order.isEmpty()) order.addAll(byId.keySet());
+
+        java.util.List<String> missing = new java.util.ArrayList<>();
+        for (String key : order) {
+            if (!byId.containsKey(key)) missing.add(key);
+        }
+        // 批量取详情：每题 200 个 id，避免 URL 过长被拒
+        for (int start = 0; start < missing.size(); start += 200) {
+            int end = Math.min(start + 200, missing.size());
+            StringBuilder ids = new StringBuilder("[");
+            for (int i = start; i < end; i++) {
+                if (i > start) ids.append(',');
+                ids.append(missing.get(i));
+            }
+            ids.append(']');
+            Map<String, String> detailQuery = new HashMap<>();
+            detailQuery.put("ids", ids.toString());
+            try {
+                JSONObject payload = get("/api/song/detail", detailQuery);
+                JSONArray songs = payload.optJSONArray("songs");
+                if (songs != null) {
+                    for (int i = 0; i < songs.length(); i++) {
+                        JSONObject song = songs.optJSONObject(i);
+                        if (song == null) continue;
+                        byId.put(song.optString("id", ""), song);
+                    }
+                }
+            } catch (PluginError error) {
+                // 单批失败不影响其它批：下架 / 无版权的曲目本来也拿不到
+                Http.log("网易云歌单批量取详情失败（" + (end - start) + " 条）：" + error.getMessage());
+            }
+        }
+
+        JSONArray tracks = new JSONArray();
+        for (String key : order) {
+            JSONObject song = byId.get(key);
+            if (song != null) tracks.put(trackOf(song, "netease"));
         }
         JSONObject creator = playlist.optJSONObject("creator");
         JSONObject out = new JSONObject();

@@ -1,0 +1,27 @@
+{
+  "id": "ffmpeg.tools",
+  "name": "格式转换（ffmpeg）",
+  "type": "function",
+  "api_version": "1",
+  "version": "1.0.0",
+  "version_range": ">=1.0.0",
+  "entry": "main.py",
+  "transport": "http",
+  "endpoint": "http://127.0.0.1:8852",
+  "command": ["python", "main.py", "--port", "8852"],
+  "capabilities": ["convert", "formats", "status", "install", "cancel", "settings"],
+  "permissions": ["filesystem", "network"],
+  "limits": { "max_concurrency": 1, "qps": 20 },
+  "ui": {
+    "panel": "panel.html"
+  },
+  "settings_schema": {
+    "endpoint": "http://127.0.0.1:8852",
+    "schema": [
+      { "key": "ffmpeg_path", "label": "ffmpeg 路径", "type": "string", "default": "", "hint": "留空则自动使用插件自带 / 系统 PATH 里的 ffmpeg" },
+      { "key": "download_mirror", "label": "下载源", "type": "string", "default": "", "hint": "留空按内置镜像列表依次尝试；也可填自定义直链（zip/tar.xz）" },
+      { "key": "out_dir", "label": "默认输出目录", "type": "string", "default": "", "hint": "留空 = <曲库>/exports/convert" },
+      { "key": "name_template", "label": "文件名模板", "type": "string", "default": "{artist} - {title}", "hint": "可用变量：{artist} {title} {album} {index} {format}" }
+    ]
+  }
+}

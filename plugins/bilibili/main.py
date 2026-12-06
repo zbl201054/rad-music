@@ -85,6 +85,11 @@ QPS = 5
 PROXY_SECRET = secrets.token_hex(16)   # 每次进程启动重新生成：签名 URL 只在本进程有效
 PROXY_TTL = 4 * 3600
 
+# 歌单（收藏夹 / UP 投稿 / 合集）翻页参数：单页最多 20 / 50 / 100 条，
+# 拉全量时按页循环；MAX_PLAYLIST_TRACKS 只是防御上限，避免接口异常 has_more 把循环卡死。
+FAV_PAGE_SIZE = 20
+MAX_PLAYLIST_TRACKS = 20000
+
 # 音质定义：id 与宿主清单 plugin.json 的 quality_levels 一一对应（Readme 5.4）
 QUALITY_SPECS = {
     "hires": {"label": "Hi-Res 无损", "level": "hires", "codec": "flac", "lossless": True,
@@ -1426,7 +1431,9 @@ def op_get_mv(params):
 
 def op_get_playlist(params):
     raw = str(params.get("id") or params.get("item_id") or "").strip()
-    limit = min(100, max(1, as_int(params.get("limit"), 50)))
+    # limit 只是「最多取多少首」的可选上限：宿主导入歌单时不传，这里默认 0 = 全量。
+    # 以前默认 50 且 max 100，收藏夹 / 合集 / UP 投稿超过一页就被截断（用户看到的就是「歌单只有 N 首」）。
+    limit = max(0, as_int(params.get("limit"), 0))
     if not raw:
         raise PluginError(1007, "缺少歌单标识（fav:<收藏夹id> / up:<UP主mid> / season:<mid>:<season_id>）")
     lowered = raw.lower()
@@ -1534,30 +1541,50 @@ def op_get_fav_folders(params):
     return fav_folders(mid if mid.isdigit() else None)
 
 
-def fav_list(media_id, limit):
+def fav_list(media_id, limit=0):
     state = CLIENT.account_state()
     if not state["logged_in"]:
         raise PluginError(1021, "收藏夹需要登录 bilibili（可在插件登录页粘贴 Cookie）")
-    data = CLIENT.http("/x/v3/fav/resource/list",
-                       {"media_id": as_int(media_id), "ps": limit, "pn": 1, "platform": "web"},
-                       action="读取收藏夹")
-    info = data.get("info") or {}
+    # 收藏夹接口单页最多 20 条（ps>20 会被云风控打回），必须翻页拉全量；
+    # 上限只是防御，避免异常 has_more 把循环卡死。
+    cap = limit if limit and limit > 0 else MAX_PLAYLIST_TRACKS
     tracks = []
-    for media in (data.get("medias") or []):
-        if not isinstance(media, dict):
-            continue
-        bvid = str(media.get("bvid") or "")
-        if not bvid.startswith("BV") or as_int(media.get("type"), 2) != 2:
-            continue
-        tracks.append({
-            "platform": "bilibili",
-            "item_id": bvid,
-            "sha": sha_for(bvid),
-            "name": strip_tags(media.get("title") or ""),
-            "author": strip_tags((media.get("upper") or {}).get("name") or ""),
-            "duration": as_int(media.get("duration")),
-            "group_key": "",
-        })
+    seen = set()
+    info = {}
+    page = 1
+    while len(tracks) < cap and page <= 1000:
+        data = CLIENT.http("/x/v3/fav/resource/list",
+                           {"media_id": as_int(media_id), "ps": FAV_PAGE_SIZE, "pn": page,
+                            "platform": "web", "order": 0, "type": 0, "tid": 0, "keyword": ""},
+                           action="读取收藏夹")
+        if page == 1:
+            info = data.get("info") or {}
+        medias = data.get("medias") or []
+        if not medias:
+            break
+        for media in medias:
+            if not isinstance(media, dict):
+                continue
+            bvid = str(media.get("bvid") or "")
+            if not bvid.startswith("BV") or as_int(media.get("type"), 2) != 2:
+                continue
+            if bvid in seen:
+                continue
+            seen.add(bvid)
+            tracks.append({
+                "platform": "bilibili",
+                "item_id": bvid,
+                "sha": sha_for(bvid),
+                "name": strip_tags(media.get("title") or ""),
+                "author": strip_tags((media.get("upper") or {}).get("name") or ""),
+                "duration": as_int(media.get("duration")),
+                "group_key": "",
+            })
+        if not data.get("has_more"):
+            break
+        page += 1
+    if limit and limit > 0:
+        tracks = tracks[:limit]
     return {
         "platform": "bilibili",
         "id": "fav:%s" % media_id,
@@ -1567,76 +1594,108 @@ def fav_list(media_id, limit):
     }
 
 
-def up_videos(mid, limit):
-    try:
-        data = CLIENT.http("/x/space/wbi/arc/search",
-                           {"mid": as_int(mid), "ps": min(50, limit), "pn": 1, "order": "pubdate"},
-                           action="读取 UP 主投稿", sign=True)
-    except PluginError as error:
-        if error.code != 1014:
-            raise
-        # wbi 版被风控时换非签名版再试一次（两者限流策略不同，经常一个被拦另一个还能用）
-        log("UP %s 投稿接口被风控，改用非 wbi 接口兜底：%s" % (mid, error.message))
+def up_videos(mid, limit=0):
+    cap = limit if limit and limit > 0 else MAX_PLAYLIST_TRACKS
+
+    def fetch(page):
+        params = {"mid": as_int(mid), "ps": 50, "pn": page, "order": "pubdate"}
         try:
-            data = CLIENT.http("/x/space/arc/search",
-                               {"mid": as_int(mid), "ps": min(50, limit), "pn": 1, "order": "pubdate"},
-                               action="读取 UP 主投稿")
-        except PluginError:
-            raise PluginError(1014, "读取 UP 主投稿被风控（bilibili 对未登录访问投稿列表限制较严），"
-                                    "请先登录，或改用收藏夹 / 合集")
-    listing = ((data.get("list") or {}).get("vlist") or [])
+            return CLIENT.http("/x/space/wbi/arc/search", params, action="读取 UP 主投稿", sign=True)
+        except PluginError as error:
+            if error.code != 1014:
+                raise
+            # wbi 版被风控时换非签名版再试一次（两者限流策略不同，经常一个被拦另一个还能用）
+            log("UP %s 投稿接口被风控，改用非 wbi 接口兜底：%s" % (mid, error.message))
+            try:
+                return CLIENT.http("/x/space/arc/search", params, action="读取 UP 主投稿")
+            except PluginError:
+                raise PluginError(1014, "读取 UP 主投稿被风控（bilibili 对未登录访问投稿列表限制较严），"
+                                        "请先登录，或改用收藏夹 / 合集")
+
     tracks = []
-    for entry in listing:
-        bvid = str(entry.get("bvid") or "")
-        if not bvid.startswith("BV"):
-            continue
-        tracks.append({
-            "platform": "bilibili",
-            "item_id": bvid,
-            "sha": sha_for(bvid),
-            "name": strip_tags(entry.get("title") or ""),
-            "author": strip_tags(entry.get("author") or ""),
-            "pic": normalize_cover(entry.get("pic") or ""),
-            "duration": parse_duration(entry.get("length")),
-            "group_key": "",
-        })
+    seen = set()
+    total = 0
+    page = 1
+    while len(tracks) < cap and page <= 400:
+        data = fetch(page)
+        listing = ((data.get("list") or {}).get("vlist") or [])
+        total = as_int((data.get("page") or {}).get("count"), total)
+        if not listing:
+            break
+        for entry in listing:
+            bvid = str(entry.get("bvid") or "")
+            if not bvid.startswith("BV") or bvid in seen:
+                continue
+            seen.add(bvid)
+            tracks.append({
+                "platform": "bilibili",
+                "item_id": bvid,
+                "sha": sha_for(bvid),
+                "name": strip_tags(entry.get("title") or ""),
+                "author": strip_tags(entry.get("author") or ""),
+                "pic": normalize_cover(entry.get("pic") or ""),
+                "duration": parse_duration(entry.get("length")),
+                "group_key": "",
+            })
+        if total and len(tracks) >= total:
+            break
+        page += 1
+    if limit and limit > 0:
+        tracks = tracks[:limit]
     return {
         "platform": "bilibili",
         "id": "up:%s" % mid,
         "name": "UP 主 %s 的投稿" % mid,
-        "total": len(tracks),
+        "total": total or len(tracks),
         "tracks": tracks,
     }
 
 
-def season_list(parts, limit):
+def season_list(parts, limit=0):
     if len(parts) < 2:
         raise PluginError(1007, "合集需要 season:<mid>:<season_id>（mid 为 UP 主 id）")
     mid, season_id = as_int(parts[0]), as_int(parts[1])
-    data = CLIENT.http("/x/polymer/web-space/seasons_archives_list",
-                       {"mid": mid, "season_id": season_id, "page_num": 1, "page_size": limit},
-                       action="读取合集")
-    archives = data.get("archives") or []
-    meta = data.get("meta") or {}
+    cap = limit if limit and limit > 0 else MAX_PLAYLIST_TRACKS
     tracks = []
-    for entry in archives:
-        bvid = str(entry.get("bvid") or "")
-        if not bvid.startswith("BV"):
-            continue
-        tracks.append({
-            "platform": "bilibili",
-            "item_id": bvid,
-            "sha": sha_for(bvid),
-            "name": strip_tags(entry.get("title") or ""),
-            "author": strip_tags((meta.get("name") or "")),
-            "duration": as_int(entry.get("duration")),
-            "group_key": "",
-        })
+    seen = set()
+    meta = {}
+    page = 1
+    while len(tracks) < cap and page <= 400:
+        data = CLIENT.http("/x/polymer/web-space/seasons_archives_list",
+                           {"mid": mid, "season_id": season_id, "page_num": page, "page_size": 100},
+                           action="读取合集")
+        archives = data.get("archives") or []
+        if page == 1:
+            meta = data.get("meta") or {}
+        if not archives:
+            break
+        for entry in archives:
+            bvid = str(entry.get("bvid") or "")
+            if not bvid.startswith("BV") or bvid in seen:
+                continue
+            seen.add(bvid)
+            tracks.append({
+                "platform": "bilibili",
+                "item_id": bvid,
+                "sha": sha_for(bvid),
+                "name": strip_tags(entry.get("title") or ""),
+                "author": strip_tags((meta.get("name") or "")),
+                "duration": as_int(entry.get("duration")),
+                "group_key": "",
+            })
+        total = as_int(meta.get("total"), 0)
+        if total and len(tracks) >= total:
+            break
+        if len(archives) < 100:
+            break
+        page += 1
+    if limit and limit > 0:
+        tracks = tracks[:limit]
     return {
         "platform": "bilibili",
         "id": "season:%d:%d" % (mid, season_id),
         "name": strip_tags(meta.get("title") or ("合集 " + str(season_id))),
-        "total": len(tracks),
+        "total": as_int(meta.get("total"), len(tracks)),
         "tracks": tracks,
     }
 

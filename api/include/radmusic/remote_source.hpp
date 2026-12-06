@@ -36,6 +36,11 @@ struct RemoteSourceOptions {
 // 创建一个把请求转发给插件进程的播放源
 std::shared_ptr<ISourcePlugin> make_remote_source(RemoteSourceOptions options);
 
+// 通用的一次插件 JSON-RPC 调用（功能插件也走这套协议，供 /music/plugins/{id}/call 代理用）
+Result<json::Value> remote_plugin_call(const std::string& endpoint, std::string_view op,
+                                       const json::Value& params, int timeout_ms,
+                                       const std::string& start_hint = std::string());
+
 // 探活：GET <endpoint>/health 是否返回 200。用于启动时等待插件进程就绪。
 bool remote_source_ping(const std::string& endpoint, int timeout_ms = 1500);
 

@@ -1,0 +1,775 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-scheme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>格式转换 · ffmpeg</title>
+<style>
+  /* 面板既可以内嵌在宿主的 iframe 里（同源，能读到宿主的主题变量），
+     也能直接打开 http://127.0.0.1:8852/panel 调试；两套情况都用同一组变量。 */
+  :root {
+    --bg: #16151b; --card: #1e1d24; --card-2: #24232c; --text: #e8e6ef;
+    --muted: #9a97a8; --border: #2f2e38; --accent: #8b7bf7; --on-accent: #fff;
+    --track: #383646; --ok: #35c07f; --warn: #e5a63c; --danger: #ef5f6a;
+    --radius: 14px; --mono: "Cascadia Mono", "JetBrains Mono", Consolas, monospace;
+  }
+  html[data-scheme="light"] {
+    --bg: #f6f5f9; --card: #ffffff; --card-2: #f3f2f7; --text: #1d1d22;
+    --muted: #6b6875; --border: #e5e4ec; --track: #e2e0ea;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 13px/1.5 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-thumb { background: var(--track); border-radius: 10px; border: 2px solid var(--bg); }
+  ::-webkit-scrollbar-track { background: transparent; }
+
+  .wrap { display: flex; flex-direction: column; height: 100%; min-height: 480px; }
+  .bar {
+    display: flex; align-items: center; gap: 10px; padding: 12px 16px;
+    border-bottom: 1px solid var(--border); background: var(--card); flex: none;
+  }
+  .bar h1 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: .2px; }
+  .bar .ver { color: var(--muted); font-size: 11px; }
+  .bar .spacer { flex: 1; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 999px;
+    background: var(--card-2); border: 1px solid var(--border); color: var(--muted); font-size: 12px;
+  }
+  .chip b { color: var(--text); font-weight: 600; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+  .dot.ok { background: var(--ok); } .dot.warn { background: var(--warn); } .dot.bad { background: var(--danger); }
+
+  .banner { display: none; margin: 12px 16px 0; padding: 12px 14px; border-radius: var(--radius);
+    border: 1px solid var(--border); background: var(--card); font-size: 12.5px; }
+  .banner.show { display: block; }
+  .banner strong { display: block; margin-bottom: 4px; font-size: 13px; }
+  .banner .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 8px; }
+  .banner .progress { flex: 1; min-width: 160px; height: 6px; border-radius: 6px; background: var(--track); overflow: hidden; }
+  .banner .progress > i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .25s; }
+
+  .layout { flex: 1; display: grid; grid-template-columns: minmax(240px, 34%) 1fr; gap: 12px;
+    padding: 12px 16px 16px; min-height: 0; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); }
+  .card > h3 { margin: 0; padding: 11px 14px 0; font-size: 12.5px; color: var(--muted); font-weight: 600; letter-spacing: .3px; }
+
+  /* ---------------- 曲目选择 ---------------- */
+  .picker { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+  .picker .head { display: flex; align-items: center; gap: 8px; padding: 12px 14px 8px; }
+  .picker .head h3 { margin: 0; font-size: 12.5px; color: var(--muted); font-weight: 600; flex: 1; }
+  .picker .tools { display: flex; gap: 8px; padding: 0 14px 8px; }
+  .search { flex: 1; position: relative; }
+  .search input {
+    width: 100%; padding: 8px 10px 8px 30px; border-radius: 10px; border: 1px solid var(--border);
+    background: var(--card-2); color: var(--text); font: inherit; outline: none;
+  }
+  .search input:focus { border-color: var(--accent); }
+  .search svg { position: absolute; left: 9px; top: 50%; transform: translateY(-50%); opacity: .5; }
+  .seg { display: inline-flex; background: var(--card-2); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  .seg button { padding: 6px 9px; border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; }
+  .seg button.on { background: var(--accent); color: var(--on-accent); }
+  .list { flex: 1; overflow: auto; padding: 2px 8px 8px; min-height: 120px; }
+  .row-track { display: flex; align-items: center; gap: 9px; padding: 7px 8px; border-radius: 9px; cursor: pointer; }
+  .row-track:hover { background: var(--card-2); }
+  .row-track input { accent-color: var(--accent); width: 15px; height: 15px; flex: none; }
+  .row-track .main { min-width: 0; flex: 1; }
+  .row-track .t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12.5px; }
+  .row-track .s { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 11px; color: var(--muted); }
+  .row-track .dur { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .tag-offline { color: var(--warn); font-size: 10.5px; border: 1px solid var(--warn); border-radius: 6px; padding: 0 4px; margin-left: 4px; }
+  .picker .foot { display: flex; align-items: center; gap: 8px; padding: 9px 14px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); }
+  .picker .foot b { color: var(--text); }
+
+  /* ---------------- 设置 ---------------- */
+  .panel { display: flex; flex-direction: column; gap: 12px; min-height: 0; overflow: auto; padding-right: 2px; }
+  .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; padding: 10px 14px 14px; }
+  .grid3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; padding: 10px 14px 14px; }
+  .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .field > span { font-size: 11.5px; color: var(--muted); }
+  select, input[type=text], input[type=number] {
+    width: 100%; padding: 8px 10px; border-radius: 9px; border: 1px solid var(--border);
+    background: var(--card-2); color: var(--text); font: inherit; outline: none; min-width: 0;
+  }
+  select:focus, input:focus { border-color: var(--accent); }
+  .checkline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 0 14px 14px; }
+  .check { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text); cursor: pointer; }
+  .check input { accent-color: var(--accent); width: 15px; height: 15px; }
+
+  .actions { display: flex; align-items: center; gap: 10px; padding: 12px 14px; }
+  .actions .hint { color: var(--muted); font-size: 11.5px; flex: 1; }
+  button {
+    padding: 8px 14px; border-radius: 10px; border: 1px solid var(--border); background: var(--card-2);
+    color: var(--text); font: inherit; cursor: pointer; transition: background .15s, border-color .15s;
+  }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+  button.primary[disabled] { opacity: .5; cursor: not-allowed; }
+  button.ghost { background: transparent; }
+  button.small { padding: 6px 10px; font-size: 12px; }
+  button.danger { color: var(--danger); border-color: var(--danger); background: transparent; }
+
+  /* ---------------- 进度 ---------------- */
+  .prog-head { display: flex; align-items: center; gap: 10px; padding: 10px 14px 6px; }
+  .prog-head .title { font-size: 13px; font-weight: 600; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .prog-head .meta { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .bar-track { margin: 0 14px; height: 8px; border-radius: 8px; background: var(--track); overflow: hidden; }
+  .bar-track > i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, var(--accent), color-mix(in srgb, var(--accent) 60%, #fff)); transition: width .3s; }
+  .items { padding: 8px 10px 12px; max-height: 220px; overflow: auto; }
+  .item { display: flex; align-items: center; gap: 8px; padding: 6px 6px; border-radius: 8px; font-size: 12px; }
+  .item .idx { width: 22px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .item .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .item .st { font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
+  .item .st.done { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 50%, transparent); }
+  .item .st.running { color: var(--accent); border-color: var(--accent); }
+  .item .st.failed { color: var(--danger); border-color: var(--danger); }
+  .item .err { color: var(--danger); font-size: 11px; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .empty-tip { padding: 18px; text-align: center; color: var(--muted); font-size: 12px; }
+
+  .logcard > pre { margin: 0; padding: 10px 14px 14px; font-family: var(--mono); font-size: 11px;
+    color: var(--muted); max-height: 130px; overflow: auto; white-space: pre-wrap; word-break: break-all; }
+
+  @media (max-width: 720px) {
+    .layout { grid-template-columns: 1fr; grid-template-rows: minmax(160px, 34%) auto; overflow: auto; }
+    .picker { min-height: 200px; }
+    .grid2, .grid3 { grid-template-columns: 1fr 1fr; }
+    .bar { padding: 10px 12px; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="bar">
+    <h1>格式转换</h1>
+    <span class="ver" id="ver"></span>
+    <span class="spacer"></span>
+    <span class="chip" id="ffmpeg-chip"><span class="dot" id="ff-dot"></span><span id="ff-text">检测 ffmpeg…</span></span>
+  </div>
+
+  <div class="banner" id="banner"></div>
+
+  <div class="layout">
+    <!-- 曲目选择 -->
+    <div class="card picker">
+      <div class="head">
+        <h3>选择曲目</h3>
+        <button class="ghost small" id="btn-select-all">全选</button>
+        <button class="ghost small" id="btn-clear">清空</button>
+      </div>
+      <div class="tools">
+        <div class="search">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>
+          </svg>
+          <input type="search" id="search" placeholder="搜索歌名 / 歌手 / 专辑" />
+        </div>
+      </div>
+      <div class="tools">
+        <div class="seg" id="scope">
+          <button data-scope="all" class="on">全部</button>
+          <button data-scope="local">仅本地</button>
+          <button data-scope="selected">已选</button>
+        </div>
+        <span class="spacer" style="flex:1"></span>
+        <select id="playlist" style="max-width:150px" title="按歌单批量勾选">
+          <option value="">按歌单选择…</option>
+        </select>
+      </div>
+      <div class="list" id="track-list"></div>
+      <div class="foot"><span>已选 <b id="sel-count">0</b> 首</span><span>·</span><span>共 <b id="all-count">0</b> 首</span></div>
+    </div>
+
+    <!-- 设置 + 进度 -->
+    <div class="panel">
+      <div class="card">
+        <h3>输出格式</h3>
+        <div class="grid2">
+          <label class="field"><span>格式</span><select id="format"></select></label>
+          <label class="field"><span id="quality-label">码率</span><select id="bitrate"></select></label>
+          <label class="field"><span>采样率</span><select id="sample-rate"></select></label>
+          <label class="field"><span>声道</span><select id="channels"></select></label>
+        </div>
+        <div class="checkline">
+          <label class="check"><input type="checkbox" id="copy-tags" checked /> 复制标签</label>
+          <label class="check"><input type="checkbox" id="copy-cover" checked /> 复制封面</label>
+          <label class="check"><input type="checkbox" id="normalize" /> 响度归一化（-16 LUFS）</label>
+          <label class="check"><input type="checkbox" id="overwrite" /> 覆盖同名文件</label>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>输出位置</h3>
+        <div class="grid2">
+          <label class="field" style="grid-column: span 2"><span>输出目录（留空 = 曲库/exports/convert）</span>
+            <input type="text" id="out-dir" placeholder="例如 D:\\Music\\转换输出" /></label>
+          <label class="field"><span>文件名模板</span>
+            <input type="text" id="name-template" placeholder="{artist} - {title}" /></label>
+          <label class="field"><span>试听 / 说明</span>
+            <span style="font-size:11.5px;color:var(--muted);line-height:1.4">可用变量：{artist} {title} {album} {index} {format}</span></label>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="actions">
+          <button class="primary" id="btn-start">开始转换</button>
+          <button class="danger" id="btn-cancel" disabled>取消</button>
+          <span class="hint" id="start-hint">先勾选左侧曲目</span>
+        </div>
+      </div>
+
+      <div class="card" id="progress-card" style="display:none">
+        <div class="prog-head">
+          <span class="title" id="prog-title">等待开始</span>
+          <span class="meta" id="prog-meta"></span>
+          <button class="ghost small" id="btn-open-dir">打开目录</button>
+        </div>
+        <div class="bar-track"><i id="prog-bar"></i></div>
+        <div class="items" id="prog-items"></div>
+      </div>
+
+      <div class="card logcard">
+        <h3>运行日志</h3>
+        <pre id="log">（暂无输出）</pre>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+'use strict';
+
+const API = '';                 // 同源：面板由宿主 /music/plugins/{id}/panel 提供
+const PLUGIN_ID = 'ffmpeg.tools';
+const $ = (sel) => document.querySelector(sel);
+const $$ = (sel) => Array.prototype.slice.call(document.querySelectorAll(sel));
+
+let state = {
+  formats: [], formatMap: {}, sampleRates: [], channels: [], platform: '',
+  library: [], selected: new Set(), scope: 'all', keyword: '',
+  root: '', status: null, polling: 0, busy: false, jobSig: '', lastLog: ''
+};
+
+// ---------------------------------------------------------------- 主题跟随宿主
+function syncTheme() {
+  try {
+    const parentWin = window.parent !== window ? window.parent : null;
+    if (!parentWin || !parentWin.getComputedStyle) return;
+    const cs = parentWin.getComputedStyle(parentWin.document.documentElement);
+    const pick = (name, fallback) => (cs.getPropertyValue(name) || '').trim() || fallback;
+    const scheme = parentWin.document.documentElement.getAttribute('data-scheme') || 'dark';
+    document.documentElement.setAttribute('data-scheme', scheme === 'light' ? 'light' : 'dark');
+    const rootStyle = document.documentElement.style;
+    const map = {
+      '--accent': '--accent', '--bg': '--bg', '--card': '--surface', '--card-2': '--surface-2',
+      '--text': '--text', '--muted': '--muted', '--border': '--border', '--track': '--track',
+      '--on-accent': '--accent-contrast'
+    };
+    Object.keys(map).forEach((target) => {
+      const value = pick(map[target], '');
+      if (value) rootStyle.setProperty(target, value);
+    });
+  } catch (error) { /* 直接打开面板时没有宿主，用默认色 */ }
+}
+syncTheme();
+try {
+  new MutationObserver(syncTheme).observe(window.parent.document.documentElement,
+    {attributes: true, attributeFilter: ['data-theme', 'data-scheme', 'style', 'class']});
+} catch (error) { /* 忽略 */ }
+
+// ---------------------------------------------------------------- 基础请求
+async function call(method, path, body) {
+  const request = {method: method || 'GET', headers: {}};
+  if (body !== undefined && body !== null) {
+    request.headers['Content-Type'] = 'application/json';
+    request.body = JSON.stringify(body);
+  }
+  const response = await fetch(API + path, request);
+  const text = await response.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch (error) { data = null; }
+  if (!data) return {code: 1011, message: '响应不是 JSON（' + response.status + '）', data: {}};
+  return data;
+}
+
+function fmtTime(seconds) {
+  const total = Math.max(0, Math.round(Number(seconds) || 0));
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return m + ':' + (s < 10 ? '0' : '') + s;
+}
+
+function fmtSize(bytes) {
+  const value = Number(bytes) || 0;
+  if (value >= 1024 * 1024 * 1024) return (value / 1073741824).toFixed(2) + ' GB';
+  if (value >= 1024 * 1024) return (value / 1048576).toFixed(1) + ' MB';
+  if (value >= 1024) return (value / 1024).toFixed(0) + ' KB';
+  return value + ' B';
+}
+
+function esc(text) {
+  return String(text == null ? '' : text)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function toast(text) {
+  const banner = $('#banner');
+  banner.classList.add('show');
+  banner.innerHTML = '<strong>' + esc(text) + '</strong>';
+  clearTimeout(toast._timer);
+  toast._timer = setTimeout(() => banner.classList.remove('show'), 4000);
+}
+
+// ---------------------------------------------------------------- ffmpeg 状态条
+function renderFfmpeg(status, error) {
+  const dot = $('#ff-dot');
+  const text = $('#ff-text');
+  const chip = $('#ffmpeg-chip');
+  const install = (status && status.install) || {};
+  if (error) {
+    dot.className = 'dot bad';
+    text.textContent = '插件未就绪';
+    chip.title = error;
+    $('#banner').classList.add('show');
+    $('#banner').innerHTML = '<strong>转换插件没有响应</strong>' +
+      '宿主已经注册了这个插件，但它的本地服务（127.0.0.1:8852）连不上。' +
+      '桌面端会在宿主启动时自动拉起；如果一直这样，请重启 Rad Music 再看。' +
+      '<div class="row"><button class="primary small" id="btn-retry">重试</button></div>';
+    const retry = $('#btn-retry');
+    if (retry) retry.addEventListener('click', () => refreshAll());
+    return;
+  }
+  const ff = (status && status.ffmpeg) || {};
+  if (install.running) {
+    dot.className = 'dot warn';
+    text.textContent = '下载 ffmpeg ' + (install.percent || 0).toFixed(0) + '%';
+  } else if (ff.available) {
+    dot.className = 'dot ok';
+    text.textContent = 'ffmpeg ' + (ff.version || '已就绪');
+    $('#banner').classList.remove('show');
+  } else {
+    dot.className = 'dot bad';
+    text.textContent = 'ffmpeg 未安装';
+  }
+  chip.title = ff.path || '';
+
+  const banner = $('#banner');
+  if (!ff.available || install.running || install.error) {
+    banner.classList.add('show');
+    if (install.running) {
+      banner.innerHTML = '<strong>正在下载 ffmpeg</strong>' + esc(install.message || '') +
+        '<div class="row"><div class="progress"><i style="width:' + (install.percent || 0) + '%"></i></div>' +
+        '<span class="meta">' + (install.percent || 0).toFixed(1) + '%</span></div>' +
+        '<div class="row" style="color:var(--muted);font-size:11.5px">' + esc(install.mirror || '') + '</div>';
+    } else if (install.error) {
+      banner.innerHTML = '<strong>下载失败</strong>' + esc(install.error) +
+        '<div class="row"><button class="primary small" id="btn-install">重新下载</button>' +
+        '<button class="ghost small" id="btn-install-alt">换个下载源</button></div>';
+      bindInstall();
+    } else {
+      banner.innerHTML = '<strong>还没有 ffmpeg</strong>' +
+        '转码需要 ffmpeg。点下面按钮自动下载官方静态版（约 80 MB，解压到插件目录 bin/），' +
+        '也可以自己装好后在设置里填路径。' +
+        '<div class="row"><button class="primary small" id="btn-install">下载 ffmpeg</button>' +
+        '<span style="color:var(--muted);font-size:11.5px">下载源：gyan.dev → GitHub 反代 → GitHub</span></div>';
+      bindInstall();
+    }
+  } else if (install.finished_at) {
+    banner.classList.add('show');
+    banner.innerHTML = '<strong>ffmpeg 已就绪</strong>' + esc(install.message || '') +
+      '<div class="row"><button class="ghost small" id="btn-banner-close">知道了</button></div>';
+    const close = $('#btn-banner-close');
+    if (close) close.addEventListener('click', () => banner.classList.remove('show'));
+  }
+}
+
+function bindInstall() {
+  const button = $('#btn-install');
+  if (button) button.addEventListener('click', () => startInstall(false));
+  const alt = $('#btn-install-alt');
+  if (alt) alt.addEventListener('click', () => startInstall(true));
+}
+
+async function startInstall(useMirror) {
+  let body = {};
+  if (useMirror) {
+    const mirror = window.prompt('填写 ffmpeg 压缩包直链（.zip / .tar.xz）：',
+      'https://gh-proxy.com/https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip');
+    if (!mirror) return;
+    body = {mirror: mirror};
+  }
+  const result = await call('POST', '/music/convert/install', body);
+  if (result.code !== 0) { toast('下载没能开始：' + (result.message || '')); return; }
+  pollSoon(600);
+}
+
+// ---------------------------------------------------------------- 曲目列表
+function renderTracks() {
+  const keyword = state.keyword.trim().toLowerCase();
+  const list = state.library.filter((track) => {
+    if (state.scope === 'local' && !isLocal(track)) return false;
+    if (state.scope === 'selected' && !state.selected.has(track.sha)) return false;
+    if (!keyword) return true;
+    return [track.name, track.author, track.album].join(' ').toLowerCase().indexOf(keyword) >= 0;
+  });
+  const host = $('#track-list');
+  if (!list.length) {
+    host.innerHTML = '<div class="empty-tip">没有匹配的曲目' +
+      (state.scope === 'local' ? '（在线曲目要先下载到本地才能转换）' : '') + '</div>';
+  } else {
+    host.innerHTML = list.map((track) => {
+      const local = isLocal(track);
+      return '<label class="row-track">' +
+        '<input type="checkbox" data-sha="' + esc(track.sha) + '"' + (state.selected.has(track.sha) ? ' checked' : '') +
+          (local ? '' : ' disabled') + ' />' +
+        '<span class="main"><span class="t">' + esc(track.name || '(未命名)') +
+          (local ? '' : '<span class="tag-offline">在线</span>') + '</span>' +
+        '<span class="s">' + esc(track.author || '未知歌手') +
+          (track.album ? ' · ' + esc(track.album) : '') + '</span></span>' +
+        '<span class="dur">' + fmtTime(track.duration) + '</span></label>';
+    }).join('');
+    $$('[data-sha]', host).forEach((input) => {
+      input.addEventListener('change', () => {
+        if (input.checked) state.selected.add(input.dataset.sha);
+        else state.selected.delete(input.dataset.sha);
+        updateCounts();
+      });
+    });
+  }
+  updateCounts();
+}
+
+function isLocal(track) {
+  const location = String(track.location || '');
+  if (location.startsWith('http://') || location.startsWith('https://')) return false;
+  return true;
+}
+
+function updateCounts() {
+  $('#sel-count').textContent = state.selected.size;
+  $('#all-count').textContent = state.library.length;
+  const start = $('#btn-start');
+  const busy = state.busy || (state.status && state.status.job && state.status.job.running);
+  start.disabled = state.selected.size === 0 || busy;
+  $('#start-hint').textContent = busy ? '正在转换…'
+    : (state.selected.size ? '将转换 ' + state.selected.size + ' 首' : '先勾选左侧曲目');
+}
+
+// ---------------------------------------------------------------- 格式 / 参数
+function renderFormats() {
+  const select = $('#format');
+  select.innerHTML = state.formats.map((item) =>
+    '<option value="' + item.id + '">' + esc(item.label) + '</option>' + '').join('');
+  select.addEventListener('change', () => applyFormat(select.value));
+  applyFormat(state.formats[0] ? state.formats[0].id : 'mp3');
+
+  const channels = $('#channels');
+  channels.innerHTML = state.channels.map((item) =>
+    '<option value="' + item.value + '">' + esc(item.label) + '</option>').join('');
+}
+
+function applyFormat(id) {
+  const fmt = state.formatMap[id];
+  if (!fmt) return;
+  const bitrate = $('#bitrate');
+  const label = $('#quality-label');
+  if (fmt.kind === 'lossy') {
+    label.textContent = '码率';
+    bitrate.innerHTML = (fmt.bitrates || []).map((value) =>
+      '<option value="' + value + '"' + (value === fmt.default_bitrate ? ' selected' : '') + '>' +
+      value + ' kbps</option>').join('');
+    bitrate.disabled = false;
+  } else {
+    label.textContent = '位深';
+    const depths = fmt.bit_depths || [16];
+    bitrate.innerHTML = depths.map((value) =>
+      '<option value="' + value + '"' + (value === (fmt.default_bit_depth || 16) ? ' selected' : '') + '>' +
+      value + ' bit</option>').join('');
+    bitrate.disabled = false;
+  }
+  const rates = fmt.sample_rates && fmt.sample_rates.length ? fmt.sample_rates : state.sampleRates;
+  $('#sample-rate').innerHTML = '<option value="0">保持原样</option>' + rates.map((value) =>
+    '<option value="' + value + '">' + (value / 1000) + ' kHz' + '</option>').join('');
+}
+
+// ---------------------------------------------------------------- 转换动作
+async function startConvert() {
+  if (!state.selected.size) { toast('先勾选要转换的曲目'); return; }
+  if (!(state.status && state.status.ffmpeg && state.status.ffmpeg.available)) {
+    toast('还没有可用的 ffmpeg，请先下载或指定路径');
+    return;
+  }
+  const fmt = state.formatMap[$('#format').value];
+  const quality = Number($('#bitrate').value) || 0;
+  const body = {
+    tracks: Array.from(state.selected).map((sha) => {
+      const track = state.library.find((item) => item.sha === sha) || {};
+      return {sha: sha, name: track.name, author: track.author, album: track.album};
+    }),
+    format: $('#format').value,
+    sample_rate: Number($('#sample-rate').value) || 0,
+    channels: Number($('#channels').value) || 0,
+    out_dir: $('#out-dir').value.trim(),
+    name_template: $('#name-template').value.trim() || '{artist} - {title}',
+    copy_tags: $('#copy-tags').checked,
+    copy_cover: $('#copy-cover').checked,
+    normalize: $('#normalize').checked,
+    overwrite: $('#overwrite').checked
+  };
+  if (fmt && fmt.kind === 'lossy') body.bitrate = quality;
+  else body.bit_depth = quality;
+
+  $('#btn-start').disabled = true;
+  const result = await call('POST', '/music/convert/start', body);
+  if (result.code !== 0) {
+    $('#btn-start').disabled = false;
+    toast('没能开始：' + (result.message || ''));
+    return;
+  }
+  const skipped = (result.data && result.data.skipped) || [];
+  if (skipped.length) {
+    toast('已开始；' + skipped.length + ' 首没有本地文件被跳过');
+  }
+  // 把输出目录 / 文件名模板记成插件默认值，下次打开面板直接可用
+  call('POST', '/music/convert/settings', {values: {
+    out_dir: $('#out-dir').value.trim(),
+    name_template: $('#name-template').value.trim() || '{artist} - {title}'
+  }}).catch(() => {});
+  state.busy = true;
+  pollSoon(200);
+}
+
+async function cancelConvert() {
+  $('#btn-cancel').disabled = true;
+  await call('POST', '/music/convert/cancel', {});
+  pollSoon(300);
+}
+
+// ---------------------------------------------------------------- 进度渲染
+function renderJob(job) {
+  const card = $('#progress-card');
+  if (!job || (!job.total && !job.running)) { card.style.display = 'none'; return; }
+  card.style.display = '';
+  const current = job.current;
+  const finished = job.done + job.failed;
+  const overall = job.total ? Math.min(100, (finished + (current ? (current.percent || 0) / 100 : 0)) * 100 / job.total) : 0;
+  $('#prog-bar').style.width = (job.running || finished ? overall.toFixed(1) : '100') + '%';
+  $('#prog-title').textContent = job.running
+    ? (current ? current.title : '准备中…')
+    : (job.cancelled ? '已取消' : '已完成');
+  const parts = [];
+  parts.push('成功 ' + job.done);
+  if (job.failed) parts.push('失败 ' + job.failed);
+  parts.push('共 ' + job.total);
+  if (current && job.running) {
+    if (current.percent) parts.push(current.percent.toFixed(0) + '%');
+    if (current.speed) parts.push('速度 ' + current.speed);
+    if (current.eta) parts.push('剩余约 ' + fmtTime(current.eta));
+  }
+  $('#prog-meta').textContent = parts.join(' · ');
+  $('#btn-cancel').disabled = !job.running;
+  $('#btn-open-dir').style.visibility = job.out_dir ? 'visible' : 'hidden';
+
+  const sig = JSON.stringify([job.running, job.done, job.failed, job.cancelled,
+    (job.items || []).map((item) => [item.state, item.percent, item.size, item.error])]);
+  if (sig === state.jobSig) return;
+  state.jobSig = sig;
+
+  const items = job.items || [];
+  const host = $('#prog-items');
+  if (!items.length) {
+    host.innerHTML = '<div class="empty-tip">还没有任务</div>';
+  } else {
+    host.innerHTML = items.map((item) => {
+      const label = {pending: '等待', running: '转换中', done: '完成', failed: '失败', skipped: '跳过'}[item.state] || item.state;
+      const extra = item.state === 'done' ? fmtSize(item.size)
+        : (item.state === 'failed' && item.error ? '' : (item.percent ? item.percent.toFixed(0) + '%' : ''));
+      return '<div class="item"><span class="idx">' + (Number(item.index) + 1) + '</span>' +
+        '<span class="name" title="' + esc(item.title) + '">' + esc(item.title) + '</span>' +
+        (item.error ? '<span class="err" title="' + esc(item.error) + '">' + esc(item.error) + '</span>' : '') +
+        '<span style="color:var(--muted);font-size:11px">' + extra + '</span>' +
+        '<span class="st ' + item.state + '">' + label + '</span></div>';
+    }).join('');
+  }
+}
+
+function renderLog(lines) {
+  const text = (lines || []).join('\n') || '（暂无输出）';
+  if (text === state.lastLog) return;
+  state.lastLog = text;
+  const pre = $('#log');
+  pre.textContent = text;
+  pre.scrollTop = pre.scrollHeight;
+}
+
+// ---------------------------------------------------------------- 轮询
+async function refreshStatus() {
+  const result = await call('GET', '/music/convert/status');
+  if (result.code === 0 && result.data) {
+    state.status = result.data;
+    renderFfmpeg(result.data, '');
+    renderJob(result.data.job);
+    renderLog(result.data.log);
+    if (!$('#ver').textContent) $('#ver').textContent = 'v' + (result.data.version || '');
+    const job = result.data.job || {};
+    const install = result.data.install || {};
+    if (job.running || install.running) return true;
+    return false;
+  }
+  renderFfmpeg(null, result.message || '插件未响应');
+  return false;
+}
+
+function pollSoon(delay) {
+  clearTimeout(state.polling);
+  state.polling = setTimeout(async () => {
+    const busy = await refreshStatus();
+    if (busy) pollSoon(900);
+    else state.busy = false;
+  }, delay || 900);
+}
+
+// ---------------------------------------------------------------- 初始化
+async function loadLibrary() {
+  const result = await call('GET', '/music/library');
+  const tracks = (result.code === 0 && result.data && result.data.tracks) || [];
+  state.library = tracks.map((track) => ({
+    sha: track.sha, name: track.name, author: track.author, album: track.album,
+    duration: track.duration, location: track.location, platform: track.platform
+  })).sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hans-CN'));
+  renderTracks();
+}
+
+async function loadPlaylists() {
+  const result = await call('GET', '/music/playlists');
+  const playlists = (result.code === 0 && result.data && result.data.playlists) || [];
+  const select = $('#playlist');
+  select.innerHTML = '<option value="">按歌单选择…</option>' + playlists.map((item) =>
+    '<option value="' + esc(item.id) + '">' + esc(item.name || item.id) +
+    '（' + (item.track_count || 0) + '）</option>').join('');
+  select.addEventListener('change', async () => {
+    const id = select.value;
+    if (!id) return;
+    const detail = await call('GET', '/music/playlist/' + encodeURIComponent(id));
+    if (detail.code !== 0) { toast('读取歌单失败：' + (detail.message || '')); return; }
+    const tracks = (detail.data && (detail.data.tracks || (detail.data.playlist && detail.data.playlist.tracks))) || [];
+    const bySha = new Set(state.library.map((item) => item.sha));
+    let added = 0;
+    tracks.forEach((track) => {
+      let sha = track.sha || '';
+      if (!sha && track.platform && track.item_id) {
+        const hit = state.library.find((item) => item.platform === track.platform && item.item_id === track.item_id);
+        sha = hit ? hit.sha : '';
+      }
+      if (sha && bySha.has(sha) && !state.selected.has(sha)) { state.selected.add(sha); added += 1; }
+    });
+    select.value = '';
+    toast(added ? ('已勾选歌单里的 ' + added + ' 首本地曲目') : '这个歌单里的曲目都还没下载到本地');
+    renderTracks();
+  });
+}
+
+async function loadRoot() {
+  const result = await call('GET', '/music/data');
+  if (result.code === 0 && result.data) state.root = result.data.root || '';
+  const stored = (state.status && state.status.config && state.status.config.out_dir) || '';
+  // 用户这次手填的目录优先；插件里存过默认值时不覆盖输入框
+  if (stored && !$('#out-dir').value.trim()) $('#out-dir').value = stored;
+  if (!$('#name-template').value.trim()) {
+    $('#name-template').value = (state.status && state.status.config && state.status.config.name_template) || '{artist} - {title}';
+  }
+}
+
+async function refreshAll() {
+  const formats = await call('GET', '/music/convert/formats');
+  if (formats.code === 0 && formats.data) {
+    state.formats = formats.data.formats || [];
+    state.formatMap = {};
+    state.formats.forEach((item) => { state.formatMap[item.id] = item; });
+    state.sampleRates = formats.data.sample_rates || [];
+    state.channels = formats.data.channels || [];
+    state.platform = formats.data.platform || '';
+    if (!state.formats.length) {
+      $('#format').innerHTML = '';
+    } else {
+      renderFormats();
+    }
+  } else if (formats.code === 1013 || formats.code === 1001) {
+    renderFfmpeg(null, formats.message);
+  }
+  await refreshStatus();
+  await loadRoot();
+  await loadLibrary();
+  await loadPlaylists();
+  if (state.platform === 'Linux' || state.platform === 'Darwin') {
+    $('#banner').classList.add('show');
+    $('#banner').innerHTML = '<strong>当前平台：' + esc(state.platform) + '</strong>' +
+      '转换插件的自动下载按平台选择静态包；如果下载失败，可自行安装 ffmpeg 后在插件设置里填路径。';
+  }
+}
+
+function bindEvents() {
+  $('#search').addEventListener('input', (event) => {
+    state.keyword = event.target.value || '';
+    renderTracks();
+  });
+  $('#btn-select-all').addEventListener('click', () => {
+    const keyword = state.keyword.trim().toLowerCase();
+    state.library.forEach((track) => {
+      if (!isLocal(track)) return;
+      if (keyword && [track.name, track.author, track.album].join(' ').toLowerCase().indexOf(keyword) < 0) return;
+      if (state.scope === 'selected') return;
+      state.selected.add(track.sha);
+    });
+    renderTracks();
+  });
+  $('#btn-clear').addEventListener('click', () => {
+    state.selected.clear();
+    renderTracks();
+  });
+  $$('#scope button').forEach((button) => {
+    button.addEventListener('click', () => {
+      state.scope = button.dataset.scope;
+      $$('#scope button').forEach((item) => item.classList.toggle('on', item === button));
+      renderTracks();
+    });
+  });
+  $('#btn-start').addEventListener('click', startConvert);
+  $('#btn-cancel').addEventListener('click', cancelConvert);
+  $('#btn-open-dir').addEventListener('click', async () => {
+    const dir = (state.status && state.status.job && state.status.job.out_dir) || $('#out-dir').value.trim();
+    if (!dir) { toast('还没有输出目录'); return; }
+    const result = await call('POST', '/music/convert/open-dir', {path: dir});
+    if (result.code !== 0) toast('打不开目录：' + (result.message || ''));
+  });
+  $('#out-dir').addEventListener('change', () => {
+    try { localStorage.setItem('radmusic.convert.outdir', $('#out-dir').value); } catch (error) { /* 忽略 */ }
+  });
+  $('#name-template').addEventListener('change', () => {
+    try { localStorage.setItem('radmusic.convert.template', $('#name-template').value); } catch (error) { /* 忽略 */ }
+  });
+  $('#format').addEventListener('change', () => {
+    try { localStorage.setItem('radmusic.convert.format', $('#format').value); } catch (error) { /* 忽略 */ }
+  });
+  try {
+    const outDir = localStorage.getItem('radmusic.convert.outdir');
+    if (outDir) $('#out-dir').value = outDir;
+    const template = localStorage.getItem('radmusic.convert.template');
+    if (template) $('#name-template').value = template;
+    const format = localStorage.getItem('radmusic.convert.format');
+    if (format && state.formatMap[format]) { $('#format').value = format; applyFormat(format); }
+  } catch (error) { /* 忽略 */ }
+}
+
+bindEvents();
+refreshAll();
+setInterval(() => {
+  // 转换 / 下载之外的常态轮询（ffmpeg 就绪状态、外部启动的插件）
+  if (!state.busy) refreshStatus();
+}, 5000);
+</script>
+</body>
+</html>

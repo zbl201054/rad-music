@@ -1893,6 +1893,9 @@ async function renderPlugins(host) {
       '<div class="plugin-actions">' +
         '<label class="switch"><input type="checkbox" data-plugin-toggle="' + esc(plugin.id) + '"' +
           (plugin.enabled ? ' checked' : '') + ' /><span></span></label>' +
+        ((plugin.ui && plugin.ui.panel)
+          ? '<button class="icon-btn" data-plugin-panel="' + esc(plugin.id) + '" title="打开面板">' + icon('sliders', 18) + '</button>'
+          : '') +
         '<button class="icon-btn" data-plugin-settings="' + esc(plugin.id) + '" title="插件设置">设置</button>' +
         '<button class="icon-btn" data-plugin-view="' + esc(plugin.id) + '" title="查看清单">' + icon('eye', 18) + '</button>' +
         (removable ? '<button class="icon-btn" data-plugin-delete="' + esc(plugin.id) + '" title="删除">' + icon('trash', 18) + '</button>' : '') +
@@ -1943,6 +1946,10 @@ async function renderPlugins(host) {
   });
   $$('[data-plugin-settings]', host).forEach((button) => {
     button.addEventListener('click', () => openPluginSettings(button.dataset.pluginSettings, host));
+  });
+  $$('[data-plugin-panel]', host).forEach((button) => {
+    button.addEventListener('click', () => openPluginPanel(button.dataset.pluginPanel,
+      '插件面板 · ' + button.dataset.pluginPanel));
   });
   $$('[data-plugin-delete]', host).forEach((button) => {
     button.addEventListener('click', async () => {
@@ -2189,12 +2196,13 @@ async function renderAudio(host) {
   window.addEventListener('resize', redraw);
 }
 
-// 打开某音效插件的面板（由宿主 /music/plugins/{id}/panel 提供，iframe 同源可访问 window.parent.radmusicEQ）
-function openPluginPanel(pluginId) {
+// 打开某插件的面板（由宿主 /music/plugins/{id}/panel 提供，iframe 同源可访问宿主 API）
+function openPluginPanel(pluginId, title) {
   const url = '/music/plugins/' + encodeURIComponent(pluginId) + '/panel';
   openModal({
-    title: '音效插件 · ' + pluginId,
-    body: '<iframe src="' + url + '" style="width:100%;height:min(560px,70vh);border:0;border-radius:12px;background:var(--surface)"></iframe>'
+    title: title || ('插件面板 · ' + pluginId),
+    wide: true,
+    body: '<iframe src="' + url + '" style="width:100%;height:min(70vh,620px);border:0;border-radius:12px;background:var(--surface)"></iframe>'
   });
 }
 
@@ -3965,6 +3973,50 @@ function versionSummaryCard(data) {
 }
 
 // ---------------------------------------------------------------- 关于 / API
+
+// 项目介绍卡：定位、技术栈、版本与仓库入口（关于页的门面，别只留一堆 kv）
+function projectIntroCard(info) {
+  const version = (info && info.current) || state.version || '—';
+  return card('关于项目', '本地文件 + 在线音源，一套界面统一播放。',
+    '<p class="note" style="line-height:1.75">Rad Music 是一个「自带后端」的自托管音乐库：' +
+    '服务端用 C++17 写成、零第三方依赖（不含 ffmpeg 这类外部工具），前端是原生 JS 无框架页面，' +
+    '音源以独立进程插件的形式接入。桌面安装包、网页版与安卓 APK 共用同一套界面、同一份曲库目录格式，' +
+    '曲库可以整目录拷走、备份和迁移。</p>' +
+    '<dl class="kv">' +
+      '<dt>当前版本</dt><dd>v' + esc(version) + '</dd>' +
+      '<dt>技术栈</dt><dd>C++17 零依赖服务端 · 原生 JS（无框架）· Python / Java 音源插件 · ffmpeg 转码</dd>' +
+      '<dt>能力</dt><dd>多音源搜索与折叠 · 歌单 / 专辑 / MV · 无损与 Hi-Res · 动态壁纸与皮肤 · 均衡器 · 备份迁移</dd>' +
+      '<dt>许可</dt><dd>开源，具体条款见仓库 LICENSE</dd>' +
+    '</dl>' +
+    '<div class="row" style="gap:10px;margin-top:12px;flex-wrap:wrap">' +
+      '<button class="btn primary" data-about-link="https://github.com/zbl201054/rad-music">' +
+        icon('link', 16) + 'GitHub 仓库</button>' +
+      '<button class="btn" data-about-link="https://gitee.com/bolin2010/rad-music">' + icon('link', 16) + 'Gitee 镜像</button>' +
+      '<button class="btn ghost" data-about-link="https://github.com/zbl201054/rad-music/releases">' + icon('download', 16) + '发布页</button>' +
+    '</div>');
+}
+
+// 开发者卡：作者、博客与反馈入口
+function developerCard() {
+  return card('开发者', '项目由个人维护，欢迎反馈与共建。',
+    '<div class="row" style="gap:12px;margin-bottom:8px">' +
+      '<div class="pl-art" style="width:46px;height:46px;border-radius:14px;display:flex;align-items:center;justify-content:center;' +
+        'background:var(--accent);color:var(--accent-contrast);font-weight:700;font-size:18px">B</div>' +
+      '<div class="col" style="gap:2px;min-width:0">' +
+        '<strong style="font-size:14px">Bolin</strong>' +
+        '<span class="note">独立开发者 · Rad Music 作者</span>' +
+      '</div>' +
+    '</div>' +
+    '<p class="note" style="line-height:1.75">服务端、Web 界面、桌面壳与安卓端都由我维护，' +
+    '插件的协议和实现也在这里持续迭代。用着有问题、想要新功能，直接开 Issue 或到博客留言即可。</p>' +
+    '<div class="row" style="gap:10px;margin-top:12px;flex-wrap:wrap">' +
+      '<button class="btn" data-about-link="https://zengbolin.wordpress.com">' + icon('globe', 16) + '博客</button>' +
+      '<button class="btn ghost" data-about-link="https://github.com/zbl201054">' + icon('link', 16) + 'GitHub 主页</button>' +
+      '<button class="btn ghost" data-about-link="https://github.com/zbl201054/rad-music/issues">' + icon('warning', 16) + '反馈问题</button>' +
+    '</div>' +
+    '<p class="note" style="margin-top:10px">博客：zengbolin.wordpress.com　·　仓库：github.com/zbl201054/rad-music　·　镜像：gitee.com/bolin2010/rad-music</p>');
+}
+
 async function renderAbout(host, root) {
   const [pluginsResult, qualityResult, cacheResult, updateResult] = await Promise.all([
     api('GET', '/music/plugins'),
@@ -3977,6 +4029,8 @@ async function renderAbout(host, root) {
   const cacheSize = (cacheResult.code === 0 && cacheResult.data && cacheResult.data.usage_bytes) || 0;
   host.innerHTML =
     versionSummaryCard(updateResult) +
+    projectIntroCard(updateResult) +
+    developerCard() +
     card('Rad Music', '纯前端 + C++17 零依赖服务端的音乐库应用。',
       '<dl class="kv">' +
         '<dt>连接地址</dt><dd>' + esc(location.origin) + '</dd>' +
@@ -4025,6 +4079,14 @@ async function renderAbout(host, root) {
 
   const versionButton = $('#about-version', host);
   if (versionButton) versionButton.addEventListener('click', () => switchTab(root, 'version'));
+
+  // 项目 / 开发者卡里的外链：统一交给系统浏览器（桌面壳里 iframe 内跳转会被 WebView 吞掉）
+  $$('[data-about-link]', host).forEach((button) => {
+    button.addEventListener('click', () => {
+      const url = button.dataset.aboutLink;
+      if (url) window.open(url, '_blank', 'noopener');
+    });
+  });
 
   $('#about-ping', host).addEventListener('click', async () => {
     const status = await refreshConnection();

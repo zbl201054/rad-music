@@ -1011,6 +1011,7 @@ export const ROUTE_META = {
   mv: {title: 'MV', subtitle: '视频源与音乐视频', icon: 'video'},
   downloads: {title: '下载', subtitle: '按音质下载并管理任务', icon: 'download'},
   import: {title: '导入', subtitle: '扫描、导入本地文件并查看状态', icon: 'upload'},
+  convert: {title: '格式转换', subtitle: 'ffmpeg 批量转码：MP3 / FLAC / WAV / AAC…', icon: 'sliders'},
   discover: {title: '发现', subtitle: '每日推荐 · 漫游 · 探索 · 心情电台', icon: 'globe'},
   settings: {title: '设置', subtitle: '主题、音源、插件与播放体验', icon: 'settings'}
 };
@@ -1018,7 +1019,7 @@ export const ROUTE_META = {
 // 侧边栏导航项（顺序即展示顺序；哪些进「更多」由设置 sidebar.nav_more 决定）
 export const NAV_ITEMS = [
   'library', 'search', 'playlists', 'albums', 'artists',
-  'mv', 'downloads', 'import', 'discover', 'settings'
+  'mv', 'downloads', 'import', 'convert', 'discover', 'settings'
 ];
 
 // ---------------------------------------------------------------- 竖屏导航结构
@@ -3586,7 +3587,8 @@ function bindNav() {
       const rect = moreButton.getBoundingClientRect();
       contextMenu(rect.right - 176, rect.bottom + 6, [
         {label: '下载', icon: 'download', onClick: () => navigate('downloads')},
-        {label: '导入', icon: 'upload', onClick: () => navigate('import')}
+        {label: '导入', icon: 'upload', onClick: () => navigate('import')},
+        {label: '格式转换', icon: 'sliders', onClick: () => navigate('convert')}
       ]);
     });
   }
