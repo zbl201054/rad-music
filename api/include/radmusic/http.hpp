@@ -9,6 +9,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
@@ -51,6 +52,15 @@ struct HttpResponse {
     std::string reason = "OK";
     std::vector<std::pair<std::string, std::string>> headers;
     std::string body;
+
+    // 大文件（音频 / 封面 / 导出包）不走 body：服务端发送完头部后按块流式读取。
+    // 以前把整个文件读进 std::string 再一次性 send，一首无损几十 MB、MV 上百 MB，
+    // 手机上（原生进程不受 largeHeap 保护）很容易被 LMK 杀掉 —— 表现就是后台播放突然断流。
+    std::filesystem::path body_file;
+    std::uint64_t body_offset = 0;
+    std::uint64_t body_length = 0;
+
+    bool has_body_file() const { return !body_file.empty(); }
 
     void set_header(std::string name, std::string value);
     std::string to_string() const;

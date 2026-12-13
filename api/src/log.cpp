@@ -175,10 +175,14 @@ void Logger::set_level(LogLevel level) { level_ = level; }
 
 void Logger::add_sink(std::shared_ptr<LogSink> sink) {
     if (!sink) return;
+    std::lock_guard<std::mutex> guard(mutex_);
     sinks_.push_back(std::move(sink));
 }
 
-void Logger::clear_sinks() { sinks_.clear(); }
+void Logger::clear_sinks() {
+    std::lock_guard<std::mutex> guard(mutex_);
+    sinks_.clear();
+}
 
 void Logger::log(LogLevel level, std::string_view category, std::string message, const char* file, int line) {
     if (!enabled(level)) return;
@@ -189,12 +193,14 @@ void Logger::log(LogLevel level, std::string_view category, std::string message,
     record.message = std::move(message);
     record.file = base_name(file);
     record.line = line;
+    std::lock_guard<std::mutex> guard(mutex_);
     for (auto& sink : sinks_) {
         if (sink) sink->write(record);
     }
 }
 
 void Logger::flush() {
+    std::lock_guard<std::mutex> guard(mutex_);
     for (auto& sink : sinks_) {
         if (sink) sink->flush();
     }

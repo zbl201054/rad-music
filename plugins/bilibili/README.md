@@ -48,6 +48,7 @@ curl http://127.0.0.1:8849/health
 
 | 方式 | 做法 |
 | --- | --- |
+| 扫码登录 | Rad Music → 设置 → 插件 → 哔哩哔哩 → 扫二维码（最省事，推荐） |
 | 环境变量 | `set RAD_BILIBILI_COOKIE=SESSDATA=...; bili_jct=...` |
 | 登录页 | 浏览器打开 <http://127.0.0.1:8849/login>，粘贴 Cookie 或 SESSDATA 的值 |
 | 文件 | 本目录 `cookie.txt` 写一行 Cookie，或 `config.json` 里写 `{"cookie": "..."}` |
@@ -86,6 +87,8 @@ bilibili 的音视频 CDN 校验 `Referer`（缺了直接 403），并返回 `Co
 | `get_fav_folders` | — | 我的收藏夹列表 |
 | `check_login` | `refresh?` | 当前登录态 |
 | `login_cookie` | `cookie` 或 `sessdata` | 用 Cookie 登录 |
+| `login_qr_start` | — | 扫码登录：返回二维码内容 `url` 与轮询 `key`（前端本地绘制） |
+| `login_qr_check` | `key` | 扫码登录：轮询状态 `waiting` / `scanned` / `expired` / `success`，成功后自动落盘 Cookie |
 | `logout` | — | 退出登录 |
 | `export_cookie` | — | 导出当前生效的 Cookie 明文（`cookie` / `cookie_names` / `cookie_source` / `filename`），供备份或换设备迁移 |
 | `settings` | — | 设置面板数据：当前登录态 + 可配置项（QPS / 超时 / 重试） + 版本号 |

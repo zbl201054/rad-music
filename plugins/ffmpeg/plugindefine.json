@@ -1,0 +1,52 @@
+{
+  "name": "格式转换（ffmpeg）",
+  "pakagename": "com.radmusic.ffmpeg",
+  "api_version": "1",
+  "version": "1.1.0",
+  "developer": "Rad Music",
+  "description": "调用 ffmpeg 把曲库 / 本地文件转成 mp3 / flac / aac 等格式",
+  "op": [
+    "convert",
+    "formats",
+    "status",
+    "install",
+    "cancel",
+    "settings"
+  ],
+  "functions": [
+    "convert"
+  ],
+  "access": [
+    "filesystem",
+    "network",
+    "ui"
+  ],
+  "settings": [
+    "ffmpeg_path",
+    "download_mirror",
+    "out_dir",
+    "name_template"
+  ],
+  "sec": null,
+  "icon": "icon.png",
+  "ui": {
+    "panel": "panel.html"
+  },
+  "sidebar": {
+    "enabled": false,
+    "title": "格式转换",
+    "order": 70
+  },
+  "limits": {
+    "max_concurrency": 1,
+    "qps": 20
+  },
+  "transport": "http",
+  "endpoint": "http://127.0.0.1:8852",
+  "command": [
+    "python",
+    "main.py",
+    "--port",
+    "8852"
+  ]
+}

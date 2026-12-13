@@ -1,0 +1,7 @@
+{
+  "key": "name_template",
+  "label": "文件名模板",
+  "type": "string",
+  "default": "{artist} - {title}",
+  "hint": "可用：{artist} {title} {album} {index} {format}"
+}

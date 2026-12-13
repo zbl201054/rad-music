@@ -49,6 +49,8 @@
 #include "radmusic/migrate.hpp"
 #include "radmusic/model.hpp"
 #include "radmusic/plugin.hpp"
+#include "radmusic/pluginapi.hpp"
+#include "radmusic/rdp.hpp"
 #include "radmusic/remote_source.hpp"
 #include "radmusic/settings.hpp"
 #include "radmusic/storage.hpp"
@@ -74,6 +76,9 @@ struct Options {
     bool log_memory = true;
     std::vector<std::string> plugin_dirs;   // 额外的外部插件目录（--plugin-dir，可重复）
     bool plugin_autostart = true;           // 自动拉起声明了 command 的插件进程
+    // pluginapi 服务（pluginapi.md 8.1）：宿主内独立线程 + 独立回环端口
+    bool pluginapi_enabled = true;
+    uint16_t pluginapi_port = 8730;
 };
 
 // 重启状态：被请求时把 true，poll 循环检测到就拉一份新进程再退出
@@ -183,9 +188,14 @@ Options parse_args(int argc, char** argv) {
             options.plugin_dirs.push_back(next("--plugin-dir"));
         } else if (arg == "--no-plugin-autostart") {
             options.plugin_autostart = false;
+        } else if (arg == "--pluginapi-port") {
+            options.pluginapi_port = static_cast<uint16_t>(std::atoi(next("--pluginapi-port").c_str()));
+        } else if (arg == "--no-pluginapi") {
+            options.pluginapi_enabled = false;
         } else if (arg == "--help" || arg == "-h") {
             std::printf("用法: radmusic_server [--root <dir>] [--host IP] [--port N] [--web <dir>] [--demo]\n"
                         "                      [--plugin-dir <dir>] [--no-plugin-autostart]\n"
+                        "                      [--pluginapi-port N] [--no-pluginapi]\n"
                         "                      [--io-timeout ms]\n"
                         "                      [--log-level trace|debug|info|warn|error|off]\n"
                         "                      [--log-file <path>] [--no-log-console]\n");
@@ -530,44 +540,6 @@ void print_banner(const Options& options, const LibraryPaths& paths, const Plugi
     std::fflush(stdout);
 }
 
-// 启动时加载声明式插件清单：<root>/plugins/<id>/plugin.json（设置页「添加插件」写入的位置）
-void load_declarative_plugins(const LibraryPaths& paths, PluginRegistry& plugins, const SettingsStore& settings) {
-    std::error_code ec;
-    const std::filesystem::path dir = paths.plugins();
-    if (!std::filesystem::exists(dir, ec) || ec) return;
-    int loaded = 0;
-    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-        if (ec) break;
-        if (!entry.is_directory()) continue;
-        const std::filesystem::path manifest_file = entry.path() / "plugin.json";
-        if (!std::filesystem::exists(manifest_file, ec) || ec) continue;
-        auto text = read_text_file(manifest_file);
-        if (!text.ok()) {
-            RM_LOG_WARN("plugins", "读取 " + manifest_file.u8string() + " 失败");
-            continue;
-        }
-        json::Value parsed = json::Value::parse(text.value());
-        if (parsed.is_null()) {
-            RM_LOG_WARN("plugins", manifest_file.u8string() + " 不是合法 JSON");
-            continue;
-        }
-        PluginManifest manifest = PluginManifest::from_json(parsed);
-        auto validated = manifest.validate();
-        if (!validated.ok()) {
-            RM_LOG_WARN("plugins", "插件清单校验失败 " + manifest.id + ": " + validated.message);
-            continue;
-        }
-        auto added = plugins.add_manifest(manifest);
-        if (!added.ok()) {
-            RM_LOG_WARN("plugins", "插件注册失败 " + manifest.id + ": " + added.message);
-            continue;
-        }
-        if (!settings.plugin_enabled(manifest.id, true)) plugins.set_enabled(manifest.id, false);
-        ++loaded;
-    }
-    if (loaded > 0) RM_LOG_INFO("plugins", "已加载声明式插件 " + std::to_string(loaded) + " 个");
-}
-
 // 进程可执行文件所在目录（拿不到就返回空）
 std::filesystem::path executable_directory() {
 #if defined(_WIN32)
@@ -617,7 +589,7 @@ std::vector<std::filesystem::path> plugin_search_dirs(const Options& options, co
     return unique;
 }
 
-// 待就绪的外部插件：启动时只登记，探活 / 拉起放到 serve_forever 之后逐轮推进。
+// 待就绪的外部插件：启动时只读清单并登记，探活 / 拉起放到 serve_forever 之后逐轮推进。
 // 主线程单线程推进，不需要锁。
 struct PendingPlugin {
     enum class Stage { Probe, Wait };
@@ -625,6 +597,7 @@ struct PendingPlugin {
     std::string endpoint;
     std::vector<std::string> command;
     std::string cwd;
+    std::string data_dir;
     Stage stage = Stage::Probe;
     std::chrono::steady_clock::time_point deadline{};
 };
@@ -639,137 +612,395 @@ bool& plugin_autostart_enabled() {
     return enabled;
 }
 
-// 外部进程播放源（Readme 5.5）：plugin.json 里 transport=http 的插件，由宿主用 HTTP JSON-RPC 驱动。
-// 若声明了 command 且尚未运行，会尝试自动拉起插件进程（--no-plugin-autostart 可关闭）。
-int load_remote_plugins(const Options& options, const LibraryPaths& paths, PluginRegistry& plugins,
-                        const SettingsStore& settings) {
+// pluginapi 服务实例（未启用时为 nullptr）；宿主主线程与 idle hook 共用
+PluginApi*& plugin_api() {
+    static PluginApi* api = nullptr;
+    return api;
+}
+
+// 注册一个已扫描到的插件：清单 → 注册表（音源还要包一层 RemoteSourcePlugin）→ 待拉起队列
+bool register_plugin_entry(const LibraryPaths& paths, PluginRegistry& plugins, const SettingsStore& settings,
+                           PluginManifest manifest, const std::string& dir) {
+    if (manifest.id.empty()) return false;
+    if (plugins.manifest_of(manifest.id)) return false;   // 更高优先级目录已加载
+    // 扫描/注册阶段用 legacy_compat：安卓内置 Java 音源等旧清单没有 musicversion；
+    // .rdp 导入时已按严格规则校验过一遍。
+    auto validated = manifest.validate("1", version_string(), true);
+    if (!validated.ok()) {
+        RM_LOG_WARN("plugins", "插件清单校验失败 " + manifest.id + ": " + validated.message);
+        return false;
+    }
+    manifest.dir = dir;
+    if (manifest.type == PluginType::Source) {
+        RemoteSourceOptions remote;
+        remote.manifest = manifest;   // 完整清单（icon / access / description / dir …）
+        remote.id = manifest.id;
+        remote.name = manifest.name;
+        remote.version = manifest.version;
+        remote.platforms = manifest.platforms;
+        remote.capabilities = manifest.capabilities;
+        remote.quality_levels = manifest.quality_levels;
+        remote.endpoint = manifest.endpoint;
+        remote.settings_schema = manifest.settings_schema;
+        auto plugin = make_remote_source(std::move(remote));
+        if (!plugin) {
+            RM_LOG_WARN("plugins", "外部插件 " + manifest.id + " 没有声明 platform");
+            return false;
+        }
+        plugins.add_source(plugin);
+        plugins.set_dir(manifest.id, dir);
+    } else {
+        auto added = plugins.add_manifest(manifest);
+        if (!added.ok()) {
+            RM_LOG_WARN("plugins", "插件注册失败 " + manifest.id + ": " + added.message);
+            return false;
+        }
+        plugins.set_dir(manifest.id, dir);
+    }
+    if (!settings.plugin_enabled(manifest.id, true)) plugins.set_enabled(manifest.id, false);
+
+    // 有外部进程的插件（音源 / ffmpeg 这类功能插件）进待拉起队列；纯面板插件不需要进程
+    if (manifest.transport == "http" || !manifest.command.empty()) {
+        PendingPlugin pending;
+        pending.id = manifest.id;
+        pending.endpoint = manifest.endpoint;
+        pending.command = manifest.command;
+        pending.cwd = dir;
+        pending.data_dir = paths.plugin_data_dir(manifest.id).u8string();
+        pending_plugins().push_back(std::move(pending));
+    }
+    return true;
+}
+
+// 扫描插件目录并登记清单：<root>/plugins + --plugin-dir + 常见相对目录（源码仓库里的 plugins/）。
+// 只读文件，不探活、不拉起进程，几百毫秒内完成，可以放在启动主路径上。
+int load_plugins(const Options& options, const LibraryPaths& paths, PluginRegistry& plugins,
+                 const SettingsStore& settings) {
     int loaded = 0;
-    plugin_autostart_enabled() = options.plugin_autostart;
+    // 同一个插件在多个搜索目录里各留了一份副本时（安装目录 %LOCALAPPDATA%\RadMusic\plugins
+    // 里残留的旧插件目录 + --plugin-dir 指向的仓库目录），两边清单 id 不同：旧 plugin.json 是
+    // netease.source / bilibili.source，新的 plugindefine.json 是 com.radmusic.netease …，
+    // 但 endpoint 和 platform 指向同一个插件进程。两份都注册会带来一串问题：
+    //   * 设置页出现两个同名插件，权限要在两张卡上各授权一遍；
+    //   * 扫码登录这类依赖 pluginapi 会话的能力可能落到没有会话的那一份上，直接失效；
+    //   * 两个清单共用同一个 8848，探活/拉起各自跑一遍。
+    // 所以同一 platform / 同一 endpoint 只保留先扫到的那份（顺序 = 搜索目录优先级）。
+    auto conflicts_with_loaded = [&plugins](const PluginManifest& manifest) {
+        for (const auto& existing : plugins.manifests()) {
+            if (existing.id == manifest.id) return true;
+            if (!manifest.endpoint.empty() && existing.endpoint == manifest.endpoint) return true;
+            for (const auto& platform : manifest.platforms) {
+                if (std::find(existing.platforms.begin(), existing.platforms.end(), platform) !=
+                    existing.platforms.end()) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
     for (const std::filesystem::path& dir : plugin_search_dirs(options, paths)) {
         std::error_code ec;
         if (!std::filesystem::exists(dir, ec) || ec) continue;
         for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
             if (ec) break;
             if (!entry.is_directory()) continue;
-            const std::filesystem::path manifest_file = entry.path() / "plugin.json";
-            if (!std::filesystem::exists(manifest_file, ec) || ec) continue;
-            auto text = read_text_file(manifest_file);
-            if (!text.ok()) continue;
-            json::Value parsed = json::Value::parse(text.value());
-            if (parsed.is_null()) continue;
-            PluginManifest manifest = PluginManifest::from_json(parsed);
-            // 功能插件（type=function，无 transport）：作为清单注册，可供宿主提供面板 / 设置
-            if (manifest.type == PluginType::Function) {
-                auto validated = manifest.validate();
-                if (!validated.ok()) {
-                    RM_LOG_WARN("plugins", "功能插件清单校验失败 " + manifest.id + ": " + validated.message);
-                    continue;
-                }
-                if (plugins.has_implementation(manifest.id)) continue;  // 更高优先级目录已加载
-                plugins.add_manifest(manifest);
-                if (!settings.plugin_enabled(manifest.id, true)) plugins.set_enabled(manifest.id, false);
-                // 有些功能插件（如 ffmpeg 转码）本体是外部进程：面板只是个壳，真正干活的后端
-                // 要宿主像播放源插件那样探活 / 拉起，否则面板打开就是「后端未就绪」。
-                if (manifest.transport == "http" && !manifest.endpoint.empty() && !manifest.command.empty()) {
-                    PendingPlugin pending;
-                    pending.id = manifest.id;
-                    pending.endpoint = manifest.endpoint;
-                    pending.command = manifest.command;
-                    pending.cwd = entry.path().u8string();
-                    pending_plugins().push_back(std::move(pending));
-                }
+            // 插件目录：plugindefine.json（新）或 plugin.json（过渡兼容）
+            const bool has_manifest = std::filesystem::exists(entry.path() / "plugindefine.json", ec) ||
+                                      std::filesystem::exists(entry.path() / "plugin.json", ec);
+            if (!has_manifest) continue;
+            auto manifest = rdp::read_manifest(entry.path(), "1");
+            if (!manifest.ok()) {
+                RM_LOG_WARN("plugins", entry.path().u8string() + " 清单不可用: " + manifest.status().message);
+                continue;
+            }
+            if (conflicts_with_loaded(manifest.value())) {
+                RM_LOG_WARN("plugins", "跳过重复插件 " + manifest.value().id + "（" +
+                                           entry.path().u8string() + "）：同 platform / endpoint 已由 " +
+                                           "先前扫描到的清单接管");
+                continue;
+            }
+            if (register_plugin_entry(paths, plugins, settings, manifest.value(), entry.path().u8string())) {
                 ++loaded;
-                continue;
             }
-            if (manifest.transport != "http") continue;
-            if (manifest.endpoint.empty()) {
-                RM_LOG_WARN("plugins", "外部插件 " + manifest.id + " 缺少 endpoint");
-                continue;
-            }
-            // 同一插件 id 已被前面的目录加载（更高优先级）则跳过
-            if (plugins.has_implementation(manifest.id)) continue;
-            auto validated = manifest.validate();
-            if (!validated.ok()) {
-                RM_LOG_WARN("plugins", "外部插件清单校验失败 " + manifest.id + ": " + validated.message);
-                continue;
-            }
-
-            RemoteSourceOptions remote;
-            remote.id = manifest.id;
-            remote.name = manifest.name;
-            remote.version = manifest.version;
-            remote.platforms = manifest.platforms;
-            remote.capabilities = manifest.capabilities;
-            remote.quality_levels = manifest.quality_levels;
-            remote.endpoint = manifest.endpoint;
-            remote.settings_schema = manifest.settings_schema;
-
-            // 探活 / 拉起不放这里：插件是外部进程，Python 起不来时一次探活就能耗掉十几秒，
-            // 放在启动路径里会让整个界面在插件就绪前打不开（实测曾经启动 21 秒）。
-            // 这里只登记，真正的 ping / spawn 由 step_plugin_autostart() 在服务跑起来之后逐轮推进。
-            PendingPlugin pending;
-            pending.id = manifest.id;
-            pending.endpoint = manifest.endpoint;
-            pending.command = manifest.command;
-            pending.cwd = entry.path().u8string();
-            pending_plugins().push_back(std::move(pending));
-
-            auto plugin = make_remote_source(std::move(remote));
-            if (!plugin) {
-                RM_LOG_WARN("plugins", "外部插件 " + manifest.id + " 没有声明 platforms");
-                continue;
-            }
-            plugins.add_source(plugin);
-            if (!settings.plugin_enabled(manifest.id, true)) plugins.set_enabled(manifest.id, false);
-            ++loaded;
         }
     }
-    if (loaded > 0) RM_LOG_INFO("plugins", "已加载外部播放源插件 " + std::to_string(loaded) + " 个");
+    if (loaded > 0) RM_LOG_INFO("plugins", "已加载插件清单 " + std::to_string(loaded) + " 个");
     return loaded;
 }
 
 // 推进一个待就绪插件（由 idle hook 每轮调用一次）：
-//   Probe → ping 一次，通了就是「已有实例」（认领，退出时一起关），不通就尝试拉起；
-//   Wait  → 每轮 ping 一次，直到起来或超出预算（15 秒：Python 插件启动 + 首次出网慢时也够）。
+//   Probe → 已注册 pluginapi 会话（新协议插件）或 /health 探活成功即视为就绪；否则尝试拉起；
+//   Wait  → 每轮检查一次，直到起来或超出预算（15 秒）。
 // 单轮最多阻塞 120ms，插件再慢也只影响它自己，不会把 HTTP 服务拖住。
 void step_plugin_autostart() {
     auto& queue = pending_plugins();
     if (queue.empty()) return;
     PendingPlugin& item = queue.front();
+    PluginApi* api = plugin_api();
     const std::string id = item.id;
     const std::string endpoint = item.endpoint;
 
-    if (remote_source_ping(endpoint, 120)) {
-        if (item.stage == PendingPlugin::Stage::Probe) {
+    const bool registered = api != nullptr && api->has_session(id);
+    if (registered || (!endpoint.empty() && remote_source_ping(endpoint, 120))) {
+        if (item.stage == PendingPlugin::Stage::Probe && !endpoint.empty() && !registered) {
             // 端口上已有健康实例（上次运行留下的，或用户自己起的）：记住它，退出时请求它一起关掉，
             // 否则它会变成没人管的孤儿进程。
             remember_adopted_plugin(endpoint);
         }
-        RM_LOG_INFO("plugins", "外部播放源 " + id + " 已就绪（" + endpoint + "）");
+        RM_LOG_INFO("plugins", "插件已就绪 " + id + (registered ? "（pluginapi 已注册）" : "（" + endpoint + "）"));
         queue.erase(queue.begin());
         return;
     }
     if (item.stage == PendingPlugin::Stage::Probe) {
         if (!plugin_autostart_enabled() || item.command.empty()) {
-            RM_LOG_WARN("plugins", "外部插件 " + id + " 未就绪（" + endpoint +
-                                       "），已注册但请求会失败；请手动启动插件进程");
+            RM_LOG_WARN("plugins", "插件未就绪 " + id + "，已注册但请求会失败；请手动启动插件进程");
             queue.erase(queue.begin());
             return;
         }
-        if (spawn_plugin_process(item.command, item.cwd, endpoint)) {
+        std::vector<std::pair<std::string, std::string>> env;
+        if (api != nullptr) {
+            const std::string token = api->issue_token(id);
+            env = {
+                {"RAD_PLUGINAPI_URL", api->url()},
+                {"RAD_PLUGINAPI_TOKEN", token},
+                {"RAD_PLUGIN_PAKAGENAME", id},
+                {"RAD_PLUGIN_DIR", item.cwd},
+                {"RAD_PLUGIN_DATA_DIR", item.data_dir},
+                {"RAD_PLUGIN_LOG_DIR", (std::filesystem::path(item.data_dir) / "logs").u8string()},
+                {"RAD_HOST_VERSION", version_string()},
+                {"RAD_PLUGIN_API_VERSION", "1"},
+            };
+        }
+        const std::string log_dir = (std::filesystem::path(item.data_dir) / "logs").u8string();
+        if (spawn_plugin_process(item.command, item.cwd, endpoint, env, log_dir)) {
             item.stage = PendingPlugin::Stage::Wait;
             item.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
         } else {
-            RM_LOG_WARN("plugins", "外部插件 " + id + " 拉起失败（" + endpoint + "），已注册但请求会失败");
+            RM_LOG_WARN("plugins", "插件拉起失败 " + id + "，已注册但请求会失败");
             queue.erase(queue.begin());
         }
         return;
     }
     if (std::chrono::steady_clock::now() >= item.deadline) {
-        RM_LOG_WARN("plugins", "外部插件 " + id + " 拉起后 15 秒内没就绪（" + endpoint +
-                                   "），已注册但请求会失败");
+        RM_LOG_WARN("plugins", "插件拉起后 15 秒内没就绪 " + id + "，已注册但请求会失败");
         queue.erase(queue.begin());
     }
+}
+
+// 宿主侧 pluginapi 服务实现（在主线程执行）：
+//   REGISTER → 下发权限/设置/界面/目录；GET → 走宿主既有只读接口；PUSH/NOTICE/ACCESS → 轻量实现。
+// 尚未实现的服务（UPLOAD/DOWNLOAD/UPDATE/RUN/OPEN）按 pluginapi.md 8.6 的要求返回明确错误码，
+// 不做“假装成功”，避免插件误以为拿到了文件或任务。
+HostCallHandler make_host_handler(ApiDispatcher& dispatcher, PluginRegistry& plugins, SettingsStore& settings,
+                                  const LibraryPaths& paths, PluginApi& api) {
+    return [&dispatcher, &plugins, &settings, &paths, &api](const HostCall& call) -> HostReply {
+        const PluginManifest* manifest = plugins.manifest_of(call.pakagename);
+        if (manifest == nullptr) {
+            return HostReply(Status(ErrorCode::PluginNotFound, "插件未注册: " + call.pakagename));
+        }
+        auto from_response = [](const ApiResponse& response) -> HostReply {
+            if (response.ok()) return HostReply(response.data);
+            return HostReply(Status(response.code, response.message), response.data);
+        };
+        auto call_host = [&](std::string_view method_and_path, const json::Value& body = json::Value::object()) {
+            return from_response(dispatcher.call(method_and_path, body));
+        };
+
+        // 权限三态校验（pluginapi.md 11.2）：未授权一律 1053，并带上足够 UI 弹窗的信息。
+        // always / denied 落盘，session 只活在本次宿主进程里；缺省即「未授权」。
+        auto require_permission = [&](std::string_view permission) -> HostReply {
+            const std::string name(permission);
+            json::Value data = json::Value::object();
+            data.set("permission", name);
+            data.set("label", permission_label(name));
+            data.set("risk", permission_risk(name));
+            data.set("pakagename", call.pakagename);
+            const std::string reason = call.params.get_string("reason");
+            if (!reason.empty()) data.set("reason", reason);
+
+            if (!manifest->has_permission(name)) {
+                data.set("mode", "undeclared");
+                data.set("requires_consent", false);
+                return HostReply(Status(ErrorCode::PermissionDenied, "插件未声明权限: " + name), data);
+            }
+            const std::string state = settings.effective_permission(call.pakagename, name);
+            if (state == "always" || state == "session") {
+                return HostReply();   // 已授权
+            }
+            const bool denied = state == "denied";
+            data.set("mode", denied ? "denied" : "ask");
+            data.set("requires_consent", !denied);
+            data.set("message", denied ? ("权限已被用户关闭：" + std::string(permission_label(name)))
+                                       : ("需要用户同意：" + std::string(permission_label(name))));
+            return HostReply(Status(ErrorCode::PermissionDenied, data.get_string("message")), data);
+        };
+
+        if (call.service == "REGISTER") {
+            json::Value data = json::Value::object();
+            json::Value granted = json::Value::array();
+            json::Value pending = json::Value::array();
+            json::Value modes = json::Value::object();
+            for (const auto& permission : manifest->permissions) {
+                const std::string state = settings.effective_permission(call.pakagename, permission);
+                modes.set(permission, state);
+                if (state == "always" || state == "session") {
+                    granted.push_back(permission);
+                } else {
+                    pending.push_back(permission);
+                }
+            }
+            data.set("permissions", granted);            // 仅已授权的
+            data.set("pending_permissions", pending);    // 待用户同意
+            data.set("permission_modes", modes);
+            data.set("permission_catalog", permission_catalog());
+            json::Value values = json::Value::object();
+            if (const json::Value* stored = settings.values().plugin_settings.find(call.pakagename);
+                stored && stored->is_object()) {
+                values = *stored;
+            }
+            data.set("settings", values);
+            json::Value ui = json::Value::object();
+            ui.set("sidebar", manifest->sidebar.enabled);
+            ui.set("panel", manifest->ui.panel.empty() ? json::Value() : json::Value(manifest->ui.panel));
+            data.set("ui", ui);
+            json::Value dirs = json::Value::object();
+            dirs.set("plugin", manifest->dir);
+            dirs.set("data", paths.plugin_data_dir(call.pakagename).u8string());
+            data.set("dirs", dirs);
+            data.set("limits", manifest->limits.to_json());
+            if (auto session = api.session_of(call.pakagename)) data.set("callback", session->callback);
+            return HostReply(data);
+        }
+
+        if (call.service == "ACCESS") {
+            const std::string permission = call.params.get_string("permission");
+            if (permission.empty()) {
+                return HostReply(Status(ErrorCode::InvalidMetadata, "缺少 permission"));
+            }
+            const std::string state = manifest->has_permission(permission)
+                                          ? settings.effective_permission(call.pakagename, permission)
+                                          : std::string("undeclared");
+            json::Value data = json::Value::object();
+            const bool granted = state == "always" || state == "session";
+            data.set("permission", permission);
+            data.set("label", permission_label(permission));
+            data.set("granted", granted);
+            data.set("mode", state);
+            data.set("requires_consent", state == "ask");
+            if (!granted) {
+                RM_LOG_WARN("plugins", "插件 " + call.pakagename + " 请求权限 " + permission +
+                                            "（当前状态 " + state + "）");
+            }
+            return HostReply(data);
+        }
+
+        if (call.service == "GET") {
+            const std::string op = call.op.empty() ? "music" : call.op;
+            HostReply allowed = require_permission(op == "userdata" ? "userdata" : "library_read");
+            if (!allowed.ok()) return allowed;
+            if (op == "music") {
+                const std::string action = call.params.get_string("action", "get");
+                if (action == "status") return call_host("GET /music/status");
+                if (action == "search") {
+                    json::Value body = json::Value::object();
+                    body.set("keyword", call.params.get_string("keyword"));
+                    body.set("type", call.params.get_string("type", "song"));
+                    body.set("page", call.params.get_int("page", 1));
+                    body.set("page_size", call.params.get_int("page_size", 20));
+                    return call_host("POST /music/search", body);
+                }
+                const std::string sha = call.params.get_string("sha");
+                if (sha.empty()) {
+                    return HostReply(Status(ErrorCode::InvalidMetadata,
+                                            "过渡实现：GET music 目前要求 sha（source+item_id 待接入）"));
+                }
+                auto info = call_host("GET /music/info?sha=" + sha);
+                if (!info.ok()) return info;
+                if (const json::Value* base = info.data.find("base")) return HostReply(*base);
+                return info;
+            }
+            if (op == "lyrics") {
+                const std::string sha = call.params.get_string("sha");
+                if (sha.empty()) return HostReply(Status(ErrorCode::InvalidMetadata, "缺少 sha"));
+                return call_host("GET /music/lyric?sha=" + sha);
+            }
+            if (op == "pics") {
+                const std::string sha = call.params.get_string("sha");
+                if (sha.empty()) return HostReply(Status(ErrorCode::InvalidMetadata, "缺少 sha"));
+                auto info = call_host("GET /music/info?sha=" + sha);
+                if (!info.ok()) return info;
+                json::Value out = json::Value::object();
+                out.set("url", info.data.is_object() ? info.data.get_string("pic") : std::string());
+                return HostReply(out);
+            }
+            return HostReply(Status(ErrorCode::UnsupportedInMode, "GET " + op + " 暂未提供（过渡实现）"));
+        }
+
+        if (call.service == "PUSH") {
+            const std::string type = call.params.get_string("type");
+            if (type == "log") {
+                const json::Value* payload = call.params.find("payload");
+                const std::string message =
+                    payload && payload->is_object() ? payload->get_string("message") : std::string();
+                RM_LOG_INFO("plugin:" + call.pakagename, message);
+                json::Value data = json::Value::object();
+                data.set("accepted", true);
+                return HostReply(data);
+            }
+            if (type == "player.command") {
+                HostReply allowed = require_permission("player");
+                if (!allowed.ok()) return allowed;
+                const json::Value* payload = call.params.find("payload");
+                const std::string command =
+                    payload && payload->is_object() ? payload->get_string("command") : std::string();
+                json::Value body = json::Value::object();
+                if (command == "play") return call_host("POST /music/resume", body);
+                if (command == "pause") return call_host("POST /music/pause", body);
+                if (command == "seek") {
+                    body.set("position_ms", payload->get_int("position_ms", 0));
+                    return call_host("POST /music/seek", body);
+                }
+                return HostReply(Status(ErrorCode::UnsupportedInMode, "player.command 不支持: " + command));
+            }
+            if (type == "library.changed") {
+                HostReply allowed = require_permission("library_write");
+                if (!allowed.ok()) return allowed;
+                json::Value data = json::Value::object();
+                data.set("accepted", true);
+                return HostReply(data);
+            }
+            if (type == "playlist.import" || type == "track.import" || type == "menu.items") {
+                return HostReply(Status(ErrorCode::UnsupportedInMode,
+                                        "PUSH " + type + " 暂未提供（过渡实现）"));
+            }
+            return HostReply(Status(ErrorCode::UnsupportedCapability, "未知 PUSH type: " + type));
+        }
+
+        if (call.service == "NOTICE") {
+            HostReply allowed = require_permission("notify");
+            if (!allowed.ok()) return allowed;
+            RM_LOG_INFO("plugins", "[" + call.pakagename + "] " + call.params.get_string("message"));
+            json::Value data = json::Value::object();
+            data.set("shown", true);
+            return HostReply(data);
+        }
+
+        if (call.service == "OPEN" || call.service == "UPLOAD" || call.service == "DOWNLOAD" ||
+            call.service == "UPDATE" || call.service == "RUN") {
+            const std::string permission = call.service == "OPEN"       ? "open_url"
+                                           : call.service == "UPLOAD"   ? "upload"
+                                           : call.service == "DOWNLOAD" ? "download"
+                                           : call.service == "UPDATE"   ? "update"
+                                                                        : "shell";
+            HostReply allowed = require_permission(permission);
+            if (!allowed.ok()) return allowed;
+            return HostReply(Status(ErrorCode::UnsupportedInMode,
+                                    call.service + " 在服务端模式下未装配（桌面壳尚未提供该服务）"));
+        }
+
+        return HostReply(Status(ErrorCode::UnsupportedCapability,
+                               "pluginapi 不支持的服务: " + call.service));
+    };
 }
 
 }  // namespace
@@ -808,9 +1039,8 @@ int main(int argc, char** argv) {
     if (options.demo) {
         plugins.add_source(std::make_shared<DemoSource>("demo"));
     }
-    // 声明式清单只读文件，很快，先加载；
-    // 外部插件的探活 / 拉起会等子进程，放到 server.start() 之后再加载（见下面注释）。
-    load_declarative_plugins(paths, plugins, settings_store);
+    // 插件清单只读文件，很快，先加载；探活 / 拉起子进程由 idle hook 在服务跑起来之后逐轮推进。
+    load_plugins(options, paths, plugins, settings_store);
 
     CoreEngine engine(paths, plugins);
 
@@ -960,6 +1190,68 @@ int main(int argc, char** argv) {
         // 面板文件、Cookie 备份都按这份清单定位，少一处就会「插件列表有、面板打不开」。
         dispatcher.set_plugin_dirs(plugin_search_dirs(options, paths));
     }
+    // ---- pluginapi 服务（pluginapi.md 8.1：宿主内独立线程 + 独立回环端口）----
+    PluginApi plugin_service;
+    if (options.pluginapi_enabled) {
+        PluginApi::Config api_config;
+        api_config.port = options.pluginapi_port;
+        api_config.host_version = version_string();
+        const Status api_started = plugin_service.start(api_config);
+        if (!api_started.ok()) {
+            RM_LOG_WARN("plugins", std::string("pluginapi 启动失败，插件将退回旧协议直连：") +
+                                       api_started.message);
+        } else {
+            plugin_api() = &plugin_service;
+            plugin_service.set_host_handler(
+                make_host_handler(dispatcher, plugins, settings_store, paths, plugin_service));
+            set_plugin_dispatch_hook([&plugin_service](const std::string& pakagename, std::string_view op,
+                                                       const json::Value& params, int timeout_ms) {
+                return plugin_service.dispatch(pakagename, op, params, timeout_ms);
+            });
+        }
+    }
+
+    // .rdp 导入（POST /music/plugins/import）：停旧进程 → 解包安装 → 重新注册 → 排队拉起
+    dispatcher.set_plugin_installer([&](const std::string& package_path, const std::string& password,
+                                        bool allow_downgrade) -> ApiResponse {
+        auto installed = rdp::install(package_path, paths.plugins(), password, allow_downgrade);
+        if (!installed.ok()) {
+            json::Value data = json::Value::object();
+            if (installed.status().code == ErrorCode::SignatureMismatch &&
+                installed.status().message.find("密钥") != std::string::npos) {
+                data.set("requires_password", true);
+            }
+            ApiResponse response = ApiResponse::from_status(installed.status());
+            response.data = data;
+            return response;
+        }
+        PluginManifest manifest = installed.value().manifest;
+        const std::string pkg = manifest.id;
+        // 旧版本若在运行：先让它自己退出，再换目录/重新注册
+        if (PluginApi* api = plugin_api(); api != nullptr) {
+            api->dispatch(pkg, "shutdown", json::Value::object(), 2000);
+            api->drop_session(pkg);
+            api->revoke_token(pkg);
+        }
+        plugins.remove_manifest(pkg);
+        register_plugin_entry(paths, plugins, settings_store, manifest, installed.value().dir);
+        settings_store.set_plugin_enabled(pkg, true);
+        settings_store.save();
+        rdp::write_registry(paths.plugins(), plugins.manifests());
+
+        json::Value data = json::Value::object();
+        data.set("pakagename", pkg);
+        data.set("name", manifest.name);
+        data.set("version", manifest.version);
+        data.set("enabled", plugins.is_enabled(pkg));
+        data.set("started", plugin_api() != nullptr && plugin_api()->has_session(pkg));
+        data.set("upgraded", installed.value().upgraded);
+        data.set("previous_version", installed.value().previous_version);
+        data.set("sec_mode", installed.value().sec_mode);
+        data.set("sec_verified", installed.value().verified);
+        return ApiResponse::success(data);
+    });
+
     // 检查更新：下载包与替换脚本都放在可执行文件同级的 updates/ 下
     // （Windows 的替换脚本要在本进程退出后覆盖安装目录，路径必须跟着程序走，而不是数据根）
     //
@@ -1018,7 +1310,13 @@ int main(int argc, char** argv) {
     downloads.on_done = [&downloads](const DownloadTask&) { downloads.save(); };
     downloads.on_failed = [&downloads](const DownloadTask&) { downloads.save(); };
     server.set_idle_hook(
-        [&downloads, &migrator, &updater, &server]() {
+        [&downloads, &migrator, &updater, &server, &plugin_service, &plugins]() {
+            plugin_service.drain();                    // 插件 → 宿主的 pluginapi 请求（主线程执行）
+            for (const auto& pkg : plugin_service.sweep_sessions(30000)) {
+                // 心跳断了：标记崩溃隔离（调用该插件返回 1013），等用户重启或下次启动重连
+                plugins.mark_crashed(pkg);
+                RM_LOG_WARN("plugins", "插件 30 秒未心跳，已标记为未响应：" + pkg);
+            }
             step_plugin_autostart();                   // 插件探活 / 拉起分步推进（每轮一个插件一步）
             if (downloads.step()) downloads.save();
             if (migrator.active()) migrator.step();   // 数据迁移分片推进（复制并保留旧数据）
@@ -1040,19 +1338,19 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // 端口已经绑好、界面可以用了，再探活 / 拉起外部插件。
-    // 插件是独立进程（Python），起不来时每个要等几秒；放在 start() 之前会让
-    // 「服务端就绪」被插件拖住，桌面壳和手机端会误判成启动失败。
-    // 这里仍是主线程、单线程模型不变，只是把顺序换成「先能服务，再补插件」。
-    load_remote_plugins(options, paths, plugins, settings_store);
-
     print_banner(options, paths, plugins, server.bound_address(), web_root, log_file);
     server.serve_forever(500);
     // 退出前收掉插件进程：它们是独立进程（Python / node），不主动关就会一直挂在后台
     // 占内存和端口。纯重启（数据迁移 / 手动重启）例外 —— 新实例会认领还在跑的插件。
     if (shutdown_requested.load() || install_exit_requested.load()) {
+        if (PluginApi* api = plugin_api(); api != nullptr) {
+            for (const auto& session : api->sessions()) {
+                api->dispatch(session.pakagename, "shutdown", json::Value::object(), 2000);
+            }
+        }
         shutdown_plugin_processes(1500);
     }
+    if (plugin_api() != nullptr) plugin_service.stop();
     // 收到重启请求时 sleep 一下，确保新进程已起 / 端口已被它接住
     if (restart_requested.load()) std::this_thread::sleep_for(std::chrono::milliseconds(800));
     std::printf("\n已停止（共处理 %zu 个请求）\n", server.served_requests());

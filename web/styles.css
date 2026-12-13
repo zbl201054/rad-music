@@ -15,8 +15,14 @@
   --shape-sm: 8px;
   --shape-md: 12px;
   --shape-lg: 16px;
+  --shape-lg-inc: 20px;
   --shape-xl: 28px;
+  --shape-xl-inc: 32px;
+  --shape-xxl: 48px;
   --shape-full: 999px;
+
+  /* 竖屏底部 dock（Liquid Glass）的磨砂强度：由设置项 dock_blur 写到 <html> 行内变量 */
+  --dock-blur: 24px;
 
   /* elevation (MD3) */
   --elev-1: 0 1px 2px rgba(0, 0, 0, .30), 0 1px 3px 1px rgba(0, 0, 0, .15);
@@ -1486,7 +1492,9 @@ textarea { resize: vertical; min-height: 96px; font-family: var(--mono); font-si
     flex-direction: row; align-items: stretch;
     gap: 0;
     padding: 4px;
-    border-radius: 20px;
+    /* 底部 tab bar 与播放栏必须同圆角：没有自定义外观时跟随「播放栏圆角」设置，
+       有自定义外观时跟随皮肤的 --r-bar；写死 20px 会在 640–900 宽度和 28px 播放栏对不上。 */
+    border-radius: var(--r-bar, var(--player-radius, 20px));
     background: var(--md-surface-container-high);
     box-shadow: var(--elev-3);
     overflow: visible;
@@ -1495,7 +1503,7 @@ textarea { resize: vertical; min-height: 96px; font-family: var(--mono); font-si
   }
   /* 自定义外观下跟着播放栏一起走（同色同圆角），但不要桌面那圈外边距 */
   html[data-appearance="on"] .sidebar {
-    border-radius: var(--r-bar, 20px);
+    border-radius: var(--r-bar, var(--player-radius, 20px));
     background: var(--c-bar, var(--md-surface-container-high));
     border: 1px solid color-mix(in srgb, var(--md-on-surface) 8%, transparent);
   }
@@ -1561,6 +1569,7 @@ textarea { resize: vertical; min-height: 96px; font-family: var(--mono); font-si
     left: 12px; right: 12px;
     bottom: calc(var(--safe-bottom) + 10px + var(--tabbar-h) + 14px);
     padding: 0 12px; gap: 8px; height: 80px;
+    border-radius: var(--r-bar, var(--player-radius, 20px));
   }
   /* 底部两块悬浮卡之间的缝会漏出滚动内容（看起来像两者叠在一起），
      铺一层底色把它盖住；层级低于播放栏(40)和 tab bar(60) */
@@ -2353,7 +2362,7 @@ html[data-theme="custom"] { --seed: #9a7bff; --seed-2: #6a5bff; --seed-3: #c9a6f
   .sidebar {
     left: 8px; right: 8px;
     bottom: calc(8px + var(--safe-b));
-    border-radius: var(--r-bar, 20px);
+    border-radius: var(--r-bar, var(--player-radius, 20px));
   }
 
   /* ---------- 曲库二级标签（手机更紧凑） ---------- */
@@ -2370,7 +2379,7 @@ html[data-theme="custom"] { --seed: #9a7bff; --seed-2: #6a5bff; --seed-3: #c9a6f
     height: var(--bar-height);
     padding: 0 8px 0 10px;
     gap: 8px;
-    border-radius: var(--r-bar, 20px);
+    border-radius: var(--r-bar, var(--player-radius, 20px));
   }
   body::after { height: calc(var(--safe-b) + 8px + var(--tabbar-h) + 14px); }
   .pb-cover { width: 44px; height: 44px; border-radius: 10px; }
@@ -2384,7 +2393,9 @@ html[data-theme="custom"] { --seed: #9a7bff; --seed-2: #6a5bff; --seed-3: #c9a6f
   .pb-progress {
     display: block;
     position: absolute;
-    left: 24px; right: 24px; top: 5px;
+    left: max(24px, calc(var(--r-bar, var(--player-radius, 20px)) * 0.8));
+    right: max(24px, calc(var(--r-bar, var(--player-radius, 20px)) * 0.8));
+    top: 5px;
     height: 3px;
     min-width: 0;
     pointer-events: none;
@@ -2422,7 +2433,7 @@ html[data-theme="custom"] { --seed: #9a7bff; --seed-2: #6a5bff; --seed-3: #c9a6f
   html[data-bgimg="1"][data-appearance="on"] .player-bar {
     left: 8px;
     right: 8px;
-    border-radius: var(--r-bar, 20px);
+    border-radius: var(--r-bar, var(--player-radius, 20px));
   }
 
   /* ---------- 曲目行：砍掉序号 / 时长 / 音源标签 ---------- */
@@ -2616,7 +2627,7 @@ html[data-theme="custom"] { --seed: #9a7bff; --seed-2: #6a5bff; --seed-3: #c9a6f
 @media (max-width: 900px) {
   html[data-appearance="on"] .sidebar {
     margin: 0;
-    border-radius: var(--r-bar, 20px);
+    border-radius: var(--r-bar, var(--player-radius, 20px));
     background: var(--c-bar, var(--md-surface-container-high));
   }
 }
@@ -3188,3 +3199,386 @@ html[data-theme="custom"] { --seed: #9a7bff; --seed-2: #6a5bff; --seed-3: #c9a6f
 @media (max-width: 900px) {
   .convert-frame { min-height: 520px; }
 }
+
+/* ============================================================
+   v0.19 · MD3 重构（设置 / 插件页）+ 竖屏 Liquid Glass dock
+   参考知识库：01-Foundations/shape-system.md（十档圆角）、
+   02-Components/lists.md（56/72/88dp、16/24dp 内边距）、
+   02-Components/dialogs.md（28dp 圆角、24dp 内边距）、
+   07-Development-Rules/android-ui-rules.md（语义色 / 字阶 / 4dp 间距）
+   ============================================================ */
+
+/* ---------------- 设置页：分段列表式的卡片与行 ---------------- */
+.set-card {
+  background: var(--md-surface-container-low);
+  border-radius: var(--shape-lg);
+  padding: 20px 20px 12px;
+}
+.set-card > h4 {
+  font-size: 16px; line-height: 24px; font-weight: 500;
+  letter-spacing: .15px;
+  margin-bottom: 2px;
+}
+.set-card > .hint {
+  margin-bottom: 8px;
+  font-size: 12.5px; line-height: 18px;
+  color: var(--md-on-surface-variant);
+}
+/* MD3 expressive 列表：不再用贯穿分隔线，改成圆角分段 + 状态层 */
+.field {
+  border-bottom: none;
+  border-radius: var(--shape-md);
+  min-height: 56px;
+  padding: 10px 12px;
+  margin: 0 -12px;
+  transition: background-color var(--motion-fast);
+}
+.field:first-of-type { margin-top: 2px; }
+.field:hover { background: var(--overlay); }
+.field-info strong {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  font-size: 14px; line-height: 20px; font-weight: 500;
+  letter-spacing: .1px;
+}
+.field-info span {
+  font-size: 12.5px; line-height: 18px;
+  color: var(--md-on-surface-variant);
+}
+.field-grid { padding: 4px 0 6px; }
+
+/* 设置页左栏：药丸导航（MD3 navigation drawer 项）。只作用于桌面，
+   竖屏是「分类主页 → 子页」，那套规则在下面 900 断点里 */
+@media (min-width: 901px) {
+  /* 导入页复用 .settings-layout 的骨架，但它是左右等宽两栏，不能被这里的 216px 侧栏规则盖掉 */
+  .settings-layout:not(.import-layout) { grid-template-columns: 216px minmax(0, 1fr); gap: 28px; }
+  .settings-tabs { gap: 4px; }
+  .settings-tab {
+    height: 52px; padding: 0 18px;
+    border-radius: var(--shape-full);
+    font-size: 14px; font-weight: 500;
+    letter-spacing: .1px;
+  }
+  .settings-tab.active {
+    background: var(--md-secondary-container);
+    color: var(--md-on-secondary-container);
+  }
+}
+
+/* ---------------- 竖屏 dock：MIUIX / HyperOS 磨砂玻璃 ---------------- */
+/* 参考 miuix 的 glass 控件：奶白薄雾 + 强扩散 + 细颗粒，不做斜向高光渐变
+   —— 之前那版有彩色径向高光和 20% 白描边，看起来像刷了漆的塑料。 */
+@media (max-width: 900px) {
+  .sidebar,
+  html[data-appearance="on"] .sidebar {
+    --dock-r: var(--r-bar, var(--player-radius, 20px));
+    border-radius: var(--dock-r);
+    /* 一层极淡的顶光（只压 40% 高度）+ 半透明底色，剩下交给 backdrop-filter */
+    background:
+      linear-gradient(180deg,
+        color-mix(in srgb, #ffffff 6%, transparent) 0%,
+        transparent 44%),
+      color-mix(in srgb, var(--md-surface) 52%, transparent);
+    border: 1px solid color-mix(in srgb, var(--md-on-surface) 9%, transparent);
+    box-shadow:
+      0 10px 30px rgba(0, 0, 0, .22),
+      0 1px 2px rgba(0, 0, 0, .14),
+      inset 0 .5px 0 color-mix(in srgb, #ffffff 14%, transparent);
+    -webkit-backdrop-filter: blur(var(--dock-blur, 24px)) saturate(1.3) brightness(1.03);
+    backdrop-filter: blur(var(--dock-blur, 24px)) saturate(1.3) brightness(1.03);
+    isolation: isolate;
+  }
+  /* 自定义外观开启时用皮肤的播放栏颜色当底，但压得更透，让磨砂透出壁纸 */
+  html[data-appearance="on"] .sidebar {
+    background:
+      linear-gradient(180deg,
+        color-mix(in srgb, #ffffff 6%, transparent) 0%,
+        transparent 44%),
+      color-mix(in srgb, var(--c-bar, var(--md-surface)) 50%, transparent);
+  }
+  /* 浅色主题：奶白玻璃（HyperOS 浅色控制中心的观感） */
+  html[data-scheme="light"] .sidebar,
+  html[data-scheme="light"][data-appearance="on"] .sidebar {
+    background:
+      linear-gradient(180deg, rgba(255, 255, 255, .78), rgba(255, 255, 255, .58)),
+      color-mix(in srgb, var(--c-bar, #ffffff) 36%, transparent);
+    border-color: color-mix(in srgb, var(--md-on-surface) 7%, transparent);
+    box-shadow:
+      0 10px 30px rgba(24, 18, 40, .16),
+      0 1px 2px rgba(24, 18, 40, .10),
+      inset 0 .5px 0 rgba(255, 255, 255, .95);
+  }
+  /* 细颗粒：磨砂玻璃的「雾面」，没有这层永远像块半透明塑料板 */
+  .sidebar::before {
+    content: '';
+    position: absolute; inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    background-image: url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnIHdpZHRoPScxNjAnIGhlaWdodD0nMTYwJz48ZmlsdGVyIGlkPSduJz48ZmVUdXJidWxlbmNlIHR5cGU9J2ZyYWN0YWxOb2lzZScgYmFzZUZyZXF1ZW5jeT0nMC44NScgbnVtT2N0YXZlcz0nMycgc3RpdGNoVGlsZXM9J3N0aXRjaCcvPjxmZUNvbG9yTWF0cml4IHR5cGU9J3NhdHVyYXRlJyB2YWx1ZXM9JzAnLz48L2ZpbHRlcj48cmVjdCB3aWR0aD0nMTYwJyBoZWlnaHQ9JzE2MCcgZmlsdGVyPSd1cmwoI24pJyBvcGFjaXR5PScwLjQyJy8+PC9zdmc+");
+    background-size: 160px 160px;
+    opacity: .5;
+    mix-blend-mode: soft-light;
+  }
+
+  /* 内部选中框必须和外壳同圆心：外圆角 - (padding 4 + border 1)，
+     上限取一半高度（48/2 = 24），否则 r-bar 拉到 28/32 时选中块仍是死值、对不齐 */
+  .nav { position: relative; z-index: 1; }
+  .nav-item {
+    height: calc(var(--tabbar-h) - 8px);
+    border-radius: clamp(0px, calc(var(--dock-r) - 5px), 24px);
+    font-size: 11.5px;
+    transition: background-color var(--motion-fast), color var(--motion-fast),
+                transform 160ms cubic-bezier(.2, 0, 0, 1);
+  }
+  .nav-item:active { transform: scale(.94); }
+  .nav-item.active,
+  .nav-item.active:hover {
+    background: color-mix(in srgb, var(--md-on-surface) 11%, transparent);
+    color: var(--md-primary);
+    box-shadow: inset 0 .5px 0 color-mix(in srgb, #ffffff 18%, transparent);
+  }
+  html[data-scheme="light"] .nav-item.active,
+  html[data-scheme="light"] .nav-item.active:hover {
+    background: color-mix(in srgb, var(--md-primary) 12%, transparent);
+    box-shadow: none;
+  }
+
+  /* 底部遮罩只留两块实色：dock 下方那条安全区 + 播放栏与 dock 之间的 14px 缝。
+     dock 本体后面保持透明，磨砂才能吃到背后的内容 / 壁纸（否则玻璃永远是糊的） */
+  body::after {
+    -webkit-mask-image: linear-gradient(to top,
+      #000 0 calc(var(--safe-bottom) + 10px),
+      transparent calc(var(--safe-bottom) + 10px),
+      transparent calc(var(--safe-bottom) + 10px + var(--tabbar-h)),
+      #000 calc(var(--safe-bottom) + 10px + var(--tabbar-h)));
+    mask-image: linear-gradient(to top,
+      #000 0 calc(var(--safe-bottom) + 10px),
+      transparent calc(var(--safe-bottom) + 10px),
+      transparent calc(var(--safe-bottom) + 10px + var(--tabbar-h)),
+      #000 calc(var(--safe-bottom) + 10px + var(--tabbar-h)));
+  }
+
+  /* ---------- 竖屏设置主页：72dp 两行列表项 ---------- */
+  .settings-tabs { padding: 0 0 16px; gap: 2px; }
+  .set-group-label {
+    padding: 18px 18px 8px;
+    font-size: 12px; font-weight: 600; letter-spacing: .6px;
+    color: var(--md-primary);
+  }
+  .settings-tab {
+    min-height: 72px;
+    padding: 12px 14px; gap: 16px;
+    margin: 0 4px;
+    border-bottom: none;
+    border-radius: var(--shape-md);
+  }
+  .settings-tab:hover { background: var(--overlay); }
+  .settings-tab .set-tab-ico {
+    width: 40px; height: 40px;
+    border-radius: var(--shape-md);
+    background: var(--md-secondary-container);
+    color: var(--md-on-secondary-container);
+  }
+  .settings-tab .set-tab-name { font-size: 15px; font-weight: 500; letter-spacing: .1px; }
+  .settings-tab .set-tab-desc { font-size: 12px; line-height: 16px; }
+  .settings-layout[data-mobile-detail="0"] .settings-tab.active {
+    background: none; color: var(--md-on-surface-variant);
+  }
+
+  /* 子页顶部返回条：MD3 top app bar 的写法（56dp 高、标题 title-large） */
+  .settings-layout[data-mobile-detail="1"] .settings-mobile-head {
+    padding: 2px 2px 10px;
+    margin-bottom: 12px;
+    border-bottom: none;
+  }
+  .settings-mobile-head .icon-btn { width: 48px; height: 48px; }
+  .sm-head-text .eyebrow { font-size: 11px; letter-spacing: .5px; color: var(--md-primary); }
+  .sm-head-text strong { font-size: 22px; line-height: 28px; font-weight: 500; }
+}
+
+@supports not ((backdrop-filter: blur(4px)) or (-webkit-backdrop-filter: blur(4px))) {
+  @media (max-width: 900px) {
+    .sidebar,
+    html[data-appearance="on"] .sidebar {
+      background: var(--md-surface-container-high);
+    }
+  }
+}
+
+/* ---------------- 插件页：MD3 列表 + 详情 ---------------- */
+.md-chip {
+  display: inline-flex; align-items: center; gap: 4px;
+  height: 20px; padding: 0 8px;
+  border-radius: var(--shape-sm);
+  background: var(--md-surface-container-highest);
+  color: var(--md-on-surface-variant);
+  font-size: 11px; font-weight: 500; letter-spacing: .2px;
+  white-space: nowrap;
+}
+.md-chip.primary { background: var(--md-primary-container); color: var(--md-on-primary-container); }
+.md-chip.warn { background: color-mix(in srgb, #ffb95c 22%, transparent); color: #ffcf8a; }
+.md-chip.danger { background: var(--md-error-container); color: var(--md-on-error-container); }
+html[data-scheme="light"] .md-chip.warn { background: color-mix(in srgb, #8a5300 16%, transparent); color: #7a4a00; }
+
+/* 待授权提示条（assist 卡片） */
+.assist-card {
+  display: flex; align-items: flex-start; gap: 14px;
+  padding: 16px;
+  border-radius: var(--shape-lg);
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+}
+.assist-card .assist-ico { flex: none; width: 24px; height: 24px; margin-top: 2px; }
+.assist-card strong { display: block; font-size: 14px; font-weight: 500; margin-bottom: 2px; }
+.assist-card p { font-size: 12.5px; line-height: 18px; opacity: .86; }
+.assist-card .btn { margin-top: 10px; }
+
+.plugin-list { display: flex; flex-direction: column; gap: 2px; margin: 4px -8px 0; }
+.plugin-row {
+  display: flex; align-items: center; gap: 16px;
+  width: 100%; min-height: 72px;
+  padding: 12px;
+  border-radius: var(--shape-md);
+  text-align: left; color: inherit;
+  cursor: pointer;
+  transition: background-color var(--motion-fast);
+}
+.plugin-row:hover { background: var(--overlay); }
+.plugin-row:active { background: var(--overlay-2); }
+.plugin-row:focus-visible { outline: 2px solid var(--md-primary); outline-offset: -2px; }
+.plugin-avatar {
+  position: relative; flex: none;
+  width: 40px; height: 40px;
+  border-radius: var(--shape-full);
+  display: grid; place-items: center;
+  overflow: hidden;
+  background: var(--md-secondary-container);
+  color: var(--md-on-secondary-container);
+}
+.plugin-avatar.lg { width: 56px; height: 56px; border-radius: var(--shape-lg); }
+.plugin-avatar img {
+  position: absolute; inset: 0;
+  width: 100%; height: 100%; object-fit: cover;
+  opacity: 0; transition: opacity var(--motion-fast);
+}
+.plugin-avatar img.loaded { opacity: 1; }
+.plugin-body { flex: 1 1 auto; min-width: 0; }
+.plugin-title {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  font-size: 14px; line-height: 20px; font-weight: 500;
+}
+.plugin-sub {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2;
+  overflow: hidden;
+  margin-top: 2px;
+  font-size: 12.5px; line-height: 17px;
+  color: var(--md-on-surface-variant);
+  overflow-wrap: anywhere;
+}
+.plugin-trail { display: flex; align-items: center; gap: 6px; flex: none; }
+.plugin-trail .switch { margin-right: 2px; }
+
+/* 插件详情头部 */
+.pd-head {
+  display: flex; align-items: center; gap: 14px;
+  padding: 4px 2px 16px;
+}
+.pd-head .pd-back { flex: none; width: 44px; height: 44px; margin-left: -8px; }
+.pd-title { flex: 1 1 auto; min-width: 0; }
+.pd-title strong { display: block; font-size: 20px; line-height: 26px; font-weight: 500; letter-spacing: .1px; }
+.pd-title span {
+  display: block; margin-top: 2px;
+  font-size: 12.5px; line-height: 17px;
+  color: var(--md-on-surface-variant);
+  overflow-wrap: anywhere;
+}
+
+/* 权限行 */
+.perm-row {
+  display: flex; align-items: center; gap: 14px;
+  padding: 10px 12px;
+  margin: 0 -12px;
+  border-radius: var(--shape-md);
+}
+.perm-row:hover { background: var(--overlay); }
+.perm-icon {
+  flex: none; width: 40px; height: 40px;
+  border-radius: var(--shape-full);
+  display: grid; place-items: center;
+  background: var(--md-surface-container-highest);
+  color: var(--md-on-surface-variant);
+}
+.perm-icon.granted { background: var(--md-primary-container); color: var(--md-on-primary-container); }
+.perm-icon.denied { background: var(--md-error-container); color: var(--md-on-error-container); }
+.perm-text { flex: 1 1 auto; min-width: 0; }
+.perm-text strong { display: block; font-size: 14px; line-height: 20px; font-weight: 500; }
+.perm-text > span {
+  display: block; margin-top: 1px;
+  font-size: 12px; line-height: 16px;
+  color: var(--md-on-surface-variant);
+}
+/* 全局 select 是 width:100%（MD3 filled 文本域），放进横向行里会挤掉左侧说明，
+   这里必须显式收成内容宽度 */
+.perm-row select { flex: 0 0 auto; width: auto; min-width: 168px; max-width: 46%; }
+
+/* 权限授权弹窗（MD3 basic dialog：28dp 圆角、24dp 内边距、8dp 按钮间距） */
+.perm-prompt { display: flex; flex-direction: column; gap: 4px; }
+.perm-prompt-head {
+  display: flex; gap: 14px; align-items: flex-start;
+  margin-bottom: 8px;
+}
+.perm-prompt-head .perm-icon { margin-top: 0; }
+.perm-prompt-head strong { display: block; font-size: 15px; line-height: 22px; color: var(--md-on-surface); font-weight: 500; }
+.perm-prompt-head p { margin-top: 3px; font-size: 12.5px; line-height: 18px; }
+.perm-prompt-row {
+  display: flex; align-items: center; gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--shape-md);
+  background: var(--md-surface-container);
+}
+.perm-prompt-row + .perm-prompt-row { margin-top: 4px; }
+.perm-prompt-row .perm-icon { width: 32px; height: 32px; }
+.perm-prompt-row strong { display: block; font-size: 13.5px; font-weight: 500; color: var(--md-on-surface); }
+.perm-prompt-row > div > span { display: block; margin-top: 1px; font-size: 11.5px; color: var(--md-on-surface-variant); }
+.perm-prompt-foot-note { margin: 10px 0 0; font-size: 11.5px; line-height: 16px; color: var(--md-on-surface-variant); }
+
+/* 插件详情页的纵向容器（不想让 .settings-panel 的 gap 影响 pd-head 与内容的关系） */
+.settings-panel-body { display: flex; flex-direction: column; gap: 16px; }
+
+/* 折叠区（高级：手动注册声明式插件） */
+.md-details {
+  background: var(--md-surface-container-low);
+  border-radius: var(--shape-lg);
+  padding: 4px 8px;
+}
+.md-details > summary {
+  display: flex; align-items: center; gap: 10px;
+  min-height: 52px; padding: 0 12px;
+  border-radius: var(--shape-md);
+  color: var(--md-on-surface-variant);
+  font-size: 14px; font-weight: 500;
+  cursor: pointer;
+  list-style: none;
+}
+.md-details > summary::-webkit-details-marker { display: none; }
+.md-details > summary:hover { background: var(--overlay); }
+.md-details[open] > summary { color: var(--md-on-surface); }
+.md-details-body { padding: 4px 12px 16px; }
+.md-details-body textarea { width: 100%; }
+
+/* 播放栏与 dock 之间的缝：dock 改成玻璃后，遮罩只留这一条（见上方 mask） */
+@media (max-width: 900px) {
+  .settings-layout[data-mobile-detail="1"] .settings-panel { padding-bottom: 8px; }
+}
+
+/* 插件详情在竖屏用自己的头图（头像 + 名称 + 开关），设置子页那条返回栏就不重复了 */
+@media (max-width: 900px) {
+  .settings-layout[data-plugin-detail="1"] .settings-mobile-head { display: none; }
+  .settings-layout[data-plugin-detail="1"] .settings-panel > .pd-head { padding-top: 2px; }
+  .pd-head { flex-wrap: wrap; }
+  .pd-head .pd-title { flex: 1 1 140px; }
+  .pd-head .switch { margin-left: auto; }
+}
+
+/* 横向 row 里的按钮不许被长文案挤扁（导入页窄栏里曾把「选择文件」压成一字一行） */
+.row > .btn,
+.row > .icon-btn { flex: 0 0 auto; }

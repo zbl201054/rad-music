@@ -17,10 +17,12 @@ import android.media.AudioManager;
 import android.media.MediaMetadata;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
 
@@ -85,6 +87,17 @@ public class PlaybackService extends Service {
 
     private Bitmap artwork;
     private volatile String loadingCover = "";
+
+    /**
+     * 播放期间的 CPU / Wi-Fi 锁。
+     *
+     * 音频解码在 WebView 里，前台服务只能保证「进程不被回收」，管不住设备熄屏后的
+     * 省电策略：CPU 进 suspend 会让解码线程断断续续（卡顿），Wi-Fi 进 power save /
+     * 断连会让在线音源的分段请求超时（表现为唱到一半突然断流，下一首也起不来）。
+     * 只在实际播放时持有，暂停 / 停止立刻释放。
+     */
+    private PowerManager.WakeLock wakeLock;
+    private WifiManager.WifiLock wifiLock;
     // 主线程读、封面线程写：必须用并发容器，普通 HashMap 在多线程下会损坏
     private final Map<String, Bitmap> artworkCache = new java.util.concurrent.ConcurrentHashMap<>();
     /** 上次下载失败的封面 URL → 失败时间。失败后短时间内别再重试，避免每 700ms 一个下载线程。 */
@@ -225,6 +238,7 @@ public class PlaybackService extends Service {
 
     @Override
     public void onDestroy() {
+        releaseRuntimeLocks();
         try {
             unregisterReceiver(noisyReceiver);
         } catch (Throwable ignored) {
@@ -419,7 +433,57 @@ public class PlaybackService extends Service {
                 .setBufferedPosition(Math.max(0, positionMs));
         session.setPlaybackState(playback.build());
 
+        syncRuntimeLocks();
         updateNotification();
+    }
+
+    /**
+     * 按当前状态持有 / 释放 CPU 与 Wi-Fi 锁。
+     * 熄屏后如果不持有 PARTIAL_WAKE_LOCK，WebView 的解码线程会被省电策略挂起，
+     * 声音就会一顿一顿；Wi-Fi 同理，在线音源会在分段请求处超时断流。
+     */
+    private void syncRuntimeLocks() {
+        final boolean needed = playing && hasTrack && !stopped;
+        if (needed) {
+            try {
+                if (wakeLock == null) {
+                    PowerManager power = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                    if (power != null) {
+                        wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RadMusic:playback");
+                        wakeLock.setReferenceCounted(false);
+                    }
+                }
+                if (wakeLock != null && !wakeLock.isHeld()) {
+                    wakeLock.acquire();
+                }
+                if (wifiLock == null) {
+                    WifiManager wifi = (WifiManager) getApplicationContext()
+                            .getSystemService(Context.WIFI_SERVICE);
+                    if (wifi != null) {
+                        wifiLock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "RadMusic:stream");
+                        wifiLock.setReferenceCounted(false);
+                    }
+                }
+                if (wifiLock != null && !wifiLock.isHeld()) wifiLock.acquire();
+            } catch (Throwable t) {
+                Log.w(TAG, "获取播放锁失败", t);
+            }
+        } else {
+            releaseRuntimeLocks();
+        }
+    }
+
+    private void releaseRuntimeLocks() {
+        try {
+            if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        } catch (Throwable ignored) {
+            // 已经释放
+        }
+        try {
+            if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+        } catch (Throwable ignored) {
+            // 已经释放
+        }
     }
 
 
@@ -555,6 +619,7 @@ public class PlaybackService extends Service {
     }
 
     private void stopMedia() {
+        releaseRuntimeLocks();
         if (session != null) {
             session.setPlaybackState(new PlaybackState.Builder()
                     .setState(PlaybackState.STATE_STOPPED, 0, 0f)

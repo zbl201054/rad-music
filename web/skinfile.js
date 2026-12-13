@@ -11,6 +11,9 @@
 // 浏览器没有内置 zip 读写，这里手写最小实现：
 //   * 写：只用 store（不压缩）。壁纸本身是 jpg/png，已有压缩，再 deflate 意义不大。
 //   * 读：支持 store 与 deflate（别人用系统/第三方工具重新打包也能读），deflate 走 DecompressionStream。
+// 触发下载（安卓走原生桥落进系统「下载」，桌面走 Blob + <a download>）
+import { saveBytes } from './api.js';
+
 // 不引第三方库，保持前端零依赖。
 
 const LOCAL_SIG = 0x04034b50;
@@ -617,17 +620,23 @@ export async function parseSkinFile(bytes, {password = ''} = {}) {
   return {meta, imageDataUrl, mediaBytes, mediaMime, coverDataUrl, signatureOk, encrypted: false, needPassword: false, author};
 }
 
-// 触发浏览器下载（webview 里会走默认下载行为）
-export function downloadBytes(bytes, filename) {
-  const blob = new Blob([bytes], {type: 'application/octet-stream'});
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 2000);
+// 触发浏览器下载（webview 里会走默认下载行为；安卓改走壳的原生保存）
+export async function downloadBytes(bytes, filename) {
+  try {
+    return await saveBytes(bytes, filename, 'application/octet-stream');
+  } catch (error) {
+    // 极老的内核没有 FileReader / MediaStore 桥：最后再退回一次 Blob 下载
+    const blob = new Blob([bytes], {type: 'application/octet-stream'});
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    return {native: false, filename};
+  }
 }
 
 export function safeFileName(name) {

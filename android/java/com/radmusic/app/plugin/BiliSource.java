@@ -431,6 +431,7 @@ final class BiliSource implements Source {
             case "login_cookie": return loginCookie(params);
             case "login_qr_start": return loginQrStart();
             case "login_qr_check": return loginQrCheck(params);
+            case "export_cookie": return exportCookie();
             case "logout": return logout();
             case "settings": return settings();
             case "get_playlist": return getPlaylist(params);
@@ -1059,8 +1060,48 @@ final class BiliSource implements Source {
         return out;
     }
 
-    private JSONObject logout() throws JSONException {
-        saveCookie("");
+    /** 导出当前生效的 Cookie 明文（备份 / 迁移到其它设备） */
+    private JSONObject exportCookie() throws JSONException {
+        String text = cookie() == null ? "" : cookie().trim();
+        JSONArray names = new JSONArray();
+        for (String chunk : text.replace('\n', ';').split(";")) {
+            int eq = chunk.indexOf('=');
+            if (eq <= 0) continue;
+            String name = chunk.substring(0, eq).trim();
+            boolean seen = false;
+            for (int i = 0; i < names.length(); i++) {
+                if (name.equals(names.optString(i))) { seen = true; break; }
+            }
+            if (!name.isEmpty() && !seen) names.put(name);
+        }
+        JSONObject login;
+        try {
+            login = accountState();
+        } catch (Throwable t) {
+            login = new JSONObject();
+        }
+        JSONObject out = new JSONObject();
+        out.put("platform", "bilibili");
+        out.put("cookie", text);
+        out.put("cookie_present", !text.isEmpty());
+        out.put("cookie_names", names);
+        out.put("cookie_count", names.length());
+        out.put("cookie_masked", maskCookie(text));
+        out.put("cookie_source", cookieFile != null && cookieFile.isFile() ? "cookie.txt" : "运行时内存");
+        out.put("cookie_file", cookieFile == null ? "" : cookieFile.getAbsolutePath());
+        out.put("logged_in", login.optBoolean("logged_in", false));
+        out.put("nickname", login.optString("uname", ""));
+        out.put("user_id", login.optString("mid", ""));
+        String stamp = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.ROOT)
+                .format(new java.util.Date());
+        out.put("exported_at", stamp);
+        out.put("filename", "bilibili-cookie-"
+                + new java.text.SimpleDateFormat("yyyyMMdd-HHmm", java.util.Locale.ROOT)
+                .format(new java.util.Date()) + ".txt");
+        return out;
+    }
+
+    private JSONObject logout() throws JSONException {        saveCookie("");
         mixinKey = "";
         buvid = "";
         qrKey = "";

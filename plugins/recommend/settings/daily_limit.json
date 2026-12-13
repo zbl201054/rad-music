@@ -1,0 +1,8 @@
+{
+  "key": "daily_limit",
+  "label": "每日推荐条数",
+  "type": "int",
+  "default": 30,
+  "min": 10,
+  "max": 60
+}

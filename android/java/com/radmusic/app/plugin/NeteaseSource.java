@@ -30,6 +30,8 @@ final class NeteaseSource implements Source {
     private final java.io.File cookieFile;
     private String cookie = "";
     private boolean cookieLoaded = false;
+    /** 扫码登录轮询用的 unikey（不传 key 时用它） */
+    private String qrKey = "";
 
     NeteaseSource(int port, java.io.File cookieFile) {
         this.port = port;
@@ -135,10 +137,11 @@ final class NeteaseSource implements Source {
             case "get_artist": return getArtist(params);
             case "search_mv": return searchMv(params);
             case "get_mv": return getMv(params);
-            case "login_qr_start":
-            case "login_qr_check":
+            case "login_qr_start": return loginQrStart();
+            case "login_qr_check": return loginQrCheck(params);
+            case "export_cookie": return exportCookie();
             case "login_phone":
-                throw new PluginError(1012, "Android 版插件未实现扫码 / 手机号登录，请在设置里粘贴 Cookie 登录");
+                throw new PluginError(1012, "Android 版暂不支持手机号登录，请扫码或粘贴 Cookie");
             default: throw new PluginError(1012, "该插件不支持 " + op);
         }
         } catch (PluginError e) {
@@ -590,6 +593,158 @@ final class NeteaseSource implements Source {
         return "MUSIC_U=" + value.substring(0, Math.min(6, value.length())) + "…";
     }
 
+    /** 扫码登录：生成 unikey + 登录页地址（二维码由前端本地绘制） */
+    private JSONObject loginQrStart() throws JSONException, PluginError {
+        JSONObject payload;
+        try {
+            Map<String, String> form = new HashMap<>();
+            form.put("type", "1");
+            String body = Http.postForm(API + "/api/login/qrcode/unikey", form, headers());
+            payload = new JSONObject(body);
+        } catch (Http.HttpError e) {
+            throw new PluginError(1011, "生成登录二维码失败：HTTP " + e.code);
+        } catch (Exception e) {
+            throw new PluginError(1011, "生成登录二维码失败：" + e.getMessage());
+        }
+        String key = payload.optString("unikey", "").trim();
+        if (key.isEmpty()) throw new PluginError(1011, "网易云未返回二维码 key，请稍后重试");
+        qrKey = key;
+        JSONObject out = new JSONObject();
+        out.put("platform", "netease");
+        out.put("key", key);
+        // 前端统一读 url；qr_url 保留给内嵌登录页使用
+        out.put("url", "https://music.163.com/login?codekey=" + BiliSource.encode(key));
+        out.put("qr_url", "https://music.163.com/login?codekey=" + BiliSource.encode(key));
+        out.put("status", "waiting");
+        out.put("hint", "打开网易云音乐 App 扫码，并在手机上确认登录");
+        out.put("expires_in", 300);
+        return out;
+    }
+
+    /** 轮询扫码状态：800 过期 / 801 待扫码 / 802 待确认 / 803 成功 */
+    private JSONObject loginQrCheck(JSONObject params) throws JSONException, PluginError {
+        String key = params.optString("key", qrKey).trim();
+        if (key.isEmpty()) throw new PluginError(1007, "缺少二维码 key，请重新生成二维码");
+        Http.Raw raw;
+        try {
+            raw = Http.getRaw(API + "/api/login/qrcode/client/login?key="
+                    + BiliSource.encode(key) + "&type=1", headers());
+        } catch (IOException e) {
+            throw new PluginError(1011, "查询扫码状态失败：" + e.getMessage());
+        }
+        JSONObject payload = new JSONObject();
+        if (raw.body != null && !raw.body.trim().isEmpty()) {
+            try {
+                payload = new JSONObject(raw.body);
+            } catch (JSONException e) {
+                throw new PluginError(1011, "扫码状态返回的不是合法 JSON");
+            }
+        }
+        int code = payload.optInt("code", -1);
+
+        JSONObject out = new JSONObject();
+        out.put("platform", "netease");
+        out.put("key", key);
+        out.put("code", code);
+        if (code == 800) {
+            qrKey = "";
+            out.put("status", "expired");
+            out.put("hint", "二维码已过期，请刷新");
+            return out;
+        }
+        if (code == 801) {
+            out.put("status", "waiting");
+            out.put("hint", "等待手机网易云扫码");
+            return out;
+        }
+        if (code == 802) {
+            out.put("status", "scanned");
+            out.put("hint", "已扫码，请在手机上确认登录");
+            return out;
+        }
+
+        // 803 = 成功；部分版本把登录凭据只放在 Set-Cookie 里
+        String cookies = cookiesFromHeaders(raw.headers);
+        if (code != 803 && !cookies.contains("MUSIC_U=")) {
+            throw new PluginError(1011, "未知扫码状态 " + code);
+        }
+        if (!cookies.contains("MUSIC_U=")) {
+            throw new PluginError(1011, "扫码成功但没拿到登录 Cookie，请改用粘贴 Cookie 登录");
+        }
+        saveCookie(cookies);
+        qrKey = "";
+        JSONObject login = checkLogin();
+        out.put("status", "success");
+        out.put("login", login);
+        out.put("logged_in", login.optBoolean("logged_in", false));
+        out.put("hint", login.optBoolean("logged_in", false)
+                ? "登录成功" : "Cookie 已保存，但账号校验未通过（可能被风控，稍后再试）");
+        Http.log("网易云扫码登录成功：" + login.optString("nickname", ""));
+        return out;
+    }
+
+    /** 从 Set-Cookie 里拼出整行 Cookie（只取 name=value，丢掉 Path/HttpOnly 等属性） */
+    private static String cookiesFromHeaders(Map<String, java.util.List<String>> headers) {
+        if (headers == null) return "";
+        java.util.LinkedHashMap<String, String> jar = new java.util.LinkedHashMap<>();
+        for (Map.Entry<String, java.util.List<String>> entry : headers.entrySet()) {
+            if (entry.getKey() == null || !"set-cookie".equalsIgnoreCase(entry.getKey())) continue;
+            for (String line : entry.getValue()) {
+                if (line == null) continue;
+                String pair = line.split(";", 2)[0].trim();
+                int eq = pair.indexOf('=');
+                if (eq <= 0) continue;
+                jar.put(pair.substring(0, eq).trim(), pair.substring(eq + 1).trim());
+            }
+        }
+        StringBuilder out = new StringBuilder();
+        for (Map.Entry<String, String> entry : jar.entrySet()) {
+            if (out.length() > 0) out.append("; ");
+            out.append(entry.getKey()).append('=').append(entry.getValue());
+        }
+        return out.toString();
+    }
+
+    /** 导出当前生效的 Cookie 明文（备份 / 迁移到其它设备） */
+    private JSONObject exportCookie() throws JSONException {
+        String text = cookie() == null ? "" : cookie().trim();
+        JSONArray names = new JSONArray();
+        for (String chunk : text.replace('\n', ';').split(";")) {
+            int eq = chunk.indexOf('=');
+            if (eq <= 0) continue;
+            String name = chunk.substring(0, eq).trim();
+            boolean seen = false;
+            for (int i = 0; i < names.length(); i++) {
+                if (name.equals(names.optString(i))) { seen = true; break; }
+            }
+            if (!name.isEmpty() && !seen) names.put(name);
+        }
+        JSONObject login;
+        try {
+            login = checkLogin();
+        } catch (Throwable t) {
+            login = new JSONObject();
+        }
+        JSONObject out = new JSONObject();
+        out.put("platform", "netease");
+        out.put("cookie", text);
+        out.put("cookie_present", !text.isEmpty());
+        out.put("cookie_names", names);
+        out.put("cookie_count", names.length());
+        out.put("cookie_masked", maskCookie(text));
+        out.put("cookie_source", cookieFile != null && cookieFile.isFile() ? "cookie.txt" : "运行时内存");
+        out.put("cookie_file", cookieFile == null ? "" : cookieFile.getAbsolutePath());
+        out.put("logged_in", login.optBoolean("logged_in", false));
+        out.put("nickname", login.optString("nickname", ""));
+        out.put("user_id", login.optString("user_id", ""));
+        out.put("exported_at", new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.ROOT)
+                .format(new java.util.Date()));
+        out.put("filename", "netease-cookie-"
+                + new java.text.SimpleDateFormat("yyyyMMdd-HHmm", java.util.Locale.ROOT)
+                .format(new java.util.Date()) + ".txt");
+        return out;
+    }
+
     private JSONObject loginCookie(JSONObject params) throws JSONException, PluginError {
         String text = params.optString("cookie", params.optString("music_u", "")).trim();
         if (text.isEmpty()) throw new PluginError(1007, "Cookie 不能为空（至少需要 MUSIC_U）");
@@ -620,12 +775,12 @@ final class NeteaseSource implements Source {
         JSONObject out = new JSONObject();
         out.put("platform", "netease");
         out.put("plugin_id", "netease.source");
-        out.put("version", "1.3.0-java");
+        out.put("version", "1.4.1-java");
         out.put("endpoint", "http://127.0.0.1:" + port);
         out.put("login", checkLogin());
         out.put("values", new JSONObject());
         out.put("schema", new JSONArray());
-        out.put("note", "Android 版插件：登录请粘贴 MUSIC_U Cookie；不含扫码 / 手机号登录");
+        out.put("note", "Android 版插件：支持扫码登录（网易云音乐 App）或粘贴 MUSIC_U Cookie");
         return out;
     }
 

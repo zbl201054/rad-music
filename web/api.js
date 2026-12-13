@@ -64,6 +64,59 @@ export function openFilePicker(input) {
   }
 }
 
+// 安卓 WebView 的 <a download href="blob:…"> 不会触发可用的下载：
+// DownloadListener 拿到的是 blob: 地址，DownloadManager 取不了，页面看起来就是「点了导出没反应」。
+// 壳提供一个 saveFile(name, base64) 桥，把字节交给 MediaStore 写进系统「下载」。
+// 没有桥（桌面 / 普通浏览器）时退回标准的 Blob + <a download>。
+export function canSaveNatively() {
+  try {
+    return !!(IS_ANDROID && window.RadMusicNative &&
+      typeof window.RadMusicNative.saveFile === 'function');
+  } catch (error) {
+    return false;
+  }
+}
+
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const url = String(reader.result || '');
+      const comma = url.indexOf(',');
+      resolve(comma >= 0 ? url.slice(comma + 1) : '');
+    };
+    reader.onerror = () => reject(new Error((reader.error && reader.error.message) || '读取文件失败'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+export async function saveBlob(blob, filename) {
+  if (canSaveNatively()) {
+    const base64 = await blobToBase64(blob);
+    if (!base64) throw new Error('文件内容为空');
+    window.RadMusicNative.saveFile(filename, base64);
+    return {native: true, filename};
+  }
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+  return {native: false, filename};
+}
+
+export function saveBytes(bytes, filename, mime = 'application/octet-stream') {
+  const buffer = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+  return saveBlob(new Blob([buffer], {type: mime}), filename);
+}
+
+export function saveText(filename, text, mime = 'application/json;charset=utf-8') {
+  return saveBlob(new Blob([text], {type: mime}), filename);
+}
+
 export async function api(method, path, body, options = {}) {
   // 服务端是单线程的：播放 / 代理音频期间，普通接口可能排队很久。
   // GET 默认 12 秒超时，避免「设置页一直转圈」被当成功能缺失；上传（POST）不设超时。

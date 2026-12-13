@@ -1,0 +1,9 @@
+{
+  "key": "retries",
+  "label": "重试次数",
+  "type": "int",
+  "default": 2,
+  "min": 0,
+  "max": 5,
+  "hint": "网络类失败自动重试，460/1014 不重试"
+}

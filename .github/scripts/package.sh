@@ -43,16 +43,16 @@ fi
 cp -R web/. "$STAGE/web/"
 cp Readme.md "$STAGE/"
 
-# 插件只收源码与清单：绝不包含 cookie.txt / *.log / __pycache__ 等运行时产物。
+# 插件只收源码与清单（plugindefine.json / main.<ext> / icon / settings / reliance / web）：
+# 绝不包含 cookie.txt / *.log / __pycache__ / 下载的 ffmpeg bin 等运行时产物。
 # recommend（智能推荐）与 equalizer（调音面板）也是发行内容 —— 少了它们，
 # 发行版里「推荐」和「插件面板」就是空入口。
-for plugin in netease bilibili recommend equalizer; do
+for plugin in netease bilibili recommend equalizer ffmpeg; do
   mkdir -p "$STAGE/plugins/${plugin}"
-  for file in main.py plugin.json README.md preferences.json panel.html; do
-    if [ -f "plugins/${plugin}/${file}" ]; then
-      cp "plugins/${plugin}/${file}" "$STAGE/plugins/${plugin}/"
-    fi
-  done
+  ( cd "plugins/${plugin}" && find . -type f \
+      ! -name 'cookie.txt' ! -name '*.log' ! -name '*.pyc' ! -name 'preferences.json' \
+      ! -name 'selftest_out.txt' ! -path './__pycache__/*' ! -path './bin/*' \
+      -exec sh -c 'mkdir -p "$0/$(dirname "$1")" && cp "$1" "$0/$1"' "$STAGE/plugins/${plugin}" {} \; )
 done
 
 # ---------------------------------------------------------------- 归档

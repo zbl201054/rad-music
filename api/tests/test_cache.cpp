@@ -193,7 +193,7 @@ TEST_CASE(test_cache_clear_audio_keeps_tracks_and_index) {
     CHECK(bad.status().code == ErrorCode::InvalidMetadata);
 }
 
-TEST_CASE(test_cache_clear_meta_removes_base_json_and_rebuilds_index) {
+TEST_CASE(test_cache_clear_meta_keeps_library_backed_entries) {
     const auto root = fresh_root("clear_meta");
     LibraryPaths paths(root);
     CHECK(paths.ensure_layout().ok());
@@ -227,15 +227,16 @@ TEST_CASE(test_cache_clear_meta_removes_base_json_and_rebuilds_index) {
     size_t skipped = 99;
     const auto cleared = manager.clear("meta", &skipped);
     CHECK(cleared.ok());
-    if (cleared.ok()) CHECK_EQ(cleared.value(), size_t{2});
-    CHECK_EQ(skipped, size_t{0});
+    // 有实体音频的曲目（first）必须保留：meta 是曲库唯一的元数据来源
+    if (cleared.ok()) CHECK_EQ(cleared.value(), size_t{1});
+    CHECK_EQ(skipped, size_t{1});
 
-    CHECK_FALSE(std::filesystem::exists(paths.meta_file(first_path)));
+    CHECK(std::filesystem::exists(paths.meta_file(first_path)));
     CHECK_FALSE(std::filesystem::exists(paths.meta_file(second_path)));
-    CHECK_EQ(index.size(), size_t{0});          // 内存索引已清空
+    CHECK_EQ(index.size(), size_t{1});          // 索引按剩余条目重建，未被清空
     LibraryIndex after(paths);
     CHECK(after.load().ok());
-    CHECK_EQ(after.size(), size_t{0});          // index.json 也已刷新
+    CHECK_EQ(after.size(), size_t{1});
 
     // 音频本体（tracks/）不受影响
     CHECK(std::filesystem::exists(paths.track_dir(first.sha) / "audio.flac"));
@@ -452,9 +453,10 @@ TEST_CASE(test_cache_clear_all_never_touches_library_files) {
     size_t skipped = 42;
     const auto cleared = manager.clear("all", &skipped);
     CHECK(cleared.ok());
-    if (cleared.ok()) CHECK_EQ(cleared.value(), size_t{6});   // 5 个文件 + 1 条 meta
-    CHECK_EQ(skipped, size_t{0});
-    CHECK_EQ(manager.stats().usage_bytes, std::uintmax_t{0});
+    // 5 个缓存层文件；曲库条目的 meta 因 tracks/ 有音频而保留
+    if (cleared.ok()) CHECK_EQ(cleared.value(), size_t{5});
+    CHECK_EQ(skipped, size_t{1});
+    CHECK(manager.stats().usage_bytes > 0);   // 剩下的是曲库条目的 base.json
 
     // 1.9 规则 3 / 2.11 规则 1：tracks/、预设、usec、库锁、index/ 一律保留
     CHECK(std::filesystem::exists(paths.track_dir(base.sha) / "audio.flac", ec));

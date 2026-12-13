@@ -1,0 +1,7 @@
+{
+  "key": "out_dir",
+  "label": "默认输出目录",
+  "type": "string",
+  "default": "",
+  "hint": "留空 = <曲库>/exports/convert"
+}

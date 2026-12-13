@@ -1,0 +1,8 @@
+{
+  "key": "timeout_seconds",
+  "label": "单源超时（秒）",
+  "type": "int",
+  "default": 12,
+  "min": 3,
+  "max": 30
+}

@@ -1,0 +1,8 @@
+{
+  "key": "retries",
+  "label": "重试次数",
+  "type": "int",
+  "default": 2,
+  "min": 0,
+  "max": 5
+}

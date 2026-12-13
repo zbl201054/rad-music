@@ -82,8 +82,7 @@ std::filesystem::path unique_export_path(const std::filesystem::path& dir) {
 //   root:<相对曲库根的路径>       —— 安卓壳的 plugin-cookies/<platform>.txt
 //   plugin:<插件目录>/cookie.txt  —— 桌面端插件目录里的 cookie.txt
 void collect_plugin_cookies(const std::filesystem::path& dir, json::Value* out,
-                            std::set<std::string>* seen_platforms) {
-    std::error_code ec;
+                            std::set<std::string>* seen_platforms) {    std::error_code ec;
     if (!std::filesystem::exists(dir, ec) || ec) return;
     for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
         if (ec) break;
@@ -121,6 +120,56 @@ void collect_plugin_cookies(const std::filesystem::path& dir, json::Value* out,
     }
 }
 
+// 递归收集目录里的普通文件（顺序稳定）。skins/ 只有两层：*.rsk 与 wallpapers/*。
+std::vector<std::filesystem::path> list_files(const std::filesystem::path& root) {
+    std::vector<std::filesystem::path> out;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(root, ec) || ec) return out;
+    std::filesystem::recursive_directory_iterator it(
+        root, std::filesystem::directory_options::skip_permission_denied, ec);
+    if (ec) return out;
+    for (; it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+        if (ec) break;
+        std::error_code fec;
+        if (!it->is_regular_file(fec) || fec) continue;
+        out.push_back(it->path());
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+// 把 <root>/skins 下的皮肤包 / 壁纸打进备份。skip_names 用来避免 settings 与 skins
+// 同时勾选时重复写入同一个条目。
+void pack_skins(const LibraryPaths& paths, bool include_rsk, bool include_wallpaper,
+                std::set<std::string>* skip_names, std::vector<archive::ZipWriteItem>* items,
+                int* skin_count, int* wallpaper_count) {
+    const std::filesystem::path root = paths.root / "skins";
+    std::error_code ec;
+    if (!std::filesystem::is_directory(root, ec) || ec) return;
+
+    for (const auto& file : list_files(root)) {
+        const std::filesystem::path rel = std::filesystem::relative(file, paths.root, ec);
+        if (ec) continue;
+        const std::string name = rel.generic_u8string();
+        const bool is_wallpaper = name.rfind("skins/wallpapers/", 0) == 0;
+        const bool is_rsk = name.size() > 4 && name.compare(name.size() - 4, 4, ".rsk") == 0;
+        if (is_rsk && !include_rsk) continue;
+        if (is_wallpaper && !include_wallpaper) continue;
+        if (!is_rsk && !is_wallpaper) continue;   // 其它临时文件不进备份
+        if (!skip_names->insert(name).second) continue;
+
+        archive::ZipWriteItem item;
+        item.name = name;
+        item.path = file;
+        items->push_back(std::move(item));
+        if (is_rsk) {
+            if (skin_count != nullptr) ++*skin_count;
+        } else if (wallpaper_count != nullptr) {
+            ++*wallpaper_count;
+        }
+    }
+}
+
 }  // namespace
 
 std::vector<std::string> BackupSelection::ids() const {
@@ -129,6 +178,7 @@ std::vector<std::string> BackupSelection::ids() const {
     if (playlists) out.push_back("playlists");
     if (cookies) out.push_back("cookies");
     if (settings) out.push_back("settings");
+    if (skins) out.push_back("skins");
     return out;
 }
 
@@ -198,6 +248,7 @@ Result<BackupExportResult> export_user_data(const BackupContext& ctx, const Back
     BackupExportResult result;
     std::vector<archive::ZipWriteItem> items;
     ItemNames cover_names;
+    std::set<std::string> packed_names;   // 已写入 zip 的条目名（settings / skins 会重叠）
 
     json::Value manifest = json::Value::object();
     manifest.set("format", std::string(kBackupFormat));
@@ -282,7 +333,15 @@ Result<BackupExportResult> export_user_data(const BackupContext& ctx, const Back
         item.name = "settings/settings.json";
         item.data = ctx.settings.values().to_json().dump(2);
         items.push_back(std::move(item));
+        // 外观里的 bg_image 可能指向 /music/wallpaper/<name>（skins/wallpapers 下的文件）。
+        // 只导出设置不带壁纸，换设备后背景就是一张 404。
+        pack_skins(ctx.paths, false, true, &packed_names, &items, nullptr, nullptr);
         result.settings = true;
+    }
+
+    // ---- 皮肤：skins/ 下的 .rsk（自动备份，可能含视频壁纸）+ 壁纸文件
+    if (selection.skins) {
+        pack_skins(ctx.paths, true, true, &packed_names, &items, &result.skins, nullptr);
     }
 
     json::Value counts = json::Value::object();
@@ -291,6 +350,7 @@ Result<BackupExportResult> export_user_data(const BackupContext& ctx, const Back
     counts.set("playlists", static_cast<long long>(result.playlists));
     counts.set("albums", static_cast<long long>(result.albums));
     counts.set("cookies", static_cast<long long>(result.cookies));
+    counts.set("skins", static_cast<long long>(result.skins));
     manifest.set("counts", counts);
 
     archive::ZipWriteItem manifest_item;
@@ -388,6 +448,7 @@ Result<BackupImportResult> import_user_data(const BackupContext& ctx, const std:
         result.playlists = static_cast<int>(counts->get_int("playlists", 0));
         result.albums = static_cast<int>(counts->get_int("albums", 0));
         result.cookies = static_cast<int>(counts->get_int("cookies", 0));
+        result.skins = static_cast<int>(counts->get_int("skins", 0));
     }
     result.dry_run = dry_run;
     if (dry_run) {
@@ -402,6 +463,7 @@ Result<BackupImportResult> import_user_data(const BackupContext& ctx, const std:
     result.albums = 0;
     result.covers = 0;
     result.cookies = 0;
+    result.skins = 0;
     result.settings = false;
 
     // ---- 曲库
@@ -574,6 +636,30 @@ Result<BackupImportResult> import_user_data(const BackupContext& ctx, const std:
             ctx.settings.values().merge_json(settings);
             ctx.settings.save();
             result.settings = true;
+        }
+    }
+
+    // ---- 皮肤：skins/*.rsk + skins/wallpapers/*（缺什么补什么，同名保留本机版本）
+    const std::filesystem::path skins_src = dest / "skins";
+    if (std::filesystem::is_directory(skins_src, ec)) {
+        for (const auto& file : list_files(skins_src)) {
+            const std::filesystem::path rel = std::filesystem::relative(file, skins_src, ec);
+            if (ec || rel.empty()) continue;
+            const std::string name = rel.generic_u8string();
+            const bool is_rsk = name.size() > 4 && name.compare(name.size() - 4, 4, ".rsk") == 0;
+            const bool is_wallpaper = name.rfind("wallpapers/", 0) == 0;
+            if (!is_rsk && !is_wallpaper) continue;
+
+            const std::filesystem::path target = ctx.paths.root / "skins" / rel;
+            std::error_code fec;
+            std::filesystem::create_directories(target.parent_path(), fec);
+            if (std::filesystem::exists(target, fec)) continue;   // 保留本机版本
+            std::filesystem::copy_file(file, target, std::filesystem::copy_options::none, fec);
+            if (fec) {
+                note(result, "皮肤文件写入失败：" + name);
+                continue;
+            }
+            if (is_rsk) ++result.skins;
         }
     }
 

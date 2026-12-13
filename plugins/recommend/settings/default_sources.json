@@ -1,0 +1,6 @@
+{
+  "key": "default_sources",
+  "label": "默认音源（逗号分隔，留空=全部）",
+  "type": "string",
+  "default": ""
+}

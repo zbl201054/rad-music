@@ -167,6 +167,7 @@ json::Value AppSettings::to_json() const {
     v.set("theme", theme);
     v.set("color_scheme", color_scheme);
     v.set("player_radius", static_cast<long long>(player_radius));
+    v.set("dock_blur", static_cast<long long>(dock_blur));
     v.set("compact_player", compact_player);
     v.set("language", language);
     v.set("preferred_quality", preferred_quality);
@@ -189,6 +190,7 @@ json::Value AppSettings::to_json() const {
     v.set("favorite_artists", favorite_artists);
     v.set("plugin_enabled", plugin_enabled);
     if (!plugin_settings.empty()) v.set("plugin_settings", plugin_settings);
+    if (!plugin_permissions.empty()) v.set("plugin_permissions", plugin_permissions);
     v.set("sidebar_collapsed", sidebar_collapsed);
     v.set("nav_more", nav_more);
     if (!appearance.empty()) v.set("appearance", appearance);
@@ -208,6 +210,12 @@ void AppSettings::merge_json(const json::Value& v) {
         if (radius < 0) radius = 0;
         if (radius > 48) radius = 48;
         player_radius = radius;
+    }
+    if (v.contains("dock_blur")) {
+        int blur = static_cast<int>(v.get_int("dock_blur", dock_blur));
+        if (blur < 0) blur = 0;
+        if (blur > 48) blur = 48;
+        dock_blur = blur;
     }
     if (v.contains("compact_player")) compact_player = v.get_bool("compact_player", compact_player);
     if (v.contains("language")) {
@@ -289,6 +297,16 @@ void AppSettings::merge_json(const json::Value& v) {
             if (kv.second.is_object()) plugin_settings.set(kv.first, kv.second);
         }
     }
+    if (const json::Value* perms = v.find("plugin_permissions"); perms && perms->is_object()) {
+        for (const auto& kv : perms->as_object()) {
+            if (!kv.second.is_object()) continue;
+            json::Value entry = json::Value::object();
+            for (const auto& item : kv.second.as_object()) {
+                if (item.second.is_string()) entry.set(item.first, item.second);
+            }
+            plugin_permissions.set(kv.first, entry);
+        }
+    }
     if (v.contains("sidebar_collapsed")) {
         sidebar_collapsed = v.get_bool("sidebar_collapsed", sidebar_collapsed);
     }
@@ -338,7 +356,59 @@ Status SettingsStore::load() {
         return Status::success();
     }
     values_ = AppSettings::from_json(parsed);
+    // 插件包名迁移（pluginapi.md 附录 D）：旧 id → 反向域名。
+    // 只做「新键缺失时补一份」，旧键保留（回退到旧宿主时设置不丢）。
+    migrate_legacy_plugin_ids();
     return Status::success();
+}
+
+void SettingsStore::migrate_legacy_plugin_ids() {
+    static const std::pair<const char*, const char*> kAliases[] = {
+        {"netease.source", "com.radmusic.netease"},
+        {"bilibili.source", "com.radmusic.bilibili"},
+        {"recommend.assistant", "com.radmusic.recommend"},
+        {"ffmpeg.tools", "com.radmusic.ffmpeg"},
+        {"equalizer.dsp", "com.radmusic.equalizer"},
+    };
+    for (const auto& alias : kAliases) {
+        const std::string old_id(alias.first);
+        const std::string new_id(alias.second);
+        if (const json::Value* enabled = values_.plugin_enabled.find(old_id);
+            enabled && enabled->is_bool() && values_.plugin_enabled.find(new_id) == nullptr) {
+            values_.plugin_enabled.set(new_id, *enabled);
+        }
+        if (const json::Value* settings = values_.plugin_settings.find(old_id);
+            settings && settings->is_object() && values_.plugin_settings.find(new_id) == nullptr) {
+            values_.plugin_settings.set(new_id, *settings);
+        }
+    }
+}
+
+bool SettingsStore::session_permission(std::string_view pakagename, std::string_view permission) const {
+    auto plugin = session_permissions_.find(std::string(pakagename));
+    if (plugin == session_permissions_.end()) return false;
+    auto item = plugin->second.find(std::string(permission));
+    return item != plugin->second.end() && item->second;
+}
+
+void SettingsStore::set_session_permission(std::string_view pakagename, std::string_view permission,
+                                           bool grant) {
+    auto& entry = session_permissions_[std::string(pakagename)];
+    if (grant) {
+        entry[std::string(permission)] = true;
+    } else {
+        entry.erase(std::string(permission));
+    }
+}
+
+void SettingsStore::clear_session_permissions(std::string_view pakagename) {
+    session_permissions_.erase(std::string(pakagename));
+}
+
+std::string SettingsStore::effective_permission(std::string_view pakagename,
+                                                std::string_view permission) const {
+    if (session_permission(pakagename, permission)) return "session";
+    return plugin_permission(pakagename, permission);
 }
 
 Status SettingsStore::save() {
@@ -360,6 +430,37 @@ void SettingsStore::set_plugin_enabled(std::string_view plugin_id, bool enabled)
 void SettingsStore::forget_plugin(std::string_view plugin_id) {
     values_.plugin_enabled.erase(std::string(plugin_id));
     values_.plugin_settings.erase(std::string(plugin_id));
+    values_.plugin_permissions.erase(std::string(plugin_id));
+}
+
+std::string SettingsStore::plugin_permission(std::string_view pakagename, std::string_view permission) const {
+    const json::Value* entry = values_.plugin_permissions.find(std::string(pakagename));
+    if (entry && entry->is_object()) {
+        const json::Value* mode = entry->find(std::string(permission));
+        if (mode && mode->is_string()) {
+            const std::string value = mode->as_string();
+            if (value == "always" || value == "denied") return value;
+        }
+    }
+    return "ask";
+}
+
+void SettingsStore::set_plugin_permission(std::string_view pakagename, std::string_view permission,
+                                          std::string_view mode) {
+    const std::string key(pakagename);
+    json::Value entry = values_.plugin_permissions.find(key) ? *values_.plugin_permissions.find(key)
+                                                             : json::Value::object();
+    if (!entry.is_object()) entry = json::Value::object();
+    if (mode == "always" || mode == "denied") {
+        entry.set(std::string(permission), std::string(mode));
+    } else {
+        entry.erase(std::string(permission));
+    }
+    if (entry.is_object() && entry.as_object().empty()) {
+        values_.plugin_permissions.erase(key);
+    } else {
+        values_.plugin_permissions.set(key, entry);
+    }
 }
 
 void SettingsStore::set_plugin_setting(std::string_view plugin_id, const json::Value& patch) {

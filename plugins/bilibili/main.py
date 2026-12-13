@@ -28,10 +28,13 @@
     get_mv        MV 播放地址（混流 MP4，带声音）
     check_login   当前登录态
     login_cookie  用 Cookie / SESSDATA 登录
+    login_qr_start 扫码登录：生成二维码（返回 url + key，前端本地绘制）
+    login_qr_check 扫码登录：按 key 轮询，成功后自动落盘 Cookie
     logout        退出登录（清除本机 Cookie）
     export_cookie 导出当前生效的 Cookie 明文（备份 / 迁移到其它设备）
 
 登录（可选，用于 1080P+、大会员音质、收藏夹、UP 主投稿）：
+    0) Rad Music 设置 → 插件 → 哔哩哔哩 → 扫码登录（B 站 App 扫一下即可）
     1) 环境变量   set RAD_BILIBILI_COOKIE="SESSDATA=...; bili_jct=..."
     2) cookie.txt 本目录下整行 Cookie 字符串
     3) config.json 里写 {"cookie": "..."}
@@ -64,9 +67,10 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.2.0"
+VERSION = "1.4.0"
 
 API = "https://api.bilibili.com"
+PASSPORT = "https://passport.bilibili.com"   # 扫码登录（passport-login 二维码接口只在 passport 域）
 REFERER = "https://www.bilibili.com/"
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -157,6 +161,8 @@ OP_ALIASES = {
     "user": "search_artist", "search_user": "search_artist", "up_home": "get_artist",
     "login": "check_login", "state": "check_login", "account": "check_login",
     "cookie": "login_cookie",
+    "qrcode": "login_qr_start", "qr_start": "login_qr_start",
+    "qr_check": "login_qr_check", "login_qr": "login_qr_check",
     "export_cookies": "export_cookie", "cookie_export": "export_cookie", "dump_cookie": "export_cookie",
     "settings": "settings_get",
 }
@@ -322,6 +328,52 @@ def mask_cookie(text):
         return "(未配置)"
     value = match.group(1)
     return "SESSDATA=%s…" % value[:6]
+
+
+# 扫码登录成功后要落盘的字段（bilibili 只在这几条 Set-Cookie 里给登录凭据）
+LOGIN_COOKIE_NAMES = ("SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5", "sid")
+
+
+def _join_cookie_pairs(pairs):
+    """按名字去重拼成 Cookie 头（同名只保留第一次出现的值）"""
+    seen = set()
+    parts = []
+    for name, value in pairs:
+        name = name.strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        parts.append("%s=%s" % (name, value.strip()))
+    return "; ".join(parts)
+
+
+def cookies_from_headers(headers):
+    """从响应头里拼出登录 Cookie：poll 成功时 Set-Cookie 带 SESSDATA 等"""
+    try:
+        raw_list = headers.get_all("Set-Cookie") or []
+    except (AttributeError, TypeError):
+        raw_list = []
+    pairs = []
+    for raw in raw_list:
+        pair = str(raw).split(";", 1)[0]
+        if "=" not in pair:
+            continue
+        name, _, value = pair.partition("=")
+        pairs.append((name, value))
+    return _join_cookie_pairs(pairs)
+
+
+def cookies_from_query(url):
+    """兜底：扫码成功时 data.url 的查询串里也带 SESSDATA（保留原始编码，不解码）"""
+    query = urllib.parse.urlparse(str(url or "")).query
+    if not query:
+        return ""
+    pairs = []
+    for chunk in query.split("&"):
+        name, _, value = chunk.partition("=")
+        if name in LOGIN_COOKIE_NAMES and value:
+            pairs.append((name, value))
+    return _join_cookie_pairs(pairs)
 
 
 # ---------------------------------------------------------------- 异常与基础设施
@@ -674,6 +726,97 @@ class BiliClient:
         self.cache.invalidate()
         log("登录成功：%s（uid=%s，%s）" % (state["uname"], state["mid"], state["vip_label"]))
         return state
+
+    # -------------------------------------------------- 扫码登录
+    # bilibili 官方 passport 二维码：generate 拿 url + qrcode_key，
+    # 再按 key 轮询 poll；轮询成功时登录凭据在 Set-Cookie 里（SESSDATA / bili_jct / DedeUserID）。
+    def qr_start(self):
+        """生成登录二维码：url 交给前端本地绘制，key 用于轮询"""
+        data = self.http(PASSPORT + "/x/passport-login/web/qrcode/generate", action="生成登录二维码")
+        url = str(data.get("url") or "")
+        key = str(data.get("qrcode_key") or "")
+        if not url or not key:
+            raise PluginError(1011, "bilibili 未返回二维码内容")
+        log("已生成扫码登录二维码（key=%s…）" % key[:8])
+        return {
+            "platform": "bilibili",
+            "url": url,
+            "qr_url": url,
+            "key": key,
+            "status": "waiting",
+            "expires_in": 180,
+            "hint": "用哔哩哔哩 App 扫码，并在手机上点确认",
+        }
+
+    def qr_check(self, key):
+        """轮询扫码结果：waiting / scanned / expired / success"""
+        key = str(key or "").strip()
+        if not key:
+            raise PluginError(1007, "缺少二维码 key，请重新生成二维码")
+        url = PASSPORT + "/x/passport-login/web/qrcode/poll?" + urllib.parse.urlencode({"qrcode_key": key})
+        self.limiter.acquire()
+        try:
+            request = urllib.request.Request(url, headers=self._headers())
+            with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+                body = response.read()
+                headers = response.headers
+        except urllib.error.HTTPError as error:
+            if error.code == 412:
+                raise PluginError(1014, "查询扫码状态被 bilibili 风控拦截（412），请稍后重试")
+            raise PluginError(1011, "查询扫码状态失败：HTTP %d" % error.code)
+        except (urllib.error.URLError, OSError, ValueError) as error:
+            raise PluginError(1011, "查询扫码状态失败：无法访问 bilibili（%s）" % error)
+
+        try:
+            payload = json.loads(body.decode("utf-8", "replace") or "{}")
+        except ValueError:
+            raise PluginError(1011, "扫码状态返回的不是合法 JSON（可能被风控）")
+        top = as_int(payload.get("code"), 0)
+        if top != 0:
+            raise PluginError(1011, "查询扫码状态失败：%s" % (
+                payload.get("message") or ("code %d" % top)))
+        data = payload.get("data") or {}
+        state = as_int(data.get("code"), -1)
+
+        out = {"platform": "bilibili", "key": key}
+        if state == 86101:
+            out.update(status="waiting", hint="等待扫码")
+            return out
+        if state == 86090:
+            out.update(status="scanned", hint="已扫码，请在手机上确认登录")
+            return out
+        if state == 86038:
+            out.update(status="expired", hint="二维码已过期，请刷新")
+            return out
+
+        cookies = cookies_from_headers(headers)
+        if "SESSDATA=" not in cookies:
+            cookies = cookies_from_query(data.get("url", ""))
+        # 部分节点返回 0 却不给 Cookie，另一些返回 -1 但 Set-Cookie 齐全，两种都按成功处理
+        if state != 0 and not (state == -1 and "SESSDATA=" in cookies):
+            raise PluginError(1011, "未知扫码状态 %d" % state)
+        if "SESSDATA=" not in cookies:
+            raise PluginError(1011, "扫码成功但没拿到登录 Cookie，请改用粘贴 Cookie 登录")
+
+        self.cookies.save(cookies)
+        self.cache.invalidate()
+        self._buvid = ""
+        self.wbi.invalidate()
+        try:
+            login = dict(self.account_state(refresh=True))
+        except PluginError as error:
+            log("扫码登录后校验账号失败：%s" % error.message)
+            login = {"logged_in": False, "uname": "", "mid": ""}
+        login["platform"] = "bilibili"
+        logged_in = bool(login.get("logged_in"))
+        if logged_in:
+            log("扫码登录成功：%s（uid=%s）" % (login.get("uname") or "-", login.get("mid") or "-"))
+        out.update(
+            status="success",
+            login=login,
+            hint="登录成功" if logged_in else "Cookie 已保存，但账号校验未通过（可能被风控，稍后再试）",
+        )
+        return out
 
     def logout(self):
         self.cookies.clear()
@@ -1754,6 +1897,16 @@ def op_login_cookie(params):
     return data
 
 
+def op_login_qr_start(params):
+    """扫码登录第一步：返回二维码内容与轮询 key"""
+    return CLIENT.qr_start()
+
+
+def op_login_qr_check(params):
+    """扫码登录第二步：按 key 轮询，成功后自动落盘 Cookie"""
+    return CLIENT.qr_check(params.get("key") or params.get("qrcode_key") or params.get("unikey") or "")
+
+
 def op_logout(params):
     data = CLIENT.logout()
     data["platform"] = "bilibili"
@@ -1776,11 +1929,13 @@ def op_settings_get(params):
         "endpoint": "http://%s:%d" % (SERVER_HOST, SERVER_PORT),
         "login": {
             "logged_in": state.get("logged_in", False),
-            "cookie_present": state.get("cookie_present", False),
-            "user_id": state.get("user_id", ""),
-            "nickname": state.get("nickname", ""),
+            "nickname": state.get("uname", ""),
+            "user_id": state.get("mid", ""),
             "vip": state.get("vip", False),
             "vip_label": state.get("vip_label", ""),
+            "cookie_present": state.get("cookie_configured", False),
+            "cookie_masked": state.get("cookie_masked", ""),
+            "qr_login": True,
         },
         "login_page": "/login",
         "settings_page": "/settings",
@@ -1814,6 +1969,8 @@ HANDLERS = {
     "get_fav_folders": op_get_fav_folders,
     "check_login": op_check_login,
     "login_cookie": op_login_cookie,
+    "login_qr_start": op_login_qr_start,
+    "login_qr_check": op_login_qr_check,
     "logout": op_logout,
     "export_cookie": op_export_cookie,
     "settings_get": op_settings_get,
@@ -2503,6 +2660,34 @@ def load_config():
     return config
 
 
+def _attach_pluginapi(server):
+    """接入 pluginapi（pluginapi.md 8.x）；失败时退回旧的 /request 协议。"""
+    try:
+        from reliance import radplugin
+    except Exception as error:  # noqa: BLE001
+        log("pluginapi SDK 不可用：%r" % (error,))
+        return None
+
+    def _shutdown():
+        try:
+            server.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
+
+    bridge = radplugin.attach("com.radmusic.bilibili", handle_request, version=VERSION,
+                              shutdown=_shutdown, log=log)
+    if bridge is not None and isinstance(bridge.settings, dict):
+        global QPS, TIMEOUT, RETRIES
+        cfg = bridge.settings
+        QPS = max(1, as_int(cfg.get("qps"), QPS))
+        TIMEOUT = max(3, as_int(cfg.get("timeout_seconds"), TIMEOUT))
+        RETRIES = max(0, as_int(cfg.get("retries"), RETRIES))
+        CLIENT.limiter.qps = QPS
+        CLIENT.config = {"qps": QPS, "timeout_seconds": TIMEOUT, "retries": RETRIES}
+        log("已应用宿主设置：qps=%d timeout=%d retries=%d" % (QPS, TIMEOUT, RETRIES))
+    return bridge
+
+
 def main():
     global CLIENT, PORT, QPS, TIMEOUT, RETRIES, SERVER_HOST, SERVER_PORT
     parser = argparse.ArgumentParser(description="Rad Music - 哔哩哔哩播放源插件")
@@ -2533,6 +2718,7 @@ def main():
         sys.stderr.write("端口 %d 已被占用（可能已有一个插件实例在运行）：%s\n" % (PORT, error))
         return 1
     server.daemon_threads = True
+    bridge = _attach_pluginapi(server)
 
     log("插件启动 v%s：http://%s:%d（登录态：%s，QPS：%d）" % (
         VERSION, args.host, PORT, "有" if cookies.has_sessdata() else "无", QPS))
@@ -2544,6 +2730,8 @@ def main():
     except KeyboardInterrupt:
         sys.stdout.write("\n已停止\n")
     finally:
+        if bridge is not None:
+            bridge.stop()
         server.server_close()
     return 0
 

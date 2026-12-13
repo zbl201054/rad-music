@@ -1591,46 +1591,146 @@ bool ApiDispatcher::fetch_remote_image(const std::string& url, std::string* byte
     return true;
 }
 
+namespace {
+
+// 插件目录 → 清单（plugindefine.json 优先，兼容旧 plugin.json）
+bool read_plugin_manifest_file(const std::filesystem::path& dir, PluginManifest* out) {
+    std::error_code ec;
+    for (const char* name : {"plugindefine.json", "plugin.json"}) {
+        const std::filesystem::path file = dir / name;
+        if (!std::filesystem::exists(file, ec) || ec) continue;
+        auto text = read_text_file(file);
+        if (!text.ok()) return false;
+        json::Value parsed = json::Value::parse(text.value());
+        if (parsed.is_null() || !parsed.is_object()) return false;
+        *out = PluginManifest::from_json(parsed);
+        out->dir = dir.u8string();
+        return true;
+    }
+    return false;
+}
+
+// 按 id 在所有插件目录里定位插件根目录
+std::filesystem::path find_plugin_dir(const std::vector<std::filesystem::path>& dirs, const std::string& id,
+                                      PluginManifest* manifest_out) {
+    std::error_code ec;
+    for (const auto& dir : dirs) {
+        if (!std::filesystem::exists(dir, ec) || ec) continue;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (ec) break;
+            if (!entry.is_directory()) continue;
+            PluginManifest manifest;
+            if (!read_plugin_manifest_file(entry.path(), &manifest)) continue;
+            if (manifest.id != id && manifest.pakagename != id) continue;
+            if (manifest_out) *manifest_out = manifest;
+            return entry.path();
+        }
+    }
+    return {};
+}
+
+bool safe_relative_file(const std::string& rel) {
+    if (rel.empty()) return false;
+    if (rel.find("..") != std::string::npos) return false;
+    if (rel.find('\\') != std::string::npos) return false;
+    return !std::filesystem::path(rel).is_absolute();
+}
+
+std::string mime_for_icon(const std::string& name) {
+    std::string lower = name;
+    for (char& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (lower.size() >= 4 && lower.compare(lower.size() - 4, 4, ".png") == 0) return "image/png";
+    if (lower.size() >= 4 && lower.compare(lower.size() - 4, 4, ".gif") == 0) return "image/gif";
+    if (lower.size() >= 4 && lower.compare(lower.size() - 4, 4, ".jpg") == 0) return "image/jpeg";
+    if (lower.size() >= 5 && lower.compare(lower.size() - 5, 5, ".jpeg") == 0) return "image/jpeg";
+    if (lower.size() >= 4 && lower.compare(lower.size() - 4, 4, ".ico") == 0) return "image/x-icon";
+    return "application/octet-stream";
+}
+
+}  // namespace
+
 Result<std::string> ApiDispatcher::plugin_panel_content(const std::string& id) const {
     const PluginManifest* manifest = plugins_.manifest_of(id);
-    if (!manifest) return Result<std::string>::failure(ErrorCode::RequestFailed, "插件不存在: " + id);
+    if (!manifest) return Result<std::string>::failure(ErrorCode::PluginNotFound, "插件不存在: " + id);
     const std::string panel = manifest->ui.panel;
     if (panel.empty()) return Result<std::string>::failure(ErrorCode::InvalidMetadata, "该插件未声明 ui.panel");
-    // 路径安全：禁止绝对路径与 .. 穿越
-    if (panel.find("..") != std::string::npos) return Result<std::string>::failure(ErrorCode::InvalidMetadata, "ui.panel 路径非法");
+    if (!safe_relative_file(panel)) {
+        return Result<std::string>::failure(ErrorCode::InvalidMetadata, "ui.panel 路径非法");
+    }
     std::vector<std::filesystem::path> dirs = {paths_.plugins()};
     for (const auto& d : plugin_dirs_) dirs.push_back(d);
-    for (const auto& dir : dirs) {
-        std::error_code ec;
-        if (!std::filesystem::exists(dir, ec) || ec) continue;
-        // 插件目录名不一定等于 id（约定为 id 去掉末尾类型后缀，如 bilibili.source → bilibili），
-        // 需按各子目录 plugin.json 的 id 反查，避免 equalizer.dsp 找不到 equalizer/ 目录。
-        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-            if (!entry.is_directory()) continue;
-            const std::filesystem::path manifest_file = entry.path() / "plugin.json";
-            auto mtext = read_text_file(manifest_file);
-            if (!mtext.ok()) continue;
-            const json::Value parsed = json::Value::parse(mtext.value());
-            if (parsed.is_null()) continue;
-            const json::Value mid = parsed.get("id");
-            if (!mid.is_string() || mid.as_string() != id) continue;
-            // 清单声明的面板缺失时退回同目录下的 panel.html / index.html：
-            // 插件目录只同步了一半（旧版本只写 plugin.json）时，面板仍然能打开。
-            std::vector<std::string> candidates = {panel};
-            if (panel != "panel.html") candidates.push_back("panel.html");
-            if (panel != "index.html") candidates.push_back("index.html");
-            for (const std::string& name : candidates) {
-                std::error_code fec;
-                const std::filesystem::path file = entry.path() / name;
-                if (!std::filesystem::exists(file, fec) || fec) continue;
-                auto text = read_text_file(file);
-                if (text.ok()) return text;
-            }
+    PluginManifest located;
+    const std::filesystem::path dir = find_plugin_dir(dirs, id, &located);
+    if (!dir.empty()) {
+        // 清单声明的面板缺失时退回同目录下的 panel.html / index.html：
+        // 插件目录只同步了一半（旧版本只写 plugin.json）时，面板仍然能打开。
+        std::vector<std::string> candidates = {panel};
+        if (panel != "panel.html") candidates.push_back("panel.html");
+        if (panel != "index.html") candidates.push_back("index.html");
+        for (const std::string& name : candidates) {
+            std::error_code fec;
+            const std::filesystem::path file = dir / name;
+            if (!std::filesystem::exists(file, fec) || fec) continue;
+            auto text = read_text_file(file);
+            if (text.ok()) return text;
         }
     }
     return Result<std::string>::failure(
         ErrorCode::RequestFailed,
         "未找到面板文件: " + panel + "（插件 " + id + "；请确认 <曲库>/plugins 下该插件的面板文件完整）");
+}
+
+Result<std::string> ApiDispatcher::plugin_icon_content(const std::string& id, std::string* mime) const {
+    const PluginManifest* manifest = plugins_.manifest_of(id);
+    if (!manifest) return Result<std::string>::failure(ErrorCode::PluginNotFound, "插件不存在: " + id);
+    std::string icon = manifest->icon;
+    if (icon.empty()) {
+        return Result<std::string>::failure(ErrorCode::FileNotFound, "该插件未声明 icon");
+    }
+    if (!safe_relative_file(icon)) {
+        return Result<std::string>::failure(ErrorCode::InvalidMetadata, "icon 路径非法: " + icon);
+    }
+    std::vector<std::filesystem::path> dirs = {paths_.plugins()};
+    for (const auto& d : plugin_dirs_) dirs.push_back(d);
+    const std::filesystem::path dir = find_plugin_dir(dirs, id, nullptr);
+    if (dir.empty()) return Result<std::string>::failure(ErrorCode::PluginNotFound, "找不到插件目录: " + id);
+    const std::filesystem::path file = dir / icon;
+    std::ifstream in(file, std::ios::binary);
+    if (!in) return Result<std::string>::failure(ErrorCode::FileNotFound, "图标文件不存在: " + icon);
+    std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (data.empty()) return Result<std::string>::failure(ErrorCode::FileNotFound, "图标文件为空: " + icon);
+    if (mime) *mime = mime_for_icon(icon);
+    return Result<std::string>::success(std::move(data));
+}
+
+ApiResponse ApiDispatcher::plugin_import_upload(std::string_view filename, const std::string& data,
+                                                const std::string& password, bool allow_downgrade) {
+    if (!plugin_installer_) {
+        return ApiResponse::failure(ErrorCode::UnsupportedInMode, "宿主未装配 .rdp 安装器");
+    }
+    std::string name(filename);
+    if (name.empty()) name = "plugin.rdp";
+    // 只取文件名部分，防止 ../ 穿越；非 .rdp 一律拒绝
+    name = std::filesystem::path(name).filename().u8string();
+    if (name.size() < 5 || name.compare(name.size() - 4, 4, ".rdp") != 0) {
+        return ApiResponse::failure(ErrorCode::InvalidPackage, "只接受 .rdp 插件包");
+    }
+    if (data.empty()) return ApiResponse::failure(ErrorCode::InvalidPackage, "插件包为空");
+    std::error_code ec;
+    const std::filesystem::path incoming = paths_.plugins() / ".incoming";
+    std::filesystem::create_directories(incoming, ec);
+    const std::filesystem::path target = incoming / name;
+    {
+        std::ofstream out(target, std::ios::binary | std::ios::trunc);
+        if (!out) return ApiResponse::failure(ErrorCode::InstallFailed, "无法写入导入临时文件");
+        out.write(data.data(), static_cast<std::streamsize>(data.size()));
+        out.close();
+        if (!out) return ApiResponse::failure(ErrorCode::InstallFailed, "写入导入临时文件失败");
+    }
+    ApiResponse result = plugin_installer_(target.u8string(), password, allow_downgrade);
+    std::error_code remove_ec;
+    std::filesystem::remove(target, remove_ec);
+    return result;
 }
 
 ApiResponse ApiDispatcher::h_eq(const ApiRequest& request) {
@@ -2350,6 +2450,36 @@ bool safe_id(std::string_view id) {
     return id != "." && id != "..";
 }
 
+// 权限列表（pluginapi.md 11.2）：声明了哪些、当前授权状态、风险等级
+json::Value plugin_permission_list(const PluginManifest& manifest, const SettingsStore* settings,
+                                   const std::string& pkg) {
+    json::Value list = json::Value::array();
+    for (const auto& permission : manifest.permissions) {
+        json::Value item = json::Value::object();
+        std::string mode = settings ? settings->effective_permission(pkg, permission) : std::string("ask");
+        item.set("permission", permission);
+        item.set("label", permission_label(permission));
+        item.set("risk", permission_risk(permission));
+        item.set("mode", mode);
+        item.set("granted", mode == "always" || mode == "session");
+        item.set("requires_consent", mode == "ask");
+        list.push_back(item);
+    }
+    return list;
+}
+
+// 待用户同意的权限（插件列表里打「待授权 N」标记）
+json::Value plugin_pending_permissions(const PluginManifest& manifest, const SettingsStore* settings,
+                                       const std::string& pkg) {
+    json::Value list = json::Value::array();
+    if (settings == nullptr) return list;
+    for (const auto& permission : manifest.permissions) {
+        const std::string mode = settings->effective_permission(pkg, permission);
+        if (mode != "always" && mode != "session") list.push_back(permission);
+    }
+    return list;
+}
+
 json::Value plugin_entry_json(const PluginManifest& manifest, bool enabled, bool has_impl, bool crashed) {
     json::Value v = manifest.to_json();
     v.set("id", manifest.id);
@@ -2364,6 +2494,28 @@ json::Value plugin_entry_json(const PluginManifest& manifest, bool enabled, bool
 ApiResponse ApiDispatcher::h_plugins(const ApiRequest& request) {
     const std::string id = request.segment(2);
     const std::string action = request.segment(3);
+
+    // POST /music/plugins/import：.rdp 导入（JSON {"path","password"}；原始字节走 http 层）
+    if (request.method == "POST" && (id == "import" || (id.empty() && action == "import"))) {
+        if (!plugin_installer_) {
+            return ApiResponse::failure(ErrorCode::UnsupportedInMode, "宿主未装配 .rdp 安装器");
+        }
+        const std::string path = request.body.get_string("path");
+        const std::string password = request.body.get_string("password");
+        const bool allow_downgrade = request.body.get_bool("allow_downgrade", false);
+        if (path.empty()) {
+            return ApiResponse::failure(ErrorCode::InvalidPackage,
+                                        "缺少 path；也可以 POST 原始字节到 /music/plugins/import?filename=xxx.rdp");
+        }
+        return plugin_installer_(path, password, allow_downgrade);
+    }
+
+    // 插件自更新（pluginapi.md 14.2 / 8.6.5）：当前版本仅提供手动导入，接口先明确回 1054
+    if (request.method == "POST" && !id.empty() && (action == "update" || action == "restart")) {
+        return ApiResponse::failure(ErrorCode::UnsupportedInMode,
+                                    action == "restart" ? "插件重启接口暂未提供（可先禁用再启用）"
+                                                        : "插件自更新接口暂未提供（请手动导入新 .rdp）");
+    }
 
     if (!id.empty() && action == "enabled" && request.method == "POST") {
         const json::Value* enabled_value = request.body.find("enabled");
@@ -2389,6 +2541,47 @@ ApiResponse ApiDispatcher::h_plugins(const ApiRequest& request) {
     if (!id.empty() && action == "settings") {
         // GET 读 / POST 写插件级配置
         return h_plugin_settings(request);
+    }
+
+    // 插件权限（pluginapi.md 11.2 / 14.2）：GET 看授权状态，POST {permission, mode} 改
+    if (!id.empty() && action == "permissions") {
+        const PluginManifest* manifest = plugins_.manifest_of(id);
+        if (!manifest) return ApiResponse::failure(ErrorCode::PluginNotFound, "插件不存在: " + id);
+        if (request.method == "POST") {
+            if (!settings_) return ApiResponse::failure(ErrorCode::RequestFailed, "宿主设置未装配");
+            const std::string permission = request.body.get_string("permission");
+            const std::string mode = request.body.get_string("mode");
+            if (permission.empty()) {
+                return ApiResponse::failure(ErrorCode::InvalidMetadata, "缺少 permission");
+            }
+            if (mode != "always" && mode != "session" && mode != "denied" && mode != "ask") {
+                return ApiResponse::failure(ErrorCode::InvalidMetadata,
+                                            "mode 只能是 always / session / denied / ask");
+            }
+            if (!manifest->has_permission(permission)) {
+                return ApiResponse::failure(ErrorCode::InvalidMetadata,
+                                            "插件未声明该权限: " + permission);
+            }
+            if (mode == "always" || mode == "denied") {
+                settings_->set_session_permission(id, permission, false);
+                settings_->set_plugin_permission(id, permission, mode);
+            } else if (mode == "session") {
+                settings_->set_session_permission(id, permission, true);
+            } else {   // ask：撤销（回到未授权）
+                settings_->set_session_permission(id, permission, false);
+                settings_->set_plugin_permission(id, permission, "ask");
+            }
+            auto saved = settings_->save();
+            if (!saved.ok()) return ApiResponse::from_status(saved);
+            RM_LOG_INFO("api", "插件权限变更 " + id + " / " + permission + " -> " + mode);
+        } else if (request.method != "GET") {
+            return ApiResponse::failure(ErrorCode::RequestFailed, "permissions 仅支持 GET / POST");
+        }
+        json::Value data = json::Value::object();
+        data.set("plugin_id", id);
+        data.set("permissions", plugin_permission_list(*manifest, settings_, id));
+        data.set("catalog", permission_catalog());
+        return ApiResponse::success(data);
     }
 
     if (request.method == "POST" && id.empty()) {
@@ -2472,16 +2665,19 @@ ApiResponse ApiDispatcher::h_plugins(const ApiRequest& request) {
     if (!id.empty()) {
         const PluginManifest* manifest = plugins_.manifest_of(id);
         if (!manifest) return ApiResponse::failure(ErrorCode::RequestFailed, "插件不存在: " + id);
-        return ApiResponse::success(plugin_entry_json(*manifest, plugins_.is_enabled(id),
-                                                      plugins_.has_implementation(id),
-                                                      plugins_.is_crashed(id)));
+        json::Value entry = plugin_entry_json(*manifest, plugins_.is_enabled(id),
+                                              plugins_.has_implementation(id), plugins_.is_crashed(id));
+        entry.set("pending_permissions", plugin_pending_permissions(*manifest, settings_, id));
+        return ApiResponse::success(entry);
     }
 
     json::Value list = json::Value::array();
     for (const auto& manifest : plugins_.manifests()) {
-        list.push_back(plugin_entry_json(manifest, plugins_.is_enabled(manifest.id),
-                                         plugins_.has_implementation(manifest.id),
-                                         plugins_.is_crashed(manifest.id)));
+        json::Value entry = plugin_entry_json(manifest, plugins_.is_enabled(manifest.id),
+                                              plugins_.has_implementation(manifest.id),
+                                              plugins_.is_crashed(manifest.id));
+        entry.set("pending_permissions", plugin_pending_permissions(manifest, settings_, manifest.id));
+        list.push_back(entry);
     }
     json::Value data = json::Value::object();
     data.set("total", static_cast<long long>(list.size()));
@@ -2541,6 +2737,12 @@ ApiResponse ApiDispatcher::h_plugin_settings(const ApiRequest& request) {
     json::Value caps = json::Value::array();
     for (const auto& c : manifest->capabilities) caps.push_back(c);
     data.set("capabilities", caps);
+    data.set("access", [&] {
+        json::Value access = json::Value::array();
+        for (const auto& p : manifest->permissions) access.push_back(p);
+        return access;
+    }());
+    data.set("permissions", plugin_permission_list(*manifest, settings_, id));
 
     // 当前值：内置插件暂未抽象 settings，外部插件需要时由插件自报
     json::Value values = json::Value::object();
@@ -3386,7 +3588,8 @@ ApiResponse ApiDispatcher::h_convert(const ApiRequest& request) {
     const std::string action = request.segment(2);
 
     auto invoke = [&](std::string_view op, const json::Value& params, int timeout_ms) {
-        return remote_plugin_call(endpoint, op, params, timeout_ms, hint);
+        // 统一入口：插件注册了 pluginapi 会话就经 DISPATCH，否则退回 endpoint 直连
+        return plugin_request(tool->id, endpoint, op, params, timeout_ms, hint);
     };
 
     if (action.empty() || action == "status") {
@@ -3630,6 +3833,8 @@ ApiResponse ApiDispatcher::h_backup(const ApiRequest& request) {
             selection.cookies = true;
         } else if (id == "settings") {
             selection.settings = true;
+        } else if (id == "skins" || id == "skin") {
+            selection.skins = true;
         } else {
             return ApiResponse::failure(ErrorCode::InvalidMetadata, "未知的数据类别: " + id);
         }
@@ -3650,6 +3855,7 @@ ApiResponse ApiDispatcher::h_backup(const ApiRequest& request) {
     data.set("playlists", static_cast<long long>(value.playlists));
     data.set("albums", static_cast<long long>(value.albums));
     data.set("cookies", static_cast<long long>(value.cookies));
+    data.set("skins", static_cast<long long>(value.skins));
     data.set("settings", value.settings);
     json::Value part_list = json::Value::array();
     for (const std::string& id : selection.ids()) part_list.push_back(id);
@@ -3678,6 +3884,7 @@ ApiResponse ApiDispatcher::backup_import(std::string_view filename, const std::s
     out.set("albums", static_cast<long long>(value.albums));
     out.set("covers", static_cast<long long>(value.covers));
     out.set("cookies", static_cast<long long>(value.cookies));
+    out.set("skins", static_cast<long long>(value.skins));
     out.set("settings", value.settings);
     json::Value parts = json::Value::array();
     for (const std::string& id : value.parts) parts.push_back(id);
@@ -3862,7 +4069,9 @@ Result<std::string> ApiDispatcher::export_file_for(std::string_view name) const 
 namespace {
 
 constexpr size_t kSkinBackupKeep = 12;
-constexpr size_t kSkinBackupMaxBytes = 24u * 1024u * 1024u;
+// 视频壁纸的皮肤包可以到 60 MB 上下（前端打包上限 64 MB），24 MB 会直接把「含视频的皮肤」
+// 挡在自动备份之外 —— 用户看到的就是「自动备份只存了配色，壁纸没进来」。
+constexpr size_t kSkinBackupMaxBytes = 96u * 1024u * 1024u;
 
 std::filesystem::path skin_backup_dir(const LibraryPaths& paths) { return paths.root / "skins"; }
 
@@ -3901,7 +4110,7 @@ long long file_time_seconds(const std::filesystem::path& file) {
 ApiResponse ApiDispatcher::skin_backup_upload(std::string_view filename, const std::string& data) {
     if (data.empty()) return ApiResponse::failure(ErrorCode::InvalidMetadata, "备份内容为空");
     if (data.size() > kSkinBackupMaxBytes) {
-        return ApiResponse::failure(ErrorCode::InvalidMetadata, "皮肤包超过 24 MB，不做自动备份");
+        return ApiResponse::failure(ErrorCode::InvalidMetadata, "皮肤包超过 96 MB，不做自动备份");
     }
     // 只收 zip（.rsk 就是 zip）：前两字节必须是 PK
     if (data.size() < 8 || data[0] != 'P' || data[1] != 'K') {
@@ -3922,9 +4131,12 @@ ApiResponse ApiDispatcher::skin_backup_upload(std::string_view filename, const s
         if (!out.good()) return ApiResponse::failure(ErrorCode::RequestFailed, "备份文件写入失败（磁盘满？）");
     }
 
-    // 按修改时间清理旧备份
+    // 按修改时间清理旧备份：只清「自动备份-时间戳」这一族，保留 12 份。
+    // 分皮肤备份（皮肤-<名字>.rsk）每套皮肤只有一个文件、会被新内容覆盖，
+    // 不能被总量上限顺手删掉 —— 否则皮肤越多、越早的那几套越先消失。
     struct Item { long long at; std::filesystem::path path; };
     std::vector<Item> items;
+    std::vector<Item> auto_items;
     std::filesystem::directory_iterator it(dir, ec);
     const std::filesystem::directory_iterator end;
     while (!ec && it != end) {
@@ -3933,17 +4145,18 @@ ApiResponse ApiDispatcher::skin_backup_upload(std::string_view filename, const s
         const bool regular = it->is_regular_file(fec);
         it.increment(ec);
         if (regular && ends_with_ci(path.filename().u8string(), ".rsk")) {
-            items.push_back({file_time_seconds(path), path});
+            Item item{file_time_seconds(path), path};
+            items.push_back(item);
+            if (path.filename().u8string().rfind("自动备份-", 0) == 0) auto_items.push_back(item);
         }
     }
-    if (items.size() > kSkinBackupKeep) {
-        std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.at < b.at; });
-        const size_t extra = items.size() - kSkinBackupKeep;
+    if (auto_items.size() > kSkinBackupKeep) {
+        std::sort(auto_items.begin(), auto_items.end(), [](const Item& a, const Item& b) { return a.at < b.at; });
+        const size_t extra = auto_items.size() - kSkinBackupKeep;
         for (size_t i = 0; i < extra; ++i) {
             std::error_code rm_ec;
-            std::filesystem::remove(items[i].path, rm_ec);
+            std::filesystem::remove(auto_items[i].path, rm_ec);
         }
-        items.erase(items.begin(), items.begin() + static_cast<std::ptrdiff_t>(extra));
     }
 
     json::Value result = json::Value::object();
@@ -3952,7 +4165,12 @@ ApiResponse ApiDispatcher::skin_backup_upload(std::string_view filename, const s
     result.set("dir", skin_path_text(dir));
     result.set("bytes", static_cast<long long>(data.size()));
     result.set("at", file_time_seconds(target));
-    result.set("total", static_cast<long long>(items.size()));
+    long long remaining = 0;
+    for (const auto& entry : items) {
+        std::error_code exists_ec;
+        if (std::filesystem::is_regular_file(entry.path, exists_ec) && !exists_ec) ++remaining;
+    }
+    result.set("total", remaining);
     RM_LOG_INFO("api", "皮肤自动备份 " + name + "（" + std::to_string(data.size()) + " 字节）");
     return ApiResponse::success(result);
 }
