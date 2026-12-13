@@ -1,7 +1,7 @@
 // Rad Music - 应用外壳：状态 / 播放器 / 路由 / 通用 UI
 import { API_BASE, api, esc, errText, fmtTime, fmtDuration, toast as apiToast,
   qualityLabel, qualityDetail, qualityBadge, sortQualities, qualityRank,
-  lyricLinesFromData, coverUrl, coverProxyUrl } from './api.js';
+  lyricLinesFromData, coverUrl, coverProxyUrl, IS_ANDROID } from './api.js';
 import { icon } from './icons.js';
 import { VIEWS } from './views.js';
 import { renderSettingsView, THEMES } from './settings.js';
@@ -46,7 +46,7 @@ export const state = {
   routeParams: {},
   conn: 'unknown',
   settings: {
-    theme: 'violet', color_scheme: 'dark', player_radius: 24, compact_player: false,
+    theme: 'violet', color_scheme: 'dark', player_radius: 24, dock_blur: 24, compact_player: false,
     preferred_quality: 'auto', volume: 0.8, autoplay_next: true, mv_source: '',
     hide_unavailable: false, fold_results: true, plugin_enabled: {},
     // 界面语言（.rlan 语言包 id）：zh-CN 是界面原始中文，其它值走 web/i18n.js 的翻译层
@@ -153,7 +153,9 @@ function audioEl() {
     // 注意：crossOrigin 不在这里统一设置。各音源 CDN 对 CORS 的支持不一致
     // （网易 m10 带 Access-Control-Allow-Origin、m804 不带），统一设置会导致部分音源直接拉流失败。
     // 具体在 playItem 里按主机探测后再决定（见 prepareAudioElement / probeMediaCors）。
-    audio.preload = 'metadata';
+    // 安卓后台播放时 Chromium 对 metadata 预载只会按需取一小段，网络一抖就卡；
+    // 桌面保持 metadata（省流量），安卓直接预载整首（本地/局域网源，代价很小）。
+    audio.preload = IS_ANDROID ? 'auto' : 'metadata';
     audio.volume = player.volume;
     bindAudioListeners(audio);
     player.audio = audio;
@@ -941,6 +943,8 @@ export function applySettings(settings) {
   root.dataset.theme = state.settings.theme || 'violet';
   root.dataset.scheme = state.settings.color_scheme === 'light' ? 'light' : 'dark';
   root.style.setProperty('--player-radius', (Number(state.settings.player_radius) || 0) + 'px');
+  // 竖屏底部 dock 的磨砂强度（Liquid Glass；0 = 近乎实心，40 = 强模糊）
+  root.style.setProperty('--dock-blur', Math.max(0, Math.min(48, Number(state.settings.dock_blur) || 0)) + 'px');
   // 自定义外观：颜色 / 形状 / 背景图（写在 <html> 行内变量上，覆盖主题默认值）
   applyAppearance(state.settings);
   // 炫彩皮肤：色相由定时器持续推进（不依赖 CSS 动画），速度取自外观设置
@@ -1252,11 +1256,15 @@ export function animateContentSwap(el) {
 }
 
 function syncHash() {
-  const target = '#' + state.route + (state.routeParams && state.routeParams.id ? '/' + state.routeParams.id : '');
+  // #route/id/sub：第三段给设置页的「插件详情」这类二级子页用（插件设置是独立页面，可深链）
+  const target = '#' + state.route +
+    (state.routeParams && state.routeParams.id ? '/' + state.routeParams.id : '') +
+    (state.routeParams && state.routeParams.sub ? '/' + state.routeParams.sub : '');
   if (location.hash !== target) history.replaceState(null, '', target);
 }
 
-// 解析 #route/id 形式的地址（详情页可深链、可刷新、可前进后退）
+// 解析 #route/id/sub 形式的地址（详情页可深链、可刷新、可前进后退；
+// 设置页的插件详情是 #settings/plugins/<pluginId>）
 function parseHash() {
   const raw = (location.hash || '').replace(/^#\/?/, '');
   const parts = raw.split('/').filter(Boolean).map((part) => {
@@ -1267,7 +1275,7 @@ function parseHash() {
     }
   });
   const route = parts[0] && (VIEWS[parts[0]] || parts[0] === 'settings') ? parts[0] : 'library';
-  const params = parts[1] ? {id: parts[1]} : {};
+  const params = parts[1] ? {id: parts[1], sub: parts[2] || ''} : {};
   return {route, params};
 }
 
@@ -1389,6 +1397,19 @@ async function onlineUrlFor(item, qualityId) {
 // 避免预取把播放页和统计里的当前曲目改掉。
 async function resolveItemPlayback(item, quality, {silent = false} = {}) {
   const result = {url: '', base: null, serverLoaded: false};
+  // 歌单 / 队列里的条目可能是很早以前写入的，没带封面；播放页的壁纸就是跟着
+  // current.pic 走的，缺图时只会显示渐变。先按 sha / 音源 id 回曲库里找同一条补上。
+  if (!item.pic || !item.album || !item.quality) {
+    const anchor = (state.library || []).find((track) =>
+      (item.sha && track.sha === item.sha) ||
+      (item.platform && track.platform === item.platform && item.itemId &&
+        String(track.item_id) === String(item.itemId)));
+    if (anchor) {
+      if (!item.pic && anchor.pic) item.pic = anchor.pic;
+      if (!item.album && anchor.album) item.album = anchor.album;
+      if (!item.quality && anchor.quality) item.quality = anchor.quality;
+    }
+  }
   if (item.platform === 'local') {
     if (!item.sha) throw new Error('缺少本地曲目 sha');
     result.url = audioUrl(item.sha);
@@ -3715,7 +3736,9 @@ async function init() {
   navigate(parsed.route, parsed.params);
   window.addEventListener('hashchange', () => {
     const next = parseHash();
-    if (next.route !== state.route || String(next.params.id || '') !== String((state.routeParams && state.routeParams.id) || '')) {
+    const sameId = String(next.params.id || '') === String((state.routeParams && state.routeParams.id) || '');
+    const sameSub = String(next.params.sub || '') === String((state.routeParams && state.routeParams.sub) || '');
+    if (next.route !== state.route || !sameId || !sameSub) {
       navigate(next.route, next.params);
     }
   });

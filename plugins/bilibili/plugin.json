@@ -4,7 +4,7 @@
   "type": "source",
   "platforms": ["bilibili"],
   "api_version": "1",
-  "version": "1.2.0",
+  "version": "1.4.0",
   "version_range": ">=1.0.0",
   "entry": "main.py",
   "transport": "http",
@@ -27,6 +27,8 @@
     "settings",
     "check_login",
     "login_cookie",
+    "login_qr_start",
+    "login_qr_check",
     "logout",
     "export_cookie"
   ],

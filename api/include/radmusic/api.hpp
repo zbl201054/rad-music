@@ -128,6 +128,12 @@ public:
 
     // 外部插件目录（--plugin-dir），供 /music/plugins/{id}/panel 等定位面板文件
     void set_plugin_dirs(std::vector<std::filesystem::path> dirs) { plugin_dirs_ = std::move(dirs); }
+    // .rdp 插件包安装器（宿主装配：停旧进程 → rdp::install → 重新注册 → 拉起）
+    void set_plugin_installer(
+        std::function<ApiResponse(const std::string& package_path, const std::string& password,
+                                  bool allow_downgrade)> installer) {
+        plugin_installer_ = std::move(installer);
+    }
 
     // 事件（宿主可转发给 UI / SMTC）
     std::function<void(const PlayStatus&)> on_status;
@@ -147,6 +153,11 @@ public:
     Result<std::string> audio_path_for(std::string_view sha) const;
     // 读取功能插件的面板文件内容（ui.panel），供 HTTP 层以 text/html 提供
     Result<std::string> plugin_panel_content(const std::string& id) const;
+    // 插件图标（plugindefine.json 的 icon）：供 HTTP 层以二进制发送
+    Result<std::string> plugin_icon_content(const std::string& id, std::string* mime) const;
+    // .rdp 原始字节导入（HTTP /music/plugins/import 用）：写入 .incoming 后交给安装器
+    ApiResponse plugin_import_upload(std::string_view filename, const std::string& data,
+                                     const std::string& password, bool allow_downgrade = false);
     // 封面文件（covers/<hash>.<ext>）：供 HTTP 传输层直接发送，不做 JSON 路由
     Result<std::string> cover_path_for(std::string_view name) const;
     // 远程封面代理（GET /music/img?u=...）：把远程图片下载到内存并嗅探 MIME。
@@ -274,6 +285,8 @@ private:
     std::vector<std::string> source_priority_;
     EqState eq_;
     std::vector<std::filesystem::path> plugin_dirs_;   // --plugin-dir 列表（定位插件面板文件）
+    std::function<ApiResponse(const std::string& package_path, const std::string& password, bool allow_downgrade)>
+        plugin_installer_;   // 由宿主注入：.rdp 安装（含停旧进程 / 重新注册 / 拉起）
     unsigned long long image_seq_ = 0;                 // 远程图片代理的临时文件名序号（单线程递增）
 };
 

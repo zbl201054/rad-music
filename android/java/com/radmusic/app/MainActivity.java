@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.DownloadManager;
 import android.content.ActivityNotFoundException;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
@@ -18,6 +19,8 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.MediaStore;
+import android.util.Base64;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -440,8 +443,50 @@ public class MainActivity extends Activity {
         if (web.getPaddingBottom() != ime) web.setPadding(0, 0, 0, Math.max(0, ime));
     }
 
-    private String guessFileName(String contentDisposition, String url) {
-        String fallback = "radmusic-" + System.currentTimeMillis();
+    /** 页面通过 saveFile 落盘时用：去掉路径分隔符与 Windows/Android 都不接受的字符 */
+    private static String sanitizeFileName(String name) {
+        String clean = name == null ? "" : name.trim();
+        clean = clean.replaceAll("[\\\\/:*?\"<>|\\x00-\\x1f]", "_");
+        if (clean.isEmpty()) clean = "radmusic-" + System.currentTimeMillis();
+        if (clean.length() > 120) {
+            int dot = clean.lastIndexOf('.');
+            String ext = dot > 0 && clean.length() - dot <= 12 ? clean.substring(dot) : "";
+            clean = clean.substring(0, 120 - ext.length()) + ext;
+        }
+        return clean;
+    }
+
+    private static String mimeOf(String name) {
+        String lower = name == null ? "" : name.toLowerCase(java.util.Locale.ROOT);
+        if (lower.endsWith(".rsk") || lower.endsWith(".zip") || lower.endsWith(".rdmbak")) {
+            return "application/zip";
+        }
+        if (lower.endsWith(".rlan") || lower.endsWith(".json")) return "application/json";
+        if (lower.endsWith(".txt")) return "text/plain";
+        if (lower.endsWith(".mp4")) return "video/mp4";
+        if (lower.endsWith(".gif")) return "image/gif";
+        return "application/octet-stream";
+    }
+
+    private void toastOnUi(final int resId) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                Toast.makeText(MainActivity.this, resId, Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
+    private void toastOnUi(final String text) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                Toast.makeText(MainActivity.this, text, Toast.LENGTH_LONG).show();
+            }
+        });
+    }
+
+    private String guessFileName(String contentDisposition, String url) {        String fallback = "radmusic-" + System.currentTimeMillis();
         if (contentDisposition != null) {
             String[] parts = contentDisposition.split(";");
             for (String part : parts) {
@@ -848,6 +893,122 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void reloadCookies() {
             com.radmusic.app.plugin.PluginBridge.reloadCookies();
+        }
+
+        /**
+         * 把页面生成的二进制（.rsk 皮肤包 / .rlan 语言包 / Cookie 文本）保存到系统「下载」。
+         *
+         * WebView 里 &lt;a download href="blob:…"&gt; 的下载监听只会拿到一个 blob: 地址，
+         * DownloadManager 取不了，表现就是「点了导出没反应」。安卓不支持直接写文件，
+         * 由页面把字节转 base64 交给这里写 MediaStore。
+         */
+        @JavascriptInterface
+        public void saveFile(final String filename, final String base64) {
+            if (filename == null || filename.trim().isEmpty() || base64 == null || base64.isEmpty()) {
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        Toast.makeText(MainActivity.this, R.string.download_failed, Toast.LENGTH_SHORT).show();
+                    }
+                });
+                return;
+            }
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    final String safeName = sanitizeFileName(filename);
+                    byte[] bytes;
+                    try {
+                        bytes = Base64.decode(base64, Base64.DEFAULT);
+                    } catch (Throwable t) {
+                        Log.e(TAG, "保存文件：base64 解码失败", t);
+                        toastOnUi(R.string.download_failed);
+                        return;
+                    }
+                    try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            ContentValues values = new ContentValues();
+                            values.put(MediaStore.MediaColumns.DISPLAY_NAME, safeName);
+                            values.put(MediaStore.MediaColumns.MIME_TYPE, mimeOf(safeName));
+                            values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                            Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                            if (uri == null) throw new java.io.IOException("MediaStore 未返回 uri");
+                            try (java.io.OutputStream out = getContentResolver().openOutputStream(uri)) {
+                                if (out == null) throw new java.io.IOException("无法打开输出流");
+                                out.write(bytes);
+                            }
+                            toastOnUi(getString(R.string.download_started, safeName));
+                            return;
+                        }
+                        // Android 9 及以下：能写公共下载目录就写，不能写就落到应用外部目录并告知路径
+                        java.io.File target = null;
+                        if (checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                                == PackageManager.PERMISSION_GRANTED) {
+                            target = new java.io.File(
+                                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), safeName);
+                        } else {
+                            java.io.File dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                            if (dir != null) target = new java.io.File(dir, safeName);
+                        }
+                        if (target == null) throw new java.io.IOException("没有可写目录");
+                        java.io.File parent = target.getParentFile();
+                        if (parent != null && !parent.exists() && !parent.mkdirs()) {
+                            throw new java.io.IOException("无法创建目录");
+                        }
+                        try (java.io.FileOutputStream out = new java.io.FileOutputStream(target)) {
+                            out.write(bytes);
+                        }
+                        toastOnUi("已保存：" + target.getAbsolutePath());
+                    } catch (Throwable t) {
+                        Log.e(TAG, "保存文件失败：" + safeName, t);
+                        toastOnUi(R.string.download_failed);
+                    }
+                }
+            }, "save-file").start();
+        }
+
+        /**
+         * 打开系统文件管理器。应用私有目录（曲库 / 皮肤备份）不在 DocumentsUI 的可见范围，
+         * 能做的只有把用户带到「下载」或存储根目录；私有路径由页面另行展示与复制。
+         */
+        @JavascriptInterface
+        public void openFolder(final String path) {
+            handler.post(new Runnable() {
+                @Override
+                public void run() {
+                    String text = path == null ? "" : path;
+                    String[] candidates = text.toLowerCase().contains("download")
+                            ? new String[]{
+                                "content://com.android.externalstorage.documents/document/primary%3ADownload",
+                                "content://com.android.externalstorage.documents/root/primary"}
+                            : new String[]{
+                                "content://com.android.externalstorage.documents/root/primary",
+                                "content://com.android.externalstorage.documents/document/primary%3ADownload"};
+                    for (String candidate : candidates) {
+                        try {
+                            Intent intent = new Intent(Intent.ACTION_VIEW);
+                            intent.setDataAndType(Uri.parse(candidate),
+                                    candidate.contains("/root/") ? "vnd.android.document/root"
+                                                                 : "vnd.android.document/directory");
+                            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            startActivity(intent);
+                            return;
+                        } catch (Throwable ignored) {
+                            // 换下一个入口
+                        }
+                    }
+                    // 没有可用的文件管理器：至少给出系统下载目录
+                    try {
+                        Intent intent = new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS);
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(intent);
+                        return;
+                    } catch (Throwable ignored) {
+                        // 继续兜底
+                    }
+                    Toast.makeText(MainActivity.this, R.string.no_file_picker, Toast.LENGTH_SHORT).show();
+                }
+            });
         }
 
         /**

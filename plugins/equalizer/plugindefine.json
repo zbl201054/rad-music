@@ -1,0 +1,32 @@
+{
+  "name": "均衡器音效",
+  "pakagename": "com.radmusic.equalizer",
+  "api_version": "1",
+  "version": "0.2.0",
+  "developer": "Rad Music",
+  "description": "接入宿主音频链的均衡器面板（10 段 EQ / 预设）",
+  "op": [
+    "eq"
+  ],
+  "functions": [
+    "eq"
+  ],
+  "access": [
+    "audio_dsp",
+    "ui"
+  ],
+  "sec": null,
+  "icon": "icon.png",
+  "ui": {
+    "panel": "panel.html"
+  },
+  "sidebar": {
+    "enabled": true,
+    "title": "均衡器",
+    "order": 60
+  },
+  "limits": {
+    "max_concurrency": 1,
+    "qps": 10
+  }
+}

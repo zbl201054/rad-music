@@ -363,7 +363,7 @@ std::string HttpResponse::to_string() const {
     if (!has_content_type) out += "Content-Type: application/json; charset=utf-8\r\n";
     if (!has_content_length) {
         out += "Content-Length: ";
-        out += std::to_string(body.size());
+        out += std::to_string(has_body_file() ? body_length : body.size());
         out += "\r\n";
     }
     if (!has_connection) out += "Connection: close\r\n";
@@ -505,21 +505,23 @@ HttpResponse make_file_response(const std::string& file_path, const std::string&
     response.reason = http_reason_phrase(response.status);
     response.set_header("Content-Type", mime);
     response.set_header("Accept-Ranges", "bytes");
+    response.set_header("Content-Length", std::to_string(static_cast<unsigned long long>(length)));
     if (partial) {
         response.set_header("Content-Range", "bytes " + std::to_string(start) + "-" +
                                                   std::to_string(end) + "/" + std::to_string(total));
     }
 
     if (length > 0) {
-        std::ifstream in(file, std::ios::binary);
-        if (!in) {
+        std::ifstream probe(file, std::ios::binary);
+        if (!probe) {
             return HttpResponse::json(
                 ApiResponse::failure(ErrorCode::FileNotFound, not_found).to_json(), 404);
         }
-        in.seekg(static_cast<std::streamoff>(start), std::ios::beg);
-        response.body.resize(length);
-        in.read(&response.body[0], static_cast<std::streamsize>(length));
-        response.body.resize(static_cast<size_t>(in.gcount()));
+        // 不预读：交给 send_response 按块发送。拖动进度条 / 后台连续切歌时，
+        // 单线程服务端也不会为了拼一个完整响应把几十 MB 压在内存里。
+        response.body_file = file;
+        response.body_offset = start;
+        response.body_length = length;
     }
     return response;
 }
@@ -545,15 +547,16 @@ HttpResponse make_cover_response(const std::string& file_path) {
     else if (ext == ".bmp") response.set_header("Content-Type", "image/bmp");
     else response.set_header("Content-Type", "image/jpeg");
     response.set_header("Cache-Control", "public, max-age=86400");
-    response.body.resize(static_cast<size_t>(total));
+    response.set_header("Content-Length", std::to_string(static_cast<unsigned long long>(total)));
     if (total > 0) {
-        std::ifstream in(file, std::ios::binary);
-        if (!in) {
+        std::ifstream probe(file, std::ios::binary);
+        if (!probe) {
             return HttpResponse::json(
                 ApiResponse::failure(ErrorCode::FileNotFound, "封面文件不可读").to_json(), 404);
         }
-        in.read(&response.body[0], static_cast<std::streamsize>(total));
-        response.body.resize(static_cast<size_t>(in.gcount()));
+        response.body_file = file;
+        response.body_offset = 0;
+        response.body_length = static_cast<std::size_t>(total);
     }
     return response;
 }
@@ -591,15 +594,16 @@ HttpResponse make_export_download_response(const std::string& file_path) {
                                                       : "application/octet-stream");
     response.set_header("Content-Disposition",
                         "attachment; filename=\"" + ascii + "\"; filename*=UTF-8''" + encoded);
-    response.body.resize(static_cast<size_t>(total));
+    response.set_header("Content-Length", std::to_string(static_cast<unsigned long long>(total)));
     if (total > 0) {
-        std::ifstream in(file, std::ios::binary);
-        if (!in) {
+        std::ifstream probe(file, std::ios::binary);
+        if (!probe) {
             return HttpResponse::json(
                 ApiResponse::failure(ErrorCode::FileNotFound, "导出文件不可读").to_json(), 404);
         }
-        in.read(&response.body[0], static_cast<std::streamsize>(total));
-        response.body.resize(static_cast<size_t>(in.gcount()));
+        response.body_file = file;
+        response.body_offset = 0;
+        response.body_length = static_cast<std::size_t>(total);
     }
     return response;
 }
@@ -1051,6 +1055,31 @@ bool HttpServer::poll_once(int timeout_ms) {
             if (n <= 0) break;
             sent += static_cast<size_t>(n);
         }
+        // 大文件：头部发完再按块读发，绝不把整个音频 / 视频读进内存。
+        // 客户端提前断开（拖动进度条、切歌）时 read/send 会失败，直接停就行。
+        if (!header_only && response.has_body_file() && sent == raw.size()) {
+            std::ifstream file(response.body_file, std::ios::binary);
+            if (file) {
+                file.seekg(static_cast<std::streamoff>(response.body_offset), std::ios::beg);
+                std::vector<char> chunk(64 * 1024);
+                std::uint64_t remain = response.body_length;
+                while (remain > 0) {
+                    const size_t want = static_cast<size_t>(
+                        std::min<std::uint64_t>(remain, static_cast<std::uint64_t>(chunk.size())));
+                    file.read(chunk.data(), static_cast<std::streamsize>(want));
+                    const std::streamsize got = file.gcount();
+                    if (got <= 0) break;
+                    size_t off = 0;
+                    while (off < static_cast<size_t>(got)) {
+                        const int n = ::send(client, chunk.data() + off,
+                                             static_cast<int>(static_cast<size_t>(got) - off), 0);
+                        if (n <= 0) return;
+                        off += static_cast<size_t>(n);
+                    }
+                    remain -= static_cast<std::uint64_t>(got);
+                }
+            }
+        }
         impl_->last_status = static_cast<uint16_t>(response.status);
     };
 
@@ -1328,6 +1357,30 @@ bool HttpServer::poll_once(int timeout_ms) {
             // GET /music/plugins/{id}/panel：发送功能插件的面板 HTML（ui.panel），宿主以 text/html 提供
             if (request.method == "GET" && request.path.rfind("/music/plugins/", 0) == 0) {
                 const std::string tail = request.path.substr(std::strlen("/music/plugins/"));  // "<id>/panel"
+                // GET /music/plugins/{id}/icon：插件图标（plugindefine.json 的 icon，二进制）
+                const std::string icon_marker = "/icon";
+                if (tail.size() > icon_marker.size() &&
+                    tail.compare(tail.size() - icon_marker.size(), icon_marker.size(), icon_marker) == 0) {
+                    const std::string icon_id = tail.substr(0, tail.size() - icon_marker.size());
+                    std::string mime;
+                    auto icon = impl_->dispatcher->plugin_icon_content(icon_id, &mime);
+                    if (icon.ok()) {
+                        HttpResponse icon_resp;
+                        icon_resp.status = 200;
+                        icon_resp.reason = "OK";
+                        icon_resp.body = icon.value();
+                        icon_resp.set_header("Content-Type", mime);
+                        icon_resp.set_header("Cache-Control", "public, max-age=86400");
+                        icon_resp.set_header("Access-Control-Allow-Origin", "*");
+                        send_response(icon_resp);
+                    } else {
+                        send_response(HttpResponse::json(
+                            ApiResponse::failure(icon.status().code, icon.status().message).to_json(), 404));
+                    }
+                    close_socket(client);
+                    ++impl_->served;
+                    return true;
+                }
                 const std::string marker = "/panel";
                 if (tail.size() > marker.size() &&
                     tail.compare(tail.size() - marker.size(), marker.size(), marker) == 0) {
@@ -1360,9 +1413,11 @@ bool HttpServer::poll_once(int timeout_ms) {
             const bool is_skin_backup = (request.method == "POST" && request.path == "/music/skin/backup");
             // 动态壁纸上传：POST /music/wallpaper?filename=xxx.mp4，body 是原始字节
             const bool is_wallpaper_upload = (request.method == "POST" && request.path == "/music/wallpaper");
+            // .rdp 插件包导入：POST /music/plugins/import?filename=xxx.rdp&password=...，body 是原始字节
+            const bool is_plugin_import = (request.method == "POST" && request.path == "/music/plugins/import");
             const bool is_upload =
                 (request.method == "POST" && request.path == "/music/import/upload") || is_share_import ||
-                is_backup_import || is_skin_backup || is_wallpaper_upload;
+                is_backup_import || is_skin_backup || is_wallpaper_upload || is_plugin_import;
             const size_t max_body = is_upload ? kMaxRequestBodyBytes : (8u * 1024u * 1024u);
             if (request.content_length > max_body) {
                 send_response(HttpResponse::text("请求体过大", 413));
@@ -1375,7 +1430,12 @@ bool HttpServer::poll_once(int timeout_ms) {
                     const std::string filename = request.query_value("filename", "upload.bin");
                     const std::string password = request.query_value("password", "");
                     ApiResponse uploaded;
-                    if (is_skin_backup) {
+                    if (is_plugin_import) {
+                        const std::string allow = request.query_value("allow_downgrade", "");
+                        const bool allow_downgrade = allow == "1" || allow == "true" || allow == "yes";
+                        uploaded = impl_->dispatcher->plugin_import_upload(filename, request.body, password,
+                                                                          allow_downgrade);
+                    } else if (is_skin_backup) {
                         uploaded = impl_->dispatcher->skin_backup_upload(filename, request.body);
                     } else if (is_wallpaper_upload) {
                         uploaded = impl_->dispatcher->wallpaper_upload(filename, request.body);

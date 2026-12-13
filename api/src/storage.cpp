@@ -137,6 +137,8 @@ Status LibraryPaths::ensure_layout() const {
         audio_cache(), stream_cache(), lyric_cache(),  cover_cache(), tmp(),
         // v0.10：歌单 / 专辑 / MV / 日志（新增目录，旧曲库升级后自动补齐）
         library(),     playlists(),   albums(),         mv(),         logs(),
+        // 插件可写数据目录（pluginapi.md 3.3）
+        plugin_data(),
     };
     for (const auto& d : dirs) {
         std::filesystem::create_directories(d, ec);

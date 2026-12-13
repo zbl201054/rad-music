@@ -8,6 +8,8 @@
 //   playlists/albums.json      收藏专辑
 //   cookies/cookies.json       各音源 Cookie（登录态，等同于凭据）
 //   settings/settings.json     宿主设置（主题 / 语言 / 播放偏好 / 插件开关）
+//   skins/*.rsk                皮肤自动备份（含视频壁纸的完整皮肤包）
+//   skins/wallpapers/*         自定义外观 / 皮肤引用的动态壁纸文件
 //
 // 「音乐」只带曲目信息与封面，**不含音频文件**：整库音频动辄几 GB，塞进备份后
 // 既传不上来（WebView 上传受内存与 512 MB 上限约束），也没必要 —— 音频迁移有专门的
@@ -35,8 +37,9 @@ struct BackupSelection {
     bool playlists = false;   // 歌单 + 专辑
     bool cookies = false;     // 各音源 Cookie
     bool settings = false;    // 宿主设置
+    bool skins = false;       // 皮肤（skins/*.rsk）与动态壁纸文件
 
-    bool any() const { return library || playlists || cookies || settings; }
+    bool any() const { return library || playlists || cookies || settings || skins; }
     std::vector<std::string> ids() const;   // ["library", ...]
 };
 
@@ -62,6 +65,7 @@ struct BackupExportResult {
     int playlists = 0;
     int albums = 0;
     int cookies = 0;
+    int skins = 0;
     bool settings = false;
 };
 
@@ -83,6 +87,7 @@ struct BackupImportResult {
     int albums = 0;
     int covers = 0;
     int cookies = 0;
+    int skins = 0;
     bool settings = false;
     json::Value manifest = json::Value::object();
     std::vector<std::string> messages;   // 逐条说明（跳过原因 / 失败项），最多 50 条

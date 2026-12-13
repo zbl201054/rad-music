@@ -56,7 +56,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.14.0"
+VERSION = "0.15.0"
 
 BASE = "https://music.163.com"
 USER_AGENT = (
@@ -586,6 +586,7 @@ class NeteaseClient(object):
         self._mvs = TTLCache(256)
         self._account = {"expire_at": 0.0, "value": None}
         self._account_lock = threading.Lock()
+        self._last_qr_code = None   # 上一次轮询到的扫码状态码（只在变化时写日志）
         # 暴露给设置面板（不含 cookie，cookie 由专用 op 管理）
         self.config = {
             "qps": self.limiter.qps,
@@ -604,6 +605,10 @@ class NeteaseClient(object):
             "Referer": BASE + "/",
             "Accept": "application/json, text/plain, */*",
             "Accept-Language": "zh-CN,zh;q=0.9",
+            # 扫码轮询是 GET + 固定 URL，网易云前面的 CDN / 网关会把「还没被扫」的
+            # 801 缓存下来，之后无论手机上确认了多少次都还是 801。明说不缓存。
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
         }
         cookie_text = self.cookies.to_string()
         if cookie_text:
@@ -763,7 +768,11 @@ class NeteaseClient(object):
         return {
             "platform": "netease",
             "key": key,
+            # url 是宿主设置面板统一读取的字段；qr_url 保留给内嵌登录页
+            "url": qr_url,
             "qr_url": qr_url,
+            "status": "waiting",
+            "hint": "打开网易云音乐 App 扫码，并在手机上确认登录",
             # 二维码由登录页本地绘制（见 LOGIN_PAGE 里的 renderQr）：不再依赖 api.qrserver.com
             # 这类外部图床 —— 图床不通时整页只能显示一行「加载失败」，等于扫码登录不可用。
             "expires_in": 300,
@@ -778,7 +787,10 @@ class NeteaseClient(object):
             raise PluginError(1007, "缺少 key（请先调用 login_qr_start）")
         payload = self._http(
             "/api/login/qrcode/client/login",
-            params={"key": key, "type": 1},
+            # timestamp 是关键：轮询是 GET + 固定查询串，网关会缓存第一次的 801，
+            # 手机上点完确认也永远拿不到 802/803（现象就是「一直卡在等待扫码」）。
+            # 带上毫秒时间戳让每次请求都是不同的 URL，才能看到真实状态。
+            params={"key": key, "type": 1, "timestamp": int(time.time() * 1000)},
             action="查询扫码状态",
             validate=False,
         )
@@ -788,13 +800,23 @@ class NeteaseClient(object):
             801: ("waiting", "等待手机网易云扫码"),
             802: ("scanned", "已扫码，请在手机上确认登录"),
             803: ("success", "登录成功"),
+            # 8821 = 账号级风控（要求行为验证码），扫码链路本身是通的（能看到 802），
+            # 但服务端拒绝签发 MUSIC_U。换 UA / 换协议都绕不过，只能改用 Cookie。
+            8821: ("blocked", "网易云风控要求行为验证（8821），扫码登录被拒绝：请改用 Cookie 登录"),
         }
         state, message = states.get(code, ("unknown", str(payload.get("message") or "未知状态")))
+        # 状态只在变化时记一行：排查「扫了没反应」时能直接看出轮询拿到了什么
+        if code != self._last_qr_code:
+            self._last_qr_code = code
+            log("扫码状态 -> %s（%s）" % (code, state))
         data = {
             "platform": "netease",
             "key": key,
             "code": code,
             "state": state,
+            # 宿主设置面板统一读 status / hint；state 保留给内嵌登录页
+            "status": state,
+            "hint": message,
             "message": message,
             "logged_in": False,
         }
@@ -808,6 +830,7 @@ class NeteaseClient(object):
                 "vip": account["vip"],
                 "avatar": account["avatar"],
                 "cookie_saved": self._persist_cookie(),
+                "login": account,
             })
         return data
 
@@ -3023,6 +3046,44 @@ def ping_existing(host, port, timeout=0.6):
     return bool(payload and payload.get("platform") == "netease")
 
 
+def _attach_pluginapi(server):
+    """接入 pluginapi（pluginapi.md 8.x）：宿主启用时把 DISPATCH 转到 handle_request。
+
+    SDK 缺失 / 宿主未启用 pluginapi 时返回 None，插件继续用旧的 /request 协议，
+    这样新旧宿主都能跑（过渡期兼容策略见附录 D）。
+    """
+    try:
+        from reliance import radplugin
+    except Exception as error:  # noqa: BLE001 - 目录不全时别把插件带崩
+        log("pluginapi SDK 不可用：%r" % (error,))
+        return None
+
+    def _shutdown():
+        try:
+            server.shutdown()
+        except Exception:  # noqa: BLE001 - 已经停了就别管
+            pass
+
+    bridge = radplugin.attach("com.radmusic.netease", handle_request, version=VERSION,
+                              shutdown=_shutdown, log=log)
+    if bridge is not None and isinstance(bridge.settings, dict):
+        # 宿主设置（settings.json → plugin_settings[pakagename]）优先于本地 config.json
+        cfg = bridge.settings
+        if "qps" in cfg:
+            CLIENT.limiter.qps = max(1, as_int(cfg.get("qps"), 6))
+            CLIENT.config["qps"] = CLIENT.limiter.qps
+        if "timeout_seconds" in cfg:
+            CLIENT.timeout = max(3, as_int(cfg.get("timeout_seconds"), 20))
+            CLIENT.config["timeout_seconds"] = CLIENT.timeout
+        if "retries" in cfg:
+            CLIENT.retries = max(0, as_int(cfg.get("retries"), 2))
+            CLIENT.config["retries"] = CLIENT.retries
+        log("已应用宿主设置：qps=%s timeout=%s retries=%s"
+            % (CLIENT.config.get("qps"), CLIENT.config.get("timeout_seconds"),
+               CLIENT.config.get("retries")))
+    return bridge
+
+
 def main():
     parser = argparse.ArgumentParser(description="Rad Music 网易云播放源插件")
     parser.add_argument("--host", default="127.0.0.1")
@@ -3081,12 +3142,15 @@ def main():
 
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     server.daemon_threads = True
+    bridge = _attach_pluginapi(server)
     print("Rad Music 网易云插件已启动：http://%s:%d" % (args.host, args.port), flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if bridge is not None:
+            bridge.stop()
         server.server_close()
         log("插件退出")
     return 0

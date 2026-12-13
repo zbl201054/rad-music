@@ -331,40 +331,77 @@ curl -X POST http://127.0.0.1:8765/music/search \
 
 ### 插件机制
 
-播放源插件是**独立进程**，通过本地 HTTP JSON-RPC 与宿主通信；`plugin.json` 声明平台、能力、音质与启动命令。**仓库内每个插件占 `plugins/` 下的一个子目录**：三个 `type: "source"` 的 Python 插件，以及两个 `type: "function"` 插件 —— 调音面板（只有 `panel.html`，由后端托管，不开进程）和格式转换（`panel.html` + 独立进程，面板只是壳，转码后端跑在 8852）。
+插件以 `.rdp` 包分发（ZIP 容器），包根是 `plugindefine.json` + `main.<ext>` + `icon.*`，解包到 `<root>/plugins/<pakagename>/`。宿主与插件之间的数据交换统一走 **pluginapi 服务**（回环 `127.0.0.1:8730`，宿主内独立线程），插件不再直接调用宿主接口。
 
 ```json
 {
-  "id": "netease.source",
   "name": "网易云音乐",
-  "type": "source",
-  "platforms": ["netease"],
+  "pakagename": "com.radmusic.netease",
   "api_version": "1",
-  "entry": "main.py",
+  "version": "0.15.0",
+  "developer": "Rad Music",
+  "op": ["search", "get_song", "get_url", "get_qualities", "get_lyric", "get_pic", "get_playlist"],
+  "platform": ["netease"],
+  "musicversion": { "quality_levels": [
+    { "id": "lossless", "label": "无损", "level": "lossless", "codec": "flac", "lossless": true }
+  ] },
+  "access": ["network", "account", "library_read"],
+  "settings": ["qps", "timeout_seconds", "retries"],
+  "icon": "icon.png",
+  "sidebar": false,
   "transport": "http",
   "endpoint": "http://127.0.0.1:8848",
-  "command": ["python", "main.py", "--port", "8848"],
-  "capabilities": ["search", "get_song", "get_url", "get_qualities", "get_lyric", "get_pic"]
+  "command": ["python", "main.py", "--port", "8848"]
 }
 ```
 
-- 插件只需实现 `GET /health`、`POST /request`（`{"op": "...", "params": {...}}`），可选 `GET /login` 提供登录页。
-- 宿主按 `capabilities` 路由 `request`，未声明的 op 返回 `1012`；音质等级由插件声明，宿主只做归一化比较，不编造平台音质。
-- 宿主会扫描插件目录下**每个子目录的 `plugin.json`**；`source` 插件若声明 `transport: "http"` 就必须有 `endpoint`，功能插件可只提供 `panel.html`，清单校验失败则跳过并记日志。
-- 功能插件也可以声明 `transport: "http"` + `endpoint` + `command`：宿主会像播放源插件一样探活并自动拉起它（`step_plugin_autostart`），面板通过宿主转发请求（业务接口，如 `/music/convert/*`），功能插件就拥有了自己的后端进程（例如 `ffmpeg.tools` 的 `/music/convert/*`）。
-- 新增音源 = 在 `plugins/` 下加一个目录 + `plugin.json` + 实现，无需改动后端。
+**协议与通道**
 
-**已内置的四个插件：**
+- 插件进程由宿主拉起，环境变量下发 `RAD_PLUGINAPI_URL` / `RAD_PLUGINAPI_TOKEN` / `RAD_PLUGIN_PAKAGENAME` / `RAD_PLUGIN_DIR` / `RAD_PLUGIN_DATA_DIR` / `RAD_PLUGIN_LOG_DIR` / `RAD_HOST_VERSION`。
+- 插件启动后向 `POST /v1/register` 注册（token 鉴权），报告自己的 `callback`（`http://127.0.0.1:<随机端口>/dispatch`）；之后宿主调用插件 op 一律 `POST <callback>`，即 **DISPATCH**。
+- 插件 → 宿主 用 `POST /v1/call`（`service` = `GET` / `ACCESS` / `PUSH` / `NOTICE` / `OPEN` …），由 pluginapi 鉴权、限流后交给宿主主线程执行（单线程核心不直接跑在服务线程里）。
+- 未声明的 `op` 返回 `1012`；未声明的 `access` 权限返回 `1053`；插件未注册/未就绪 `1055`；超时 `1010`；限流 `1014`。
+- 过渡兼容：插件自己的 `GET /health`、`POST /request` 仍然保留，旧宿主（含安卓内置 Java 音源）或未注册会话时宿主退回直连调用。
 
-| 插件 | 端口 | 平台 | 类型 | 主要能力 |
+**插件 SDK（Python）**
+
+`plugins/_sdk/radplugin.py` 是 host 侧协议的最小实现，每个 Python 插件的 `reliance/radplugin.py` 是同一份拷贝。插件只需一行接入：
+
+```python
+from reliance import radplugin
+bridge = radplugin.attach("com.radmusic.netease", handle_request, version=VERSION,
+                          shutdown=lambda: server.shutdown(), log=log)
+```
+
+注册成功后可读 `bridge.settings`（宿主 `settings.json → plugin_settings[pakagename]` 的值，优先于本地 `config.json`），也可 `bridge.call("GET", "music", {"action": "status"})` 读取宿主数据。
+
+**权限与用户同意（pluginapi.md 11.2）**
+
+- `access` 里的权限必须在用户同意后才能使用：未授权 → `1053`，回包里带 `requires_consent / permission / label / risk / reason`，插件侧 SDK 会打一行提示。
+- 三档授权：**始终允许**（`always`，落 `<root>/settings.json → plugin_permissions[pakagename][permission]`）、**仅本次运行**（`session`，只在当前宿主进程内有效，重启回到未授权）、**拒绝**（`denied`，落盘；之后调用直接 `1053` 且不再询问）。
+- 设置 → 插件 → 设置（权限授权）：每个声明过的权限一个下拉，改完立即生效；插件列表用「待授权 N」标出还没同意过的权限。
+- 接口：`GET /music/plugins/{pakagename}/permissions` 查看，`POST` 改 `{permission, mode}`（`always|session|denied|ask`，`ask` = 撤销）。
+- 未声明的权限一律 `1053`；清单里出现未知权限名（拼错）会在导入/安装阶段按 `1041` 拒绝，避免「以为授权了其实没生效」。
+
+**安装 / 升级 / 卸载**
+
+- `POST /music/plugins/import?filename=x.rdp[&password=…]`（原始字节）或 JSON `{"path": "...", "password": "..."}`：校验 ZIP 结构 → 读清单 → 加密包校验 `SHA-256(密码 + sec) == secsha` → 解包到 `.staging` → 原子安装（旧版本挪进 `.backup`，失败回滚）。
+- 加密包明文只允许 `plugindefine.json` / `icon` / `payload.rdpenc`；载荷是内层 ZIP，AES-256-GCM（PBKDF2-HMAC-SHA256 310000 次，AAD 绑定包名与版本）。
+- 同版本重装 `1044`，降级默认 `1044`（`allow_downgrade=1` 可强制），包结构不安全 `1042`，密钥错误 `1043`，清单非法 `1041`。
+- 已安装插件列表 `GET /music/plugins`；详情/启停/设置/面板/图标：`/music/plugins/{pakagename}[/enabled|/settings|/panel|/icon]`；卸载 `DELETE /music/plugins/{pakagename}`。
+- 升级保留 `<root>/plugin-data/<pakagename>/`（日志、缓存、数据库）；设置值按 pakagename 存在宿主 `settings.json`，旧 id（`netease.source` 等）会自动迁移到新包名。
+
+**已内置的五个插件：**
+
+| 插件（pakagename） | 端口 | 平台 | 类型 | 主要能力 |
 | --- | --- | --- | --- | --- |
-| `netease.source`（网易云音乐） | 8848 | netease | source | 搜索/歌曲/播放地址/音质/歌词/封面/歌单/专辑/歌手/MV/登录 |
-| `bilibili.source`（哔哩哔哩） | 8849 | bilibili | source | 搜索/歌曲/播放地址/音质/歌词/封面/歌单/MV/登录 |
-| `recommend.assistant`（智能推荐） | 8850 | recommend | source | 每日推荐/漫游/探索/相似/心情电台/推荐流/偏好/反馈 |
-| `equalizer.dsp`（调音面板） | — | — | function | `panel.html`，由 `/music/plugins/{id}/panel` 托管，Web Audio 链路在前端 |
-| `ffmpeg.tools`（格式转换） | 8852 | — | function | `panel.html` + 独立进程：`convert` / `formats` / `install` / `status` / `cancel`，调用 ffmpeg 批量转码，缺 ffmpeg 时自动下载 |
+| `com.radmusic.netease`（网易云音乐） | 8848 | netease | source | 搜索/歌曲/播放地址/音质/歌词/封面/歌单/专辑/歌手/MV/登录 |
+| `com.radmusic.bilibili`（哔哩哔哩） | 8849 | bilibili | source | 搜索/歌曲/播放地址/音质/歌词/封面/歌单/MV/登录 |
+| `com.radmusic.recommend`（智能推荐） | 8850 | recommend | source | 每日推荐/漫游/探索/相似/心情电台/推荐流/偏好/反馈（读兄弟插件清单，数据经宿主/回环转发） |
+| `com.radmusic.equalizer`（调音面板） | — | — | function | `functions: ["eq"]`，`panel.html` 由 `/music/plugins/{id}/panel` 托管，Web Audio 链路在前端 |
+| `com.radmusic.ffmpeg`（格式转换） | 8852 | — | function | `functions: ["convert"]`，面板只是壳，转码后端在独立进程，缺 ffmpeg 时自动下载 |
 
-> 仓库早期文档曾建议按 `plugins/source/`、`plugins/function/` 分层摆放，但该约定从未在代码中落地，实际始终为扁平目录。本文档以当前代码结构为准。
+> 宿主仍会读旧 `plugin.json`（字段映射见 `api/pluginapi.md` 附录 D），用于兼容安卓内置 Java 音源与尚未迁移的目录；新插件一律写 `plugindefine.json`。
 
 ### 测试
 
@@ -377,10 +414,10 @@ build/radmusic_tests.exe -v           # 列出每个用例名
 
 `FILTER=` 是旧文档里的错写法：Makefile 不读这个变量，过滤参数直接传给测试程序即可。在 `G:` 这类受限目录里从 bash 直接跑 exe 可能静默失败，把 `radmusic_tests.exe` 复制到 `%LOCALAPPDATA%\Temp\` 再跑。
 
-覆盖 JSON、加密原语（已知答案向量）、存储防覆写与原子写、歌词三轨、搜索折叠、标签解析、引擎状态机、缓存策略、下载、导入、API 路由与错误码、HTTP 传输层、日志、歌单/专辑/MV、备份合并与收藏歌手设置。当前结果（`g++ 16.1`，`-Wall -Wextra` 零警告）：
+覆盖 JSON、加密原语（已知答案向量）、存储防覆写与原子写、歌词三轨、搜索折叠、标签解析、引擎状态机、缓存策略、下载、导入、API 路由与错误码、HTTP 传输层、日志、歌单/专辑/MV、备份合并与收藏歌手设置。当前结果（`g++ 16.1`，`-Wall -Wextra` 零警告；含插件清单校验、`.rdp` 安装（明文/加密/回滚）、pluginapi 鉴权与会话转发）：
 
 ```text
-合计: 218 个用例, 通过 218, 失败 0
+合计: 223 个用例, 通过 223, 失败 0
 ```
 
 ### 已知限制

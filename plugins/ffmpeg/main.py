@@ -46,7 +46,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 DEFAULT_PORT = 8852
 CONFIG_FILE = os.path.join(HERE, "config.json")
 DEFAULT_LOG = os.path.join(HERE, "plugin.log")
@@ -1047,6 +1047,37 @@ def stop_server():
     os._exit(0)
 
 
+def _attach_pluginapi(server):
+    """接入 pluginapi（pluginapi.md 8.x）：DISPATCH → dispatch(op, params)。"""
+    try:
+        from reliance import radplugin
+    except Exception as error:  # noqa: BLE001
+        log("pluginapi SDK 不可用：%r" % (error,))
+        return None
+
+    def handle(payload):
+        op = str(payload.get("op") or "")
+        params = payload.get("params")
+        if not isinstance(params, dict):
+            params = {}
+        try:
+            return {"code": 0, "message": "ok", "data": dispatch(op, params)}
+        except PluginError as error:
+            return {"code": error.code, "message": error.message}
+        except Exception as error:  # noqa: BLE001
+            log("处理 %s 异常：%s" % (op, error))
+            return {"code": ERR_REQUEST, "message": "%s" % error}
+
+    def _shutdown():
+        try:
+            server.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
+
+    return radplugin.attach("com.radmusic.ffmpeg", handle, version=VERSION,
+                            shutdown=_shutdown, log=log)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Rad Music 格式转换插件")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -1065,12 +1096,15 @@ def main():
     global SERVER
     SERVER = ThreadingHTTPServer((args.host, args.port), Handler)
     SERVER.daemon_threads = True
+    BRIDGE = _attach_pluginapi(SERVER)
     log("插件启动 v%s：http://%s:%d" % (VERSION, args.host, args.port))
     try:
         SERVER.serve_forever(poll_interval=0.4)
     except KeyboardInterrupt:
         pass
     finally:
+        if BRIDGE is not None:
+            BRIDGE.stop()
         SERVER.server_close()
 
 

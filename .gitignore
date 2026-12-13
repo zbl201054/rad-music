@@ -94,3 +94,13 @@ start_radmusic.bat
 plugins/ffmpeg/bin/
 # 插件本地配置（可能含本机绝对路径）
 plugins/ffmpeg/config.json
+
+# ---------------------------------------------------------------- 插件框架运行时产物
+# 导入/安装过程产生的临时目录（<root>/plugins 下；仓库里的 plugins/ 也不该入库）
+plugins/.incoming/
+plugins/.staging/
+plugins/.backup/
+plugins/**/__pycache__/
+plugin-data/
+# 插件可写数据目录（日志 / 缓存 / 数据库）
+**/plugin-data/

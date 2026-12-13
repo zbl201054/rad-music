@@ -50,13 +50,17 @@ cp -R "$ROOT"/web/. "$DIST/web/"
 if [[ -d "$ROOT/plugins" ]]; then
     mkdir -p "$DIST/plugins"
     # 只收源码与清单：cookie.txt / *.log / __pycache__ / selftest 这类运行时产物绝不进包
+    # 插件包内容 = 源码 + 清单 + 图标 + 设置定义 + 依赖（reliance/）+ 面板；
+    # cookie.txt / *.log / __pycache__ / 下载的 ffmpeg bin 这类运行产物绝不进包
     for dir in "$ROOT"/plugins/*/; do
         name="$(basename "$dir")"
+        [[ "$name" == _sdk ]] && continue
         [[ "$name" == *.log ]] && continue
         mkdir -p "$DIST/plugins/$name"
-        for file in main.py plugin.json README.md preferences.json panel.html; do
-            [[ -f "$dir/$file" ]] && cp "$dir/$file" "$DIST/plugins/$name/"
-        done
+        ( cd "$dir" && find . -type f \
+            ! -name 'cookie.txt' ! -name '*.log' ! -name '*.pyc' ! -name 'preferences.json' \
+            ! -name 'selftest_out.txt' ! -path './__pycache__/*' ! -path './bin/*' \
+            -exec sh -c 'mkdir -p "$0/$(dirname "$1")" && cp "$1" "$0/$1"' "$DIST/plugins/$name" {} \; )
     done
 fi
 cp "$ROOT/Readme.md" "$DIST/" 2>/dev/null || true

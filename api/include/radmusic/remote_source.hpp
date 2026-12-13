@@ -13,8 +13,10 @@
 // 支持的 op：search / get_song / get_url / get_qualities / get_lyric / get_pic
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "radmusic/plugin.hpp"
@@ -22,13 +24,16 @@
 namespace radmusic {
 
 struct RemoteSourceOptions {
-    std::string id = "remote.source";
+    // 完整清单（优选）：带上 icon / access / functions / dir / 描述等元信息，
+    // 这样注册表与设置页看到的清单和 plugindefine.json 完全一致
+    PluginManifest manifest;
+    std::string id = "remote.source";              // = pakagename
     std::string name = "远程播放源";
     std::string version = "1.0.0";
     std::vector<std::string> platforms;             // 例：{"netease"}
     std::vector<std::string> capabilities;          // search/get_song/get_url/get_qualities/get_lyric
     std::vector<QualityLevelSpec> quality_levels;   // 插件声明的音质清单
-    std::string endpoint = "http://127.0.0.1:8848"; // 插件进程地址
+    std::string endpoint = "http://127.0.0.1:8848"; // 过渡期直连地址（插件未注册会话时的兜底）
     int timeout_ms = 15000;                         // 单次 RPC 超时（网易云搜索有时较慢）
     PluginSettingsSchema settings_schema;           // 插件自描述的可配置项（设置面板渲染用）
 };
@@ -36,7 +41,20 @@ struct RemoteSourceOptions {
 // 创建一个把请求转发给插件进程的播放源
 std::shared_ptr<ISourcePlugin> make_remote_source(RemoteSourceOptions options);
 
-// 通用的一次插件 JSON-RPC 调用（功能插件也走这套协议，供 /music/plugins/{id}/call 代理用）
+// 宿主 → 插件的转发钩子（由 pluginapi 提供）。返回 NotReady(1055) 时调用方会退回 endpoint 直连，
+// 这样尚未迁移到 pluginapi 的旧插件仍然可用。
+using PluginDispatchHook = std::function<Result<json::Value>(const std::string& pakagename,
+                                                             std::string_view op, const json::Value& params,
+                                                             int timeout_ms)>;
+void set_plugin_dispatch_hook(PluginDispatchHook hook);
+
+// 宿主 → 插件的统一入口：优先经 pluginapi DISPATCH 转发，未注册会话时退回 endpoint 直连。
+// 播放源与功能插件都用它，避免同一个宿主里出现两套通道。
+Result<json::Value> plugin_request(const std::string& pakagename, const std::string& endpoint,
+                                   std::string_view op, const json::Value& params, int timeout_ms,
+                                   const std::string& start_hint = std::string());
+
+// 通用的一次插件 JSON-RPC 调用（旧的直连协议，过渡期兜底）
 Result<json::Value> remote_plugin_call(const std::string& endpoint, std::string_view op,
                                        const json::Value& params, int timeout_ms,
                                        const std::string& start_hint = std::string());
@@ -48,10 +66,13 @@ bool remote_source_ping(const std::string& endpoint, int timeout_ms = 1500);
 bool parse_endpoint(const std::string& endpoint, std::string* host, uint16_t* port, std::string* path_prefix);
 
 // 拉起插件进程（分离、无窗口）。command 为 argv 形式，cwd 为插件目录（相对命令按它解析）。
+// env 是追加/覆盖的环境变量（pluginapi.md 5.2：RAD_PLUGINAPI_URL / TOKEN / PAKAGENAME / DIR / DATA_DIR …）。
 // endpoint 非空时会在退出清理阶段先 POST 一次 /shutdown（插件能自己收尾，比硬杀干净），
 // 叫不动再 TerminateProcess。拉起的进程会登记下来，宿主退出时由 shutdown_plugin_processes() 一起关掉。
 bool spawn_plugin_process(const std::vector<std::string>& command, const std::string& cwd,
-                          const std::string& endpoint = std::string());
+                          const std::string& endpoint = std::string(),
+                          const std::vector<std::pair<std::string, std::string>>& env = {},
+                          const std::string& log_dir = std::string());
 
 // ---------------------------------------------------------------- 插件进程生命周期
 //

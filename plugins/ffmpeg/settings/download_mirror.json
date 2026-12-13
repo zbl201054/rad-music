@@ -1,0 +1,7 @@
+{
+  "key": "download_mirror",
+  "label": "下载源",
+  "type": "string",
+  "default": "",
+  "hint": "留空按内置镜像列表依次尝试"
+}

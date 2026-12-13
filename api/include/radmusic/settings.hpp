@@ -5,6 +5,7 @@
 // 这些都不是播放核心状态，缺失/损坏时回退到默认值，不影响曲库。
 #pragma once
 
+#include <map>
 #include <string>
 #include <string_view>
 
@@ -21,6 +22,8 @@ struct AppSettings {
     std::string theme = "violet";
     std::string color_scheme = "dark";
     int player_radius = 24;
+    // 竖屏底部 dock（Liquid Glass 悬浮栏）的磨砂强度：0 = 不通透，40 = 强磨砂
+    int dock_blur = 24;
     bool compact_player = false;
 
     // 界面语言（.rlan 语言包 id，见 web/i18n.js）。zh-CN = 界面原始中文
@@ -75,6 +78,9 @@ struct AppSettings {
     json::Value plugin_enabled = json::Value::object();
     // 插件级持久化值：{plugin_id: {key: value, ...}}（设置页「插件设置」用）
     json::Value plugin_settings = json::Value::object();
+    // 插件权限授权：{pakagename: {permission: "always" | "denied"}}（pluginapi.md 11.2）
+    // 没有条目 = 未授权（受限服务返回 1053 并要求用户同意）；"session" 只存在于本次进程内，不落盘
+    json::Value plugin_permissions = json::Value::object();
 
     json::Value to_json() const;
     // 只覆盖出现的字段（partial update）
@@ -98,13 +104,31 @@ public:
     void set_plugin_enabled(std::string_view plugin_id, bool enabled);
     void forget_plugin(std::string_view plugin_id);
 
+    // 权限授权状态（pluginapi.md 11.2）：
+    //   返回 "always" / "denied" / "ask"（= 未授权；"session" 由宿主进程内存单独管理）
+    std::string plugin_permission(std::string_view pakagename, std::string_view permission) const;
+    // mode ∈ always | denied | ask（ask 会删掉条目，回到「未授权」）
+    void set_plugin_permission(std::string_view pakagename, std::string_view permission,
+                               std::string_view mode);
+    // 「仅本次允许」：只活在当前宿主进程里，重启后回到未授权（pluginapi.md 11.2 步骤 3）
+    bool session_permission(std::string_view pakagename, std::string_view permission) const;
+    void set_session_permission(std::string_view pakagename, std::string_view permission, bool grant);
+    void clear_session_permissions(std::string_view pakagename);
+    // 合并持久化与本次授权的有效状态：always / session / denied / ask
+    std::string effective_permission(std::string_view pakagename, std::string_view permission) const;
+
     // 插件级持久化值（GET / POST）：plugin_id + 用户在面板里改过的字段
     void set_plugin_setting(std::string_view plugin_id, const json::Value& patch);
     void clear_plugin_setting(std::string_view plugin_id);
 
 private:
+    // 旧插件 id（netease.source …）→ 反向域名（com.radmusic.netease …）的设置迁移
+    void migrate_legacy_plugin_ids();
+
     const LibraryPaths& paths_;
     AppSettings values_;
+    // 仅本次授权（不落盘）：pakagename → 权限集合
+    std::map<std::string, std::map<std::string, bool>> session_permissions_;
 };
 
 }  // namespace radmusic

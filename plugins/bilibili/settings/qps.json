@@ -1,0 +1,8 @@
+{
+  "key": "qps",
+  "label": "限流 QPS",
+  "type": "int",
+  "default": 5,
+  "min": 1,
+  "max": 30
+}

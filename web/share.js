@@ -4,7 +4,7 @@
 //   .rdl 歌单（JSON）：服务端给内容，前端用 Blob 直接落盘（几十 KB）
 //   .rdm 音频包（zip）：音频可能有几百 MB，服务端写到 <曲库>/exports/ 再由这里给下载链接
 // 导入统一走 POST /music/share/import?filename=（原始字节），服务端按扩展名分流。
-import { api, esc, errText, fmtBytes, toast, API_BASE, openFilePicker } from './api.js';
+import { api, esc, errText, fmtBytes, toast, API_BASE, openFilePicker, saveText } from './api.js';
 import { icon } from './icons.js';
 import { $, openModal, closeModal, contextMenu, promptDialog } from './app.js';
 import { getAuthor, setAuthor } from './skinbackup.js';
@@ -14,17 +14,11 @@ export const SHARE_ACCEPT = '.rdl,.rdm,audio/*,.mp3,.flac,.m4a,.wav,.ogg,.aac,.o
 
 // ---------------------------------------------------------------- 下载
 
-// 文本内容 → 浏览器下载（.rdl）
+// 文本内容 → 浏览器下载（.rdl）。安卓走壳的原生保存（Blob 下载在 WebView 里不可用）。
 export function downloadText(filename, text, mime = 'application/json;charset=utf-8') {
-  const blob = new Blob([text], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = filename || 'radmusic.rdl';
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+  saveText(filename || 'radmusic.rdl', text, mime).catch(() => {
+    // 原生桥不可用时 saveText 内部已经退回过 Blob 下载
+  });
 }
 
 // 已落盘的导出产物 → 浏览器下载（.rdm）

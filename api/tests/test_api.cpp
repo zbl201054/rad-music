@@ -10,6 +10,7 @@
 #include "radmusic/engine.hpp"
 #include "radmusic/groupkey.hpp"
 #include "radmusic/quality.hpp"
+#include "radmusic/settings.hpp"
 #include "radmusic/storage.hpp"
 #include "test_framework.hpp"
 
@@ -516,6 +517,90 @@ TEST_CASE(test_api_unwired_modules_return_1011) {
     CHECK(f.api->call("POST /music/import/scan", json::Value::object()).code == ErrorCode::RequestFailed);
 }
 
+TEST_CASE(test_api_plugin_permissions_consent) {
+    Fixture f("plugin_perms");
+    SettingsStore settings(*f.paths);
+    f.api->set_settings(&settings);
+
+    PluginManifest manifest;
+    manifest.id = "com.example.perms";
+    manifest.pakagename = "com.example.perms";
+    manifest.name = "权限测试";
+    manifest.version = "1.0.0";
+    manifest.type = PluginType::Function;
+    manifest.functions = {"lyrics"};
+    manifest.permissions = {"library_read", "player"};
+    CHECK(f.plugins->add_manifest(manifest).ok());
+
+    // 默认未授权：列表里两项都是 ask / requires_consent
+    const ApiResponse list = f.api->call("GET /music/plugins/com.example.perms/permissions");
+    CHECK(list.ok());
+    if (list.ok()) {
+        const json::Value& items = list.data.get("permissions");
+        CHECK(items.is_array());
+        CHECK_EQ(items.size(), size_t(2));
+        for (const auto& item : items.as_array()) {
+            CHECK_EQ(item.get_string("mode"), std::string("ask"));
+            CHECK_FALSE(item.get_bool("granted"));
+            CHECK(item.get_bool("requires_consent"));
+            CHECK(!item.get_string("label").empty());
+        }
+    }
+
+    // 始终允许 → 落盘且在进程内有效
+    json::Value body = json::Value::object();
+    body.set("permission", "library_read");
+    body.set("mode", "always");
+    const ApiResponse granted = f.api->call("POST /music/plugins/com.example.perms/permissions", body);
+    CHECK(granted.ok());
+    CHECK_EQ(settings.plugin_permission("com.example.perms", "library_read"), std::string("always"));
+    CHECK_EQ(settings.effective_permission("com.example.perms", "library_read"), std::string("always"));
+
+    // 仅本次运行 → 不落盘（重载 settings.json 后回到未授权），但当前进程有效
+    body.set("permission", "player");
+    body.set("mode", "session");
+    CHECK(f.api->call("POST /music/plugins/com.example.perms/permissions", body).ok());
+    CHECK_EQ(settings.effective_permission("com.example.perms", "player"), std::string("session"));
+    CHECK_EQ(settings.plugin_permission("com.example.perms", "player"), std::string("ask"));
+
+    // 拒绝 → 持久化，并且不再提示同意（requires_consent=false）
+    body.set("permission", "library_read");
+    body.set("mode", "denied");
+    CHECK(f.api->call("POST /music/plugins/com.example.perms/permissions", body).ok());
+    const ApiResponse after = f.api->call("GET /music/plugins/com.example.perms/permissions");
+    CHECK(after.ok());
+    if (after.ok()) {
+        for (const auto& item : after.data.get("permissions").as_array()) {
+            if (item.get_string("permission") != "library_read") continue;
+            CHECK_EQ(item.get_string("mode"), std::string("denied"));
+            CHECK_FALSE(item.get_bool("granted"));
+            CHECK_FALSE(item.get_bool("requires_consent"));
+        }
+    }
+
+    // 撤销（ask）→ 条目从 settings.json 里消失
+    body.set("permission", "library_read");
+    body.set("mode", "ask");
+    CHECK(f.api->call("POST /music/plugins/com.example.perms/permissions", body).ok());
+    CHECK_EQ(settings.plugin_permission("com.example.perms", "library_read"), std::string("ask"));
+
+    // 未声明的权限 / 非法 mode → 1007
+    body.set("permission", "shell");
+    body.set("mode", "always");
+    CHECK(f.api->call("POST /music/plugins/com.example.perms/permissions", body).code ==
+          ErrorCode::InvalidMetadata);
+    body.set("permission", "player");
+    body.set("mode", "maybe");
+    CHECK(f.api->call("POST /music/plugins/com.example.perms/permissions", body).code ==
+          ErrorCode::InvalidMetadata);
+
+    // 保存后能读回来（持久化）
+    CHECK(settings.save().ok());
+    SettingsStore reloaded(*f.paths);
+    CHECK(reloaded.load().ok());
+    CHECK_EQ(reloaded.plugin_permission("com.example.perms", "library_read"), std::string("ask"));
+}
+
 TEST_CASE(test_api_plugin_manifest_validation) {
     PluginManifest source_manifest;
     source_manifest.id = "x.source";
@@ -549,10 +634,10 @@ TEST_CASE(test_api_plugin_manifest_validation) {
     dup.quality_levels = {a, a};
     CHECK_FALSE(dup.validate().ok());
 
-    // api_version 不兼容 → 1008
+    // api_version 不兼容 → 1045（pluginapi.md 6.6 / 13.2）
     PluginManifest old = function_manifest;
     old.api_version = "0";
     const Status s = old.validate("1");
     CHECK_FALSE(s.ok());
-    CHECK(s.code == ErrorCode::UnsupportedVersion);
+    CHECK(s.code == ErrorCode::Incompatible);
 }

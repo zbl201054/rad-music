@@ -45,12 +45,13 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGINS_DIR = os.path.dirname(HERE)          # plugins/
 LOG_FILE = os.path.join(HERE, "plugin.log")
 PREFS_FILE = os.path.join(HERE, "preferences.json")
-SELF_ID = "recommend.assistant"
+SELF_ID = "com.radmusic.recommend"
+LEGACY_SELF_ID = "recommend.assistant"
 PLATFORM = "recommend"
 
 DEFAULT_PORT = 8850
@@ -131,44 +132,65 @@ class RateLimiter:
 
 # ----------------------------------------------------------------- 音源发现
 class SourceRegistry:
-    """扫描 plugins/*/plugin.json，找出真正的音源插件（type=source、http、支持 search）。"""
+    """扫描 plugins/*/plugindefine.json（兼容旧 plugin.json），找出真正的音源插件。
+
+    pluginapi.md 9.11 允许推荐插件读取兄弟插件的清单；真正的数据交换仍走宿主：
+    这里只拿 endpoint 与 op 清单，请求由 Recommender 通过 HTTP 转发（宿主/插件都在本机回环）。
+    """
 
     def __init__(self):
         self._lock = threading.Lock()
         self._sources = {}          # platform -> {id, name, endpoint, capabilities}
         self.refresh()
 
+    @staticmethod
+    def _read_manifest(dir_path):
+        for name in ("plugindefine.json", "plugin.json"):
+            path = os.path.join(dir_path, name)
+            if not os.path.isfile(path):
+                continue
+            try:
+                with open(path, "r", encoding="utf-8") as handle:
+                    manifest = json.load(handle)
+            except (ValueError, OSError):
+                continue
+            if isinstance(manifest, dict):
+                return manifest
+        return None
+
     def refresh(self):
         found = {}
         try:
             for name in os.listdir(PLUGINS_DIR):
                 dir_path = os.path.join(PLUGINS_DIR, name)
-                manifest_path = os.path.join(dir_path, "plugin.json")
-                if not os.path.isfile(manifest_path):
+                if not os.path.isdir(dir_path):
                     continue
-                try:
-                    with open(manifest_path, "r", encoding="utf-8") as handle:
-                        manifest = json.load(handle)
-                except (ValueError, OSError):
+                manifest = self._read_manifest(dir_path)
+                if manifest is None:
                     continue
-                if manifest.get("id") == SELF_ID:
+                plugin_id = manifest.get("pakagename") or manifest.get("id") or ""
+                if plugin_id in (SELF_ID, LEGACY_SELF_ID):
                     continue
-                if manifest.get("type") != "source":
+                platforms = manifest.get("platform") or manifest.get("platforms") or []
+                if isinstance(platforms, str):
+                    platforms = [platforms]
+                caps = manifest.get("op") or manifest.get("capabilities") or []
+                # 旧清单有 type 字段；新清单用「有 platform 且无 functions」推断音源
+                is_source = manifest.get("type") == "source" or (platforms and not manifest.get("functions"))
+                if not is_source:
                     continue
-                if manifest.get("transport") != "http":
+                if manifest.get("transport") not in (None, "", "http"):
                     continue
                 endpoint = manifest.get("endpoint") or ""
                 if not endpoint:
                     continue
-                caps = manifest.get("capabilities") or []
                 if "search" not in caps:
                     continue
-                platforms = manifest.get("platforms") or []
                 if not platforms:
                     continue
                 for platform in platforms:
                     found[platform] = {
-                        "id": manifest.get("id", ""),
+                        "id": plugin_id,
                         "name": manifest.get("name", platform),
                         "endpoint": endpoint,
                         "capabilities": caps,
@@ -984,6 +1006,39 @@ def selftest():
 
 
 # ----------------------------------------------------------------- 主入口
+def handle_pluginapi(payload):
+    """pluginapi DISPATCH 适配：复用 Handler.route 的 op 语义。"""
+    op = norm_text(payload.get("op") or "")
+    params = payload.get("params")
+    if not isinstance(params, dict):
+        params = {}
+    try:
+        # route 只用到类属性（registry / prefs / recommender），直接把类当作 self 传入即可
+        return Handler.route(Handler, op, params)
+    except PluginError as error:
+        return fail(error.code, error.message)
+    except Exception as error:  # noqa: BLE001
+        log("处理 op=%s 异常: %s" % (op, error))
+        return fail(1011, "推荐插件内部错误：%s" % error)
+
+
+def _attach_pluginapi(server):
+    try:
+        from reliance import radplugin
+    except Exception as error:  # noqa: BLE001
+        log("pluginapi SDK 不可用：%r" % (error,))
+        return None
+
+    def _shutdown():
+        try:
+            server.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
+
+    return radplugin.attach("com.radmusic.recommend", handle_pluginapi, version=VERSION,
+                            shutdown=_shutdown, log=log)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Rad Music 智能推荐插件")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -1004,12 +1059,15 @@ def main():
 
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     server.port = args.port
+    BRIDGE = _attach_pluginapi(server)
     log("智能推荐插件已启动：%s:%d，发现音源 %s" % (args.host, args.port, registry.platforms()))
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         log("插件已停止")
     finally:
+        if BRIDGE is not None:
+            BRIDGE.stop()
         server.server_close()
 
 

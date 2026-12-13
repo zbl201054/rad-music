@@ -1,0 +1,7 @@
+{
+  "key": "ffmpeg_path",
+  "label": "ffmpeg 路径",
+  "type": "string",
+  "default": "",
+  "hint": "留空则使用插件自带 / 系统 PATH 里的 ffmpeg"
+}

@@ -128,6 +128,42 @@ std::uintmax_t dir_bytes(const std::filesystem::path& dir) {
     return total;
 }
 
+// 这个 sha 在曲库里是否还有实体音频（tracks/<sha>/audio.*）。
+//
+// cache/meta 名义上是「缓存」，但它同时是曲库唯一的元数据来源：tracks/ 里只有音频、
+// sec.json 与歌词，没有歌名 / 歌手 / 专辑。清掉下载来的在线条目的 meta 可以重建，
+// 清掉本地曲目的 meta 就等于把这首歌从曲库里抹掉（文件还在，但再也列不出来）。
+bool track_audio_exists(const LibraryPaths& paths, const std::string& sha) {
+    if (sha.empty()) return false;
+    const std::filesystem::path dir = paths.track_dir(sha);
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec) || ec) return false;
+    const std::filesystem::directory_iterator end;
+    for (std::filesystem::directory_iterator it(dir, ec); !ec && it != end; it.increment(ec)) {
+        std::error_code fec;
+        if (!it->is_regular_file(fec) || fec) continue;
+        const std::string name = path_to_utf8(it->path().filename());
+        if (name.rfind("audio.", 0) == 0) return true;
+    }
+    return false;
+}
+
+// 曲库里是否还有任何实体音频：meta 被外部清空时用来判断「索引是不是真的该清」。
+bool library_has_audio(const LibraryPaths& paths) {
+    const std::filesystem::path tracks = paths.tracks();
+    std::error_code ec;
+    if (!std::filesystem::is_directory(tracks, ec) || ec) return false;
+    const std::filesystem::directory_iterator end;
+    for (std::filesystem::directory_iterator it(tracks, ec); !ec && it != end; it.increment(ec)) {
+        std::error_code dec;
+        if (!it->is_directory(dec) || dec) continue;
+        const std::string name = path_to_utf8(it->path().filename());
+        if (!name.empty() && name[0] == '.') continue;   // .staging
+        if (track_audio_exists(paths, name)) return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------- CacheConfig
@@ -264,12 +300,12 @@ Result<size_t> CacheManager::clear(std::string_view type, size_t* skipped) {
                     const MetaPath path = meta_.path_for_song_quality(song_name, quality_name);
                     bool in_use = key_in_use(song_name) || key_in_use(quality_name) ||
                                   key_in_use(song_name + "/" + quality_name);
-                    if (!in_use) {
-                        const auto existing = meta_.read(path);
-                        if (existing.ok()) in_use = key_in_use(existing.value().sha);
-                    }
-                    if (in_use) {
-                        // 1.9 规则 2 / 2.11 规则 4：pending eviction，跳过并计入 skipped
+                    const auto existing = meta_.read(path);
+                    if (!in_use && existing.ok()) in_use = key_in_use(existing.value().sha);
+                    if (in_use || (existing.ok() && track_audio_exists(paths_, existing.value().sha))) {
+                        // 1.9 规则 2 / 2.11 规则 4：in_use 的条目跳过并计入 skipped。
+                        // 另外：tracks/ 里还有音频的条目是曲库的唯一元数据来源，清掉它会让
+                        // 这首歌从曲库消失（音频却还在磁盘上），因此同样视为不可清理。
                         ++skipped_count;
                         continue;
                     }
@@ -298,13 +334,17 @@ Result<size_t> CacheManager::clear(std::string_view type, size_t* skipped) {
     }
 
     if (meta_cleared) {
-        // meta 层是缓存，重建来源是库索引（1.9 规则 8 / 2.11 规则 2/3）
+        // meta 层是缓存，重建来源是库索引（1.9 规则 8 / 2.11 规则 2/3）。
+        // 注意：只有在 meta 里确实还有条目时才重建。曲库有音频但 meta 被外部清空时，
+        // 绝不能反过来把 index.json 清掉 —— 那会让「文件都还在、曲库却空了」。
         Status refreshed;
-        if (meta_.count() == 0) {
+        if (meta_.count() > 0) {
+            refreshed = index_.rebuild_from_disk(meta_);
+        } else if (!library_has_audio(paths_)) {
             index_.clear();
             refreshed = index_.save();
         } else {
-            refreshed = index_.rebuild_from_disk(meta_);
+            refreshed = Status::success();
         }
         if (!refreshed.ok()) {
             if (skipped) *skipped = skipped_count;

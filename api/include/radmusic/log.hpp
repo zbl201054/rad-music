@@ -12,6 +12,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <mutex>
 #include <vector>
 
 #include "radmusic/error.hpp"
@@ -123,6 +124,9 @@ private:
     Logger() = default;
     LogLevel level_ = LogLevel::Info;
     std::vector<std::shared_ptr<LogSink>> sinks_;
+    // pluginapi 起独立线程后，宿主首次出现多线程同时写日志：
+    // ofstream 并发 write 会互相踩缓冲区（实测表现为同一行被写两遍）。
+    mutable std::mutex mutex_;
 };
 
 // 便捷配置：级别 + 控制台 + 可选文件（返回是否全部成功）

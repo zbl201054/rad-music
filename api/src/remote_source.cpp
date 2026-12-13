@@ -19,10 +19,17 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <cwctype>
 #endif
 
 namespace radmusic {
 namespace {
+
+// pluginapi 转发钩子（宿主启动时装配；未装配时全部走 endpoint 直连）
+PluginDispatchHook& dispatch_hook() {
+    static PluginDispatchHook hook;
+    return hook;
+}
 
 // 歌单 / 专辑 / 歌手这类 op 会把整份集合抓回来（上千首还要按 id 分批补详情），
 // 用搜索用的 15 秒超时必然失败，单列一个宽松上限（宿主单线程，导入期间会阻塞，属预期）。
@@ -56,19 +63,26 @@ bool split_http_response(const std::string& raw, int* status, std::string* body)
 class RemoteSourcePlugin : public ISourcePlugin {
 public:
     explicit RemoteSourcePlugin(RemoteSourceOptions options) : options_(std::move(options)) {
-        manifest_.id = options_.id;
-        manifest_.name = options_.name;
+        // 以大清单为底（含 icon / access / settings / dir），再用旧的单字段兜底，
+        // 保证 make_remote_source({platforms...}) 这种老调用方式仍然可用。
+        if (!options_.manifest.id.empty() || !options_.manifest.pakagename.empty()) {
+            manifest_ = options_.manifest;
+        }
+        if (manifest_.id.empty()) manifest_.id = options_.id;
+        if (manifest_.pakagename.empty()) manifest_.pakagename = manifest_.id;
+        if (manifest_.id.empty()) manifest_.id = manifest_.pakagename;
+        if (manifest_.name.empty()) manifest_.name = options_.name;
         manifest_.type = PluginType::Source;
-        manifest_.platforms = options_.platforms;
-        manifest_.capabilities = options_.capabilities;
-        manifest_.quality_levels = options_.quality_levels;
-        manifest_.limits.max_concurrency = 2;
-        manifest_.limits.qps = 3;
-        manifest_.permissions = {"network", "account"};
-        manifest_.transport = "http";
-        manifest_.endpoint = options_.endpoint;
-        manifest_.version = options_.version;
-        manifest_.settings_schema = options_.settings_schema;
+        if (manifest_.platforms.empty()) manifest_.platforms = options_.platforms;
+        if (manifest_.capabilities.empty()) manifest_.capabilities = options_.capabilities;
+        if (manifest_.quality_levels.empty()) manifest_.quality_levels = options_.quality_levels;
+        if (manifest_.permissions.empty()) manifest_.permissions = {"network", "account"};
+        if (manifest_.transport.empty()) manifest_.transport = "http";
+        if (manifest_.endpoint.empty()) manifest_.endpoint = options_.endpoint;
+        if (manifest_.version.empty()) manifest_.version = options_.version;
+        if (!options_.settings_schema.present() ? false : !manifest_.settings_schema.present()) {
+            manifest_.settings_schema = options_.settings_schema;
+        }
         if (manifest_.capabilities.empty()) {
             manifest_.capabilities = {"search", "get_song", "get_url", "get_qualities", "get_lyric"};
         }
@@ -176,7 +190,7 @@ public:
         if (op == "get_playlist" || op == "get_album" || op == "get_artist") {
             if (timeout_ms < kHeavyOpTimeoutMs) timeout_ms = kHeavyOpTimeoutMs;
         }
-        return remote_plugin_call(options_.endpoint, op, params, timeout_ms, start_hint());
+        return plugin_request(options_.id, options_.endpoint, op, params, timeout_ms, start_hint());
     }
 
     std::string start_hint() const {
@@ -354,6 +368,20 @@ bool remote_source_ping(const std::string& endpoint, int timeout_ms) {
     return split_http_response(response.value(), &status, nullptr) && status == 200;
 }
 
+void set_plugin_dispatch_hook(PluginDispatchHook hook) { dispatch_hook() = std::move(hook); }
+
+Result<json::Value> plugin_request(const std::string& pakagename, const std::string& endpoint,
+                                   std::string_view op, const json::Value& params, int timeout_ms,
+                                   const std::string& start_hint) {
+    // 优先走 pluginapi（插件注册了会话就说明它是新协议插件）；
+    // 插件没注册（旧插件 / 进程刚起来还没注册）时退回 endpoint 直连。
+    if (auto hook = dispatch_hook(); hook && !pakagename.empty()) {
+        auto forwarded = hook(pakagename, op, params, timeout_ms);
+        if (forwarded.status().code != ErrorCode::NotReady) return forwarded;
+    }
+    return remote_plugin_call(endpoint, op, params, timeout_ms, start_hint);
+}
+
 std::shared_ptr<ISourcePlugin> make_remote_source(RemoteSourceOptions options) {
     if (options.platforms.empty()) return nullptr;
     return std::make_shared<RemoteSourcePlugin>(std::move(options));
@@ -434,7 +462,9 @@ bool request_plugin_exit(const std::string& endpoint, int timeout_ms) {
 }  // namespace
 
 bool spawn_plugin_process(const std::vector<std::string>& command, const std::string& cwd,
-                          const std::string& endpoint) {
+                          const std::string& endpoint,
+                          const std::vector<std::pair<std::string, std::string>>& env,
+                          const std::string& log_dir) {
     if (command.empty()) return false;
 #ifdef _WIN32
     std::wstring line;
@@ -443,6 +473,47 @@ bool spawn_plugin_process(const std::vector<std::string>& command, const std::st
         line += quote_arg(widen_utf8(command[i]));
     }
     std::wstring workdir = widen_utf8(cwd);
+
+    // 环境变量：以当前进程环境为底，叠加 pluginapi 下发的键（大小写不敏感，后者覆盖前者）
+    std::wstring env_block;
+    const wchar_t* env_pointer = nullptr;
+    if (!env.empty()) {
+        std::vector<std::pair<std::wstring, std::wstring>> vars;
+        auto upsert = [&vars](const std::wstring& key, const std::wstring& value) {
+            std::wstring upper = key;
+            for (auto& ch : upper) ch = static_cast<wchar_t>(towupper(ch));
+            for (auto& kv : vars) {
+                if (kv.first == upper) {
+                    kv.second = value;
+                    return;
+                }
+            }
+            vars.emplace_back(upper, value);
+        };
+        if (LPWCH current = GetEnvironmentStringsW()) {
+            for (LPWCH p = current; *p;) {
+                std::wstring entry(p);
+                p += entry.size() + 1;
+                const size_t eq = entry.find(L'=');
+                // 跳过 "=C:=C://..." 这类特殊条目（以 = 开头）
+                if (eq == std::wstring::npos || eq == 0) continue;
+                upsert(entry.substr(0, eq), entry.substr(eq + 1));
+            }
+            FreeEnvironmentStringsW(current);
+        }
+        for (const auto& kv : env) upsert(widen_utf8(kv.first), widen_utf8(kv.second));
+        // 环境块格式：KEY=VALUE\0 ... \0
+        for (const auto& kv : vars) {
+            std::wstring original_key = kv.first;
+            // 复原键名大小写没有意义（Windows 环境变量本身不区分大小写），直接写大写
+            env_block += original_key;
+            env_block += L'=';
+            env_block += kv.second;
+            env_block += L'\0';
+        }
+        env_block += L'\0';
+        env_pointer = env_block.c_str();
+    }
 
     // 插件一律后台运行，不显示控制台窗口。
     // 坑：CREATE_NO_WINDOW 与 DETACHED_PROCESS 同时传时，前者会被系统直接忽略
@@ -462,9 +533,12 @@ bool spawn_plugin_process(const std::vector<std::string>& command, const std::st
                                  FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING,
                                  FILE_ATTRIBUTE_NORMAL, nullptr));
     };
+    const std::wstring log_root = log_dir.empty() ? workdir : widen_utf8(log_dir);
     auto open_log = [&](const wchar_t* name) -> HANDLE {
-        if (workdir.empty()) return INVALID_HANDLE_VALUE;
-        std::wstring path = workdir;
+        if (log_root.empty()) return INVALID_HANDLE_VALUE;
+        std::error_code create_ec;
+        std::filesystem::create_directories(std::filesystem::path(log_root), create_ec);
+        std::wstring path = log_root;
         if (path.back() != L'\\' && path.back() != L'/') path += L'\\';
         path += name;
         // 插件自己的日志写 plugin.log，这里只接 Python 的 print / traceback，
@@ -494,8 +568,10 @@ bool spawn_plugin_process(const std::vector<std::string>& command, const std::st
     }
 
     PROCESS_INFORMATION process{};
+    DWORD flags = CREATE_NO_WINDOW;
+    if (env_pointer != nullptr) flags |= CREATE_UNICODE_ENVIRONMENT;
     const BOOL ok = CreateProcessW(nullptr, line.data(), nullptr, nullptr,
-                                   redirect ? TRUE : FALSE, CREATE_NO_WINDOW, nullptr,
+                                   redirect ? TRUE : FALSE, flags, const_cast<wchar_t*>(env_pointer),
                                    workdir.empty() ? nullptr : workdir.c_str(), &startup, &process);
     const DWORD error = ok ? 0 : GetLastError();
     // 父进程这边已经不需要这些句柄了；子进程拿到的是自己的副本

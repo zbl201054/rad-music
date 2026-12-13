@@ -1,0 +1,9 @@
+{
+  "key": "qps",
+  "label": "限流 QPS",
+  "type": "int",
+  "default": 6,
+  "min": 1,
+  "max": 30,
+  "hint": "每秒最多发出多少请求（避免平台风控）"
+}

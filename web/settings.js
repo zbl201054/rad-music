@@ -1,5 +1,5 @@
 // Rad Music - 设置页（主题 / 播放 / 音源 / 插件 / 调音 / 缓存 / 日志 / 数据 / API）
-import { api, esc, errText, fmtBytes, fmtTime, toast, openFilePicker,
+import { api, esc, errText, fmtBytes, fmtTime, toast, openFilePicker, saveText,
   qualityLabel, qualityDetail, sortQualities, pluginCategory } from './api.js';
 import { icon } from './icons.js';
 import {
@@ -21,7 +21,8 @@ import {
   currentSkinId, setCurrentSkinId, shrinkDataUrl, makeThumb, MAX_SKINS
 } from './skins.js';
 import {
-  getAuthor, setAuthor, backupNow, listBackups, readBackup, openBackupFolder, queueAutoBackup
+  getAuthor, setAuthor, backupNow, listBackups, readBackup, openBackupFolder, queueAutoBackup,
+  flushSkinsForBackup, backupGallerySkins
 } from './skinbackup.js';
 import {
   listLanguages, setLanguage, currentLanguage, importLanguageFile, removeLanguage,
@@ -62,9 +63,18 @@ const TABS = [
 ];
 
 let activeTab = 'appearance';
+// 插件详情子页（#settings/plugins/<pluginId>）：独立一页，不再用弹窗
+let activePluginId = '';
 // 子页是不是从设置主页点进来的（是才 history.back()，深链直接进子页时退回 #settings）
 let mobileFromHome = false;
 let migrateTimer = null;   // 迁移进度轮询定时器
+// 插件扫码登录的轮询定时器收口点：它活在 renderPluginDetail 的闭包里，
+// 每次重画设置页都会新建一个 setInterval。旧的不清掉就会一直用选择器命中新的
+// canvas，于是每重画一次就多一条 2 秒一次的 login_qr_check —— 宿主是单线程同步
+// 转发插件的，几条轮询叠起来足够把 /music/request 拖到超时，表现出来就是「扫码
+// 一直没反应 / 登录失效」。所以离开页面前必须先停掉上一个。
+let pluginQrStop = null;
+let pluginDetailSeq = 0;   // 详情页渲染序号，用于丢弃过期的异步渲染
 
 function card(title, hint, content) {
   return '<div class="set-card"><h4>' + esc(title) + '</h4>' +
@@ -178,6 +188,11 @@ export async function renderSettingsView(root, params = {}) {
   const subId = (params && params.id) || (state.routeParams && state.routeParams.id) || '';
   const tab = TABS.find((entry) => entry.id === subId);
   if (tab) activeTab = tab.id;
+  // #settings/plugins/<pluginId>：插件设置是独立子页（与原生设置共用同一套骨架与样式），
+  // 不再是盖在列表上的弹窗
+  activePluginId = tab && tab.id === 'plugins'
+    ? String((params && params.sub) || (state.routeParams && state.routeParams.sub) || '')
+    : '';
   const handheld = isHandheld();
   const mobileDetail = handheld && !!tab;
   if (handheld && !mobileDetail) mobileFromHome = false;
@@ -187,7 +202,8 @@ export async function renderSettingsView(root, params = {}) {
   stopUpdatePoll();
   updateHost = null;
 
-  root.innerHTML = '<div class="settings-layout" data-mobile-detail="' + (mobileDetail ? '1' : '0') + '">' +
+  root.innerHTML = '<div class="settings-layout" data-mobile-detail="' + (mobileDetail ? '1' : '0') +
+    '" data-plugin-detail="' + (activePluginId ? '1' : '0') + '">' +
     '<div class="settings-mobile-head">' +
       '<button class="icon-btn" data-settings-back title="返回设置">' + icon('chevronLeft', 22) + '</button>' +
       '<div class="sm-head-text"><span class="eyebrow">设置</span>' +
@@ -200,7 +216,11 @@ export async function renderSettingsView(root, params = {}) {
     button.addEventListener('click', () => openSettingsTab(root, button.dataset.tab));
   });
   const back = $('[data-settings-back]', root);
-  if (back) back.addEventListener('click', goSettingsHome);
+  if (back) back.addEventListener('click', () => {
+    // 插件详情 → 插件列表 → 设置主页，一层一层退
+    if (activePluginId) goPluginList();
+    else goSettingsHome();
+  });
   // 竖屏分类主页不渲染面板：一进设置就并发拉数据 / 起轮询没必要
   if (!handheld || mobileDetail) renderTab(root);
 }
@@ -208,6 +228,16 @@ export async function renderSettingsView(root, params = {}) {
 // 切分类：桌面原地换面板；竖屏走 hash 子路由，由 app.js 的 hashchange 重渲染出子页
 function openSettingsTab(root, id) {
   if (!TABS.some((entry) => entry.id === id)) return;
+  // 点分类 = 回到该分类的列表页，别把上一层的插件详情留在面板里
+  activePluginId = '';
+  // 从插件详情点侧栏 / 分类回来时，URL 里的 /<pluginId> 也要去掉，
+  // 否则下次重渲染（切语言、设置更新）会按 hash 又落回详情页
+  if (state.routeParams && state.routeParams.sub) {
+    state.routeParams = {id: state.routeParams.id};
+    if (location.hash.indexOf('#settings/plugins/') === 0) {
+      history.replaceState(null, '', '#settings/' + id);
+    }
+  }
   if (isHandheld()) {
     const target = '#settings/' + id;
     if (location.hash === target) {
@@ -236,12 +266,28 @@ function goSettingsHome() {
   location.hash = '#settings';
 }
 
+// 插件详情 → 插件列表（保持设置页骨架，只换面板内容）
+function goPluginList() {
+  const target = '#settings/plugins';
+  if (location.hash === target) {
+    activePluginId = '';
+    renderTab($('#view-root'));
+    return;
+  }
+  location.hash = target;
+}
+
 function renderTab(root) {
   const host = $('#settings-panel', root);
   if (!host) return;
-  // 切换标签页时停掉上一个页面的轮询（迁移进度 / 更新进度）
+  // 切换标签页时停掉上一个页面的轮询（迁移进度 / 更新进度 / 插件扫码）
   stopMigratePoll();
   stopUpdatePoll();
+  if (pluginQrStop) {
+    try { pluginQrStop(); } catch (error) { /* 定时器已停：忽略 */ }
+    pluginQrStop = null;
+  }
+  ++pluginDetailSeq;   // 让还在 await 里的旧详情渲染作废
   updateHost = null;
   host.innerHTML = '<div class="empty"><strong>加载中…</strong></div>';
   const renderer = TABS.find((tab) => tab.id === activeTab);
@@ -259,7 +305,9 @@ function renderTab(root) {
     version: renderVersion,
     about: renderAbout
   };
-  const done = map[activeTab](host, root);
+  const done = (activeTab === 'plugins' && activePluginId)
+    ? renderPluginDetail(host, activePluginId, root)
+    : map[activeTab](host, root);
   // 标签页切换给面板一个轻量淡入；等渲染函数填入内容后再播，否则动画打在「加载中」占位上
   const playPanelIn = () => animateContentSwap(host);
   if (done && typeof done.then === 'function') done.then(playPanelIn, playPanelIn);
@@ -681,6 +729,7 @@ async function saveCurrentAsSkin(name, host) {
     return null;
   }
   setCurrentSkinId(saved.id);
+  backupGallerySkins().catch(() => {});
   if (host) renderAppearance(host);
   return saved.id;
 }
@@ -707,8 +756,32 @@ async function refreshBackupNote(host) {
       (list.dir ? '<br>目录：' + esc(list.dir) : '');
     return;
   }
-  note.innerHTML = '共 ' + list.items.length + ' 份，最近：' + esc(String(latest.name).replace(/\.rsk$/i, '')) +
-    '（' + esc(formatBackupTime(latest.at)) + '）<br>目录：' + esc(list.dir);
+  const skinCount = list.items.filter((item) => /^皮肤-/i.test(String(item.name))).length;
+  const rows = list.items.slice(0, 6).map((item) => {
+    const name = String(item.name).replace(/\.rsk$/i, '');
+    return '<button type="button" class="chip-btn" data-restore-backup="' + esc(item.name) + '" ' +
+      'title="' + esc(formatBackupTime(item.at)) + '">' + icon('refresh', 12) + esc(name) + '</button>';
+  }).join(' ');
+  note.innerHTML = '共 ' + list.items.length + ' 份' + (skinCount ? '（分皮肤 ' + skinCount + ' 套）' : '') +
+    '，最近：' + esc(String(latest.name).replace(/\.rsk$/i, '')) +
+    '（' + esc(formatBackupTime(latest.at)) + '）<br>目录：' + esc(list.dir) +
+    (rows ? '<div class="row wrap" style="gap:6px;margin-top:8px">' + rows + '</div>' : '');
+  note.querySelectorAll('[data-restore-backup]').forEach((button) => {
+    button.addEventListener('click', async () => {
+      const name = button.dataset.restoreBackup;
+      button.disabled = true;
+      try {
+        const bytes = await readBackup(name);
+        const parsed = await parseSkinFile(bytes);
+        const applied = await applyParsedSkin(parsed, {saveName: name.replace(/\.rsk$/i, '')});
+        toast('已从备份恢复：' + applied.name, 'ok');
+        renderAppearance(host);
+      } catch (error) {
+        toast(String((error && error.message) || error), 'error');
+        button.disabled = false;
+      }
+    });
+  });
 }
 
 // 导出弹窗：名称 / 署名 / 密码（留空不加密）
@@ -777,7 +850,7 @@ async function exportCurrentSkin(host) {
       mediaMime: media ? media.mime : '',
       password: opts.password
     });
-    downloadBytes(bytes, safeFileName(opts.name) + '.rsk');
+    await downloadBytes(bytes, safeFileName(opts.name) + '.rsk');
     toastSkinExported(media, opts.password);
   } catch (error) {
     toast(String((error && error.message) || error), 'error');
@@ -803,7 +876,7 @@ async function exportStoredSkin(id) {
       mediaBytes: media ? media.bytes : null,
       mediaMime: media ? media.mime : ''
     }));
-    downloadBytes(bytes, safeFileName(opts.name) + '.rsk');
+    await downloadBytes(bytes, safeFileName(opts.name) + '.rsk');
     toastSkinExported(media, opts.password);
   } catch (error) {
     toast(String((error && error.message) || error), 'error');
@@ -882,6 +955,7 @@ async function editSkin(id, host) {
     }
   }
   toast('已更新皮肤：' + result.name, 'ok');
+  backupGallerySkins().catch(() => {});
   renderAppearance(host);
 }
 
@@ -970,6 +1044,7 @@ async function applyParsedSkin(parsed, {saveName = ''} = {}) {
     theme: meta.theme || 'custom',
     color_scheme: meta.color_scheme || state.settings.color_scheme
   });
+  backupGallerySkins().catch(() => {});
   return {saved, name, meta};
 }
 
@@ -1073,7 +1148,13 @@ function renderAppearance(host) {
         '<input type="range" id="set-radius" class="range" min="0" max="48" step="1" value="' + (Number(state.settings.player_radius) || 0) + '" style="width:180px" />' +
         '<span class="tag" id="set-radius-value">' + (Number(state.settings.player_radius) || 0) + 'px</span>') +
       fieldRow('紧凑模式', '降低播放栏高度，隐藏进度条',
-        '<label class="switch"><input type="checkbox" id="set-compact"' + (state.settings.compact_player ? ' checked' : '') + ' /><span></span></label>'));
+        '<label class="switch"><input type="checkbox" id="set-compact"' + (state.settings.compact_player ? ' checked' : '') + ' /><span></span></label>')) +
+    card('底部 Dock（磨砂玻璃）', '竖屏底部的悬浮导航栏用 MIUIX / HyperOS 的控制中心玻璃质感：' +
+      '背后内容被强扩散磨砂，叠一层极淡的奶白薄雾与细颗粒；颜色跟随主题 / 皮肤，圆角跟随「播放栏圆角」。',
+      fieldRow('磨砂强度', '0 = 近乎一块实心玻璃，数值越大越模糊（0–48px），推荐 24–32',
+        '<input type="range" id="set-dock-blur" class="range" min="0" max="48" step="1" style="width:180px" value="' +
+        Math.round(Number(state.settings.dock_blur) || 0) + '" />' +
+        '<span class="tag" id="set-dock-blur-value">' + Math.round(Number(state.settings.dock_blur) || 0) + 'px</span>'));
 
   $$('[data-theme-id]', host).forEach((button) => {
     button.addEventListener('click', async () => {
@@ -1320,7 +1401,9 @@ function renderAppearance(host) {
     const list = await listBackups();
     if (!list.ok) { toast(list.error || '读不到备份列表', 'error'); return; }
     if (!list.items.length) { toast('还没有备份可供恢复'); return; }
-    const latest = list.items[0];
+    // 「恢复最近」只认当前外观的历史备份：皮肤栏的 皮肤-*.rsk 也会出现在同一目录，
+    // 直接取最新一条可能恢复成某套旧皮肤，而不是刚才改坏的那一版。
+    const latest = list.items.find((item) => /^自动备份-/i.test(String(item.name))) || list.items[0];
     const label = String(latest.name).replace(/\.rsk$/i, '');
     try {
       const bytes = await readBackup(latest.name);
@@ -1512,6 +1595,20 @@ function renderAppearance(host) {
   });
   radius.addEventListener('change', () => saveSettings({player_radius: Number(radius.value)}));
   radius.style.setProperty('--fill', (Number(radius.value) / 48 * 100) + '%');
+
+  // ---- 底部 dock 磨砂强度（竖屏 Liquid Glass）
+  const dockBlur = $('#set-dock-blur', host);
+  const dockBlurValue = $('#set-dock-blur-value', host);
+  if (dockBlur) {
+    dockBlur.addEventListener('input', () => {
+      const value = Number(dockBlur.value);
+      document.documentElement.style.setProperty('--dock-blur', value + 'px');
+      if (dockBlurValue) dockBlurValue.textContent = value + 'px';
+      dockBlur.style.setProperty('--fill', (value / 48 * 100) + '%');
+    });
+    dockBlur.addEventListener('change', () => saveSettings({dock_blur: Number(dockBlur.value)}));
+    dockBlur.style.setProperty('--fill', (Number(dockBlur.value) / 48 * 100) + '%');
+  }
   $('#set-compact', host).addEventListener('change', async (event) => {
     await saveSettings({compact_player: event.target.checked});
   });
@@ -1643,15 +1740,7 @@ async function renderLanguage(host) {
     button.addEventListener('click', async () => {
       try {
         const text = await exportLanguage(button.dataset.langExport);
-        const blob = new Blob([text], {type: 'application/json'});
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = button.dataset.langExport + '.rlan';
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 4000);
+        await saveText(button.dataset.langExport + '.rlan', text, 'application/json');
         toast('已导出 .rlan', 'ok');
       } catch (error) {
         toast('导出失败：' + (error && error.message ? error.message : String(error)), 'error');
@@ -1703,15 +1792,7 @@ async function renderLanguage(host) {
       try {
         const id = currentLanguage();
         const text = await exportLanguage(id);
-        const blob = new Blob([text], {type: 'application/json'});
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = id + '.rlan';
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 4000);
+        await saveText(id + '.rlan', text, 'application/json');
         toast('已导出 ' + id + '.rlan', 'ok');
       } catch (error) {
         toast('导出失败：' + (error && error.message ? error.message : String(error)), 'error');
@@ -1868,61 +1949,119 @@ async function renderSources(host) {
 }
 
 // ---------------------------------------------------------------- 插件
+// 权限中文名（与宿主 plugin.cpp 的权限目录一致；接口也会回 catalog，这里只用于列表提示）
+const PERMISSION_LABELS = {
+  network: '访问网络', account: '账号凭据', library_read: '读取曲库', library_write: '写入曲库',
+  userdata: '读取用户数据', filesystem: '读写用户文件', download: '调用下载', upload: '选择并上传文件',
+  audio_dsp: '接入音频链', ui: '界面入口', notify: '消息提示', open_url: '打开网页', update: '插件更新',
+  shell: '执行本地命令', player: '控制播放器'
+};
+
 async function renderPlugins(host) {
   const result = await api('GET', '/music/plugins');
   const plugins = (result.code === 0 && result.data && result.data.plugins) || [];
+  const waiting = plugins.filter((plugin) => (plugin.pending_permissions || []).length);
+
   const rows = plugins.map((plugin) => {
-    // type 只有 source / function，推荐插件也挂在 source 下，这里再细分一次
     const kind = pluginCategory(plugin);
-    const caps = (plugin.capabilities || []).join(' / ');
-    // 功能插件（含均衡器）与宿主界面强绑定，删掉会让面板/调音页失效，不提供删除入口
-    const removable = plugin.type !== 'function' && !plugin.has_implementation;
-    return '<div class="plugin-item">' +
-      '<div class="plugin-icon">' + icon(kind.icon, 20) + '</div>' +
-      '<div class="plugin-main">' +
-        '<div class="plugin-name">' + esc(plugin.name || plugin.id) +
-          '<span class="tag">' + esc(plugin.id) + '</span>' +
-          '<span class="tag">' + esc(kind.label) + '</span>' +
-          (plugin.has_implementation ? '<span class="tag accent">内置</span>' : '<span class="tag">声明式</span>') +
-          (plugin.crashed ? '<span class="tag" style="color:var(--danger)">已崩溃</span>' : '') +
-        '</div>' +
-        '<div class="plugin-desc">' + esc(caps || '未声明 capabilities') +
-          ((plugin.platforms || []).length ? '　平台：' + esc(plugin.platforms.join(' / ')) : '') +
-          (plugin.version ? '　版本：' + esc(plugin.version) : '') + '</div>' +
-      '</div>' +
-      '<div class="plugin-actions">' +
-        '<label class="switch"><input type="checkbox" data-plugin-toggle="' + esc(plugin.id) + '"' +
-          (plugin.enabled ? ' checked' : '') + ' /><span></span></label>' +
-        ((plugin.ui && plugin.ui.panel)
-          ? '<button class="icon-btn" data-plugin-panel="' + esc(plugin.id) + '" title="打开面板">' + icon('sliders', 18) + '</button>'
-          : '') +
-        '<button class="icon-btn" data-plugin-settings="' + esc(plugin.id) + '" title="插件设置">设置</button>' +
-        '<button class="icon-btn" data-plugin-view="' + esc(plugin.id) + '" title="查看清单">' + icon('eye', 18) + '</button>' +
-        (removable ? '<button class="icon-btn" data-plugin-delete="' + esc(plugin.id) + '" title="删除">' + icon('trash', 18) + '</button>' : '') +
-      '</div></div>';
+    const caps = (plugin.capabilities || []).join(' · ');
+    const pending = (plugin.pending_permissions || []).length;
+    const meta = [caps || '未声明 op',
+      plugin.version ? 'v' + plugin.version : '',
+      plugin.developer || ''].filter(Boolean).join('　');
+    return '<div class="plugin-row" role="button" tabindex="0" data-plugin-open="' + esc(plugin.id) + '">' +
+      pluginAvatarHtml(plugin, kind) +
+      '<span class="plugin-body">' +
+        '<span class="plugin-title">' + esc(plugin.name || plugin.id) +
+          '<span class="md-chip">' + esc(kind.label) + '</span>' +
+          (plugin.has_implementation ? '<span class="md-chip primary">内置</span>' : '') +
+          (plugin.crashed ? '<span class="md-chip danger">已崩溃</span>' : '') +
+          (pending ? '<span class="md-chip warn">待授权 ' + pending + '</span>' : '') +
+        '</span>' +
+        '<span class="plugin-sub">' + esc(meta) + '</span>' +
+      '</span>' +
+      '<span class="plugin-trail">' +
+        '<label class="switch" title="启用 / 停用">' +
+          '<input type="checkbox" data-plugin-toggle="' + esc(plugin.id) + '"' +
+            (plugin.enabled ? ' checked' : '') + ' /><span></span></label>' +
+        icon('chevronRight', 20) +
+      '</span></div>';
   }).join('');
+
+  // 待授权提醒：插件用受限服务前必须由用户同意（pluginapi.md 11.2）
+  const pendingCard = waiting.length
+    ? '<div class="assist-card">' + icon('warning', 22) +
+      '<div><strong>' + waiting.length + ' 个插件等待授权</strong>' +
+      '<p>插件调用受限服务（读取曲库、控制播放器、写文件等）前需要你同意；' +
+      '进入插件即可选择允许一次、始终允许或拒绝。</p>' +
+      '<button class="btn small primary" data-pending-open="' + esc(waiting[0].id) + '">去授权</button></div></div>'
+    : '';
+
   host.innerHTML =
-    card('已安装插件', '播放源插件无需界面，功能插件可提供面板/设置/菜单。通过 manifest 声明能力与权限。',
-      plugins.length ? rows : '<div class="note">还没有加载任何插件。可以安装内置演示插件或在下方添加声明式插件。</div>' +
-      '<div class="row" style="gap:10px;margin-top:10px"><button class="btn" id="plugin-demo">' +
-      icon('plus', 16) + '载入内置演示播放源说明</button></div>') +
-    card('添加插件（声明式）', '粘贴 plugin.json 内容（type=source 或 function）。' +
-      '源码插件需要以 dll/so 形式随服务端加载；声明式插件会保存到 &lt;root&gt;/plugins/&lt;id&gt;/（含面板文件）。',
-      '<label class="col" style="gap:6px"><textarea id="plugin-json" style="min-height:170px" placeholder=\'' +
-      esc(JSON.stringify({id: 'my.source', name: '我的音源', type: 'source', platforms: ['my'], version: '1.0.0',
-        capabilities: ['search', 'get_song', 'get_url', 'get_lyric'], quality_levels: [{id: 'lossless', level: 'lossless', codec: 'flac'}],
-        permissions: ['network']}, null, 2)) + '\'></textarea></label>' +
-      '<label class="col" style="gap:6px;margin-top:8px">' +
-      '<span class="note">面板文件（可选，function 插件）：一并导入 ui.panel 指向的 HTML，否则面板打不开</span>' +
-      '<input type="file" id="plugin-panel-file" accept=".html,.htm,text/html" /></label>' +
-      '<div class="row" style="gap:10px;margin-top:10px">' +
-      '<button class="btn primary" id="plugin-add">' + icon('plus', 16) + '注册插件</button>' +
-      '<button class="btn ghost" id="plugin-template">填入模板</button></div>') +
+    pendingCard +
+    card('已安装插件', '点任意一项进入插件设置：启用状态、权限授权、账号登录与行为参数。',
+      plugins.length
+        ? '<div class="plugin-list">' + rows + '</div>'
+        : '<p class="note" style="margin:0">还没有加载任何插件。可以导入 .rdp 插件包，或在下方手动注册一个声明式插件。</p>') +
+    card('导入插件（.rdp）', '插件包是 ZIP 容器：包根包含 plugindefine.json 与 main.&lt;ext&gt;，可带密码加密。',
+      '<div class="row" style="gap:10px;flex-wrap:wrap;align-items:center">' +
+        '<button class="btn" id="plugin-rdp-pick">' + icon('upload', 16) + '选择 .rdp 文件</button>' +
+        '<span class="note" id="plugin-rdp-name">未选择文件</span>' +
+        '<input type="file" id="plugin-rdp-file" accept=".rdp,application/zip,application/octet-stream"' +
+          ' style="position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0" />' +
+      '</div>' +
+      '<div class="row" style="gap:10px;flex-wrap:wrap;align-items:center;margin-top:10px">' +
+        '<input type="password" id="plugin-rdp-pass" placeholder="密钥（加密包才需要）" style="max-width:220px" />' +
+        '<button class="btn primary" id="plugin-rdp-import">' + icon('plus', 16) + '导入</button>' +
+      '</div>' +
+      '<div class="note" id="plugin-rdp-note" style="margin-top:8px">导入会解包到 &lt;root&gt;/plugins/&lt;pakagename&gt;/；' +
+        '同版本重装会被拒绝，升级保留设置与数据目录。</div>') +
+    '<details class="md-details">' +
+      '<summary>' + icon('plus', 16) + '<span>高级：手动注册声明式插件</span></summary>' +
+      '<div class="md-details-body">' +
+        '<p class="note">粘贴 plugin.json 内容（type=source 或 function）。声明式插件会保存到 &lt;root&gt;/plugins/&lt;id&gt;/；' +
+        'function 插件需要一并导入 ui.panel 指向的 HTML，否则面板打不开。</p>' +
+        '<textarea id="plugin-json" style="min-height:170px" placeholder=\'' +
+        esc(JSON.stringify({id: 'my.source', name: '我的音源', type: 'source', platforms: ['my'], version: '1.0.0',
+          capabilities: ['search', 'get_song', 'get_url', 'get_lyric'],
+          quality_levels: [{id: 'lossless', level: 'lossless', codec: 'flac'}],
+          permissions: ['network']}, null, 2)) + '\'></textarea>' +
+        '<div class="row" style="gap:10px;margin-top:10px;flex-wrap:wrap;align-items:center">' +
+          '<button class="btn primary" id="plugin-add">' + icon('plus', 16) + '注册插件</button>' +
+          '<button class="btn ghost" id="plugin-template">填入模板</button>' +
+          '<button class="btn ghost" id="plugin-panel-pick">选择面板 HTML</button>' +
+          '<span class="note" id="plugin-panel-name">未选择面板文件</span>' +
+          '<input type="file" id="plugin-panel-file" accept=".html,.htm,text/html"' +
+            ' style="position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0" />' +
+        '</div>' +
+      '</div></details>' +
     card('插件标准提示', '',
       '<div class="note">播放源插件声明 platforms / capabilities / quality_levels；功能插件声明 ui.panel / ui.settings / ui.menu。' +
       '宿主会校验 api_version 与权限（network、filesystem、audio_dsp 等）。</div>');
 
+  // 图标加载失败（未提供 icon / 旧插件）时隐藏 img，退回内置矢量图标
+  $$('[data-plugin-icon]', host).forEach((img) => {
+    img.addEventListener('error', () => { img.style.display = 'none'; });
+    img.addEventListener('load', () => { img.classList.add('loaded'); });
+    if (img.complete && img.naturalWidth > 0) img.classList.add('loaded');
+  });
+
+  // 行点击进详情页；开关自己处理，别让「启用/停用」顺带跳页
+  $$('[data-plugin-open]', host).forEach((row) => {
+    const open = () => openPluginDetail(row.dataset.pluginOpen);
+    row.addEventListener('click', (event) => {
+      if (event.target.closest('.switch')) return;
+      open();
+    });
+    row.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open(); }
+    });
+  });
+  $$('[data-pending-open]', host).forEach((button) => {
+    button.addEventListener('click', () => openPluginDetail(button.dataset.pendingOpen));
+  });
   $$('[data-plugin-toggle]', host).forEach((input) => {
+    input.addEventListener('click', (event) => event.stopPropagation());
     input.addEventListener('change', async () => {
       const id = input.dataset.pluginToggle;
       const response = await api('POST', '/music/plugins/' + encodeURIComponent(id) + '/enabled', {enabled: input.checked});
@@ -1934,32 +2073,63 @@ async function renderPlugins(host) {
       }
     });
   });
-  $$('[data-plugin-view]', host).forEach((button) => {
-    button.addEventListener('click', async () => {
-      const response = await api('GET', '/music/plugins/' + encodeURIComponent(button.dataset.pluginView));
-      if (response.code !== 0) { toast(errText(response), 'error'); return; }
-      openModal({
-        title: '插件清单 · ' + button.dataset.pluginView,
-        body: '<pre class="note mono" style="white-space:pre-wrap;font-size:12px">' + esc(JSON.stringify(response.data, null, 2)) + '</pre>'
-      });
+
+  // ---- 导入 .rdp
+  const rdpFile = $('#plugin-rdp-file', host);
+  const rdpPick = $('#plugin-rdp-pick', host);
+  if (rdpPick && rdpFile) {
+    rdpPick.addEventListener('click', () => openFilePicker(rdpFile));
+    rdpFile.addEventListener('change', () => {
+      const name = $('#plugin-rdp-name', host);
+      const file = rdpFile.files && rdpFile.files[0];
+      if (name) name.textContent = file
+        ? '已选择 ' + file.name + '（' + Math.round(file.size / 1024) + ' KB）'
+        : '未选择文件';
     });
-  });
-  $$('[data-plugin-settings]', host).forEach((button) => {
-    button.addEventListener('click', () => openPluginSettings(button.dataset.pluginSettings, host));
-  });
-  $$('[data-plugin-panel]', host).forEach((button) => {
-    button.addEventListener('click', () => openPluginPanel(button.dataset.pluginPanel,
-      '插件面板 · ' + button.dataset.pluginPanel));
-  });
-  $$('[data-plugin-delete]', host).forEach((button) => {
-    button.addEventListener('click', async () => {
-      const id = button.dataset.pluginDelete;
-      if (!(await confirmDialog({title: '删除插件', message: '确定删除插件「' + id + '」？清单文件也会被移除。', okLabel: '删除', danger: true}))) return;
-      const response = await api('DELETE', '/music/plugins/' + encodeURIComponent(id));
-      if (response.code === 0) { toast('插件已删除', 'ok'); renderPlugins(host); }
-      else toast(errText(response), 'error');
+  }
+  const rdpImport = async () => {
+    const file = rdpFile && rdpFile.files && rdpFile.files[0];
+    if (!file) { toast('先选择 .rdp 插件包', 'error'); return; }
+    const note = $('#plugin-rdp-note', host);
+    const password = ($('#plugin-rdp-pass', host) || {}).value || '';
+    if (note) note.textContent = '正在导入 ' + file.name + '…';
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const query = '?filename=' + encodeURIComponent(file.name) +
+        (password ? '&password=' + encodeURIComponent(password) : '');
+      const response = await api('POST', '/music/plugins/import' + query, bytes);
+      if (response.code === 0) {
+        const data = response.data || {};
+        toast('已导入 ' + (data.name || data.pakagename || file.name) + ' ' + (data.version || ''), 'ok');
+        renderPlugins(host);
+        return;
+      }
+      if (response.code === 1043) {
+        if (note) note.textContent = response.message || '插件包已加密，请输入密钥后重试';
+        toast('需要密钥：' + (response.message || ''), 'error');
+        return;
+      }
+      if (note) note.textContent = response.message || '导入失败';
+      toast(errText(response), 'error');
+    } catch (error) {
+      if (note) note.textContent = '导入失败：' + (error && error.message ? error.message : error);
+      toast('导入失败：' + (error && error.message ? error.message : error), 'error');
+    }
+  };
+  const rdpButton = $('#plugin-rdp-import', host);
+  if (rdpButton) rdpButton.addEventListener('click', rdpImport);
+
+  // ---- 手动注册（折叠区）
+  const panelFile = $('#plugin-panel-file', host);
+  const panelPick = $('#plugin-panel-pick', host);
+  if (panelPick && panelFile) {
+    panelPick.addEventListener('click', () => openFilePicker(panelFile));
+    panelFile.addEventListener('change', () => {
+      const name = $('#plugin-panel-name', host);
+      const file = panelFile.files && panelFile.files[0];
+      if (name) name.textContent = file ? '已选择 ' + file.name : '未选择面板文件';
     });
-  });
+  }
   const templateButton = $('#plugin-template', host);
   if (templateButton) templateButton.addEventListener('click', () => {
     $('#plugin-json', host).value = JSON.stringify({
@@ -1977,7 +2147,6 @@ async function renderPlugins(host) {
     let parsed;
     try { parsed = JSON.parse(text); } catch (error) { toast('JSON 解析失败：' + error.message, 'error'); return; }
     // function 插件：把选中的面板 HTML 一并提交，落为 ui.panel 指向的文件
-    const panelFile = $('#plugin-panel-file', host);
     if (panelFile && panelFile.files && panelFile.files.length) {
       try {
         parsed.panel_html = await panelFile.files[0].text();
@@ -1989,15 +2158,6 @@ async function renderPlugins(host) {
     const response = await api('POST', '/music/plugins', parsed);
     if (response.code === 0) { toast('插件已注册', 'ok'); renderPlugins(host); }
     else toast(errText(response), 'error');
-  });
-  const demoButton = $('#plugin-demo', host);
-  if (demoButton) demoButton.addEventListener('click', () => {
-    openModal({
-      title: '内置演示播放源',
-      body: '<div class="note">演示插件（demo）仅在服务端以 <code>--demo</code> 启动时可用，' +
-        '提供搜索/歌词/音质清单，但不提供真实音频流。<br><br>' +
-        '要让真实音源工作，需要实现 ISourcePlugin 并随服务端编译，或编写声明式清单 + 宿主侧适配实现。</div>'
-    });
   });
 }
 
@@ -2300,7 +2460,7 @@ async function renderCache(host) {
     } else toast(errText(response), 'error');
   };
   $('#cache-clear-all', host).addEventListener('click', async () => {
-    if (!(await confirmDialog({title: '清理全部缓存', message: '缓存中的 meta、音频缓存与歌词都会删除，曲库文件不受影响。', okLabel: '清理', danger: true}))) return;
+    if (!(await confirmDialog({title: '清理全部缓存', message: '会删除可重建的缓存（音频缓存、歌词、封面、临时文件）与在线条目的元数据；曲库里的本地曲目元数据会保留，否则曲库会变空。', okLabel: '清理', danger: true}))) return;
     clear('all');
   });
   $$('[data-cache-clear]', host).forEach((button) =>
@@ -2378,7 +2538,7 @@ async function renderLogs(host) {
 // ---------------------------------------------------------------- 数据
 // 分类由后端 /music/data 下发，勾选后按 targets 清除（二次确认 + 输入确认短语）
 // ---------------------------------------------------------------- 数据：备份与迁移
-const BACKUP_PART_LABELS = {library: '曲库信息', playlists: '歌单与专辑', cookies: 'Cookie', settings: '设置'};
+const BACKUP_PART_LABELS = {library: '曲库信息', playlists: '歌单与专辑', cookies: 'Cookie', settings: '设置', skins: '皮肤与壁纸'};
 
 function backupPartRow(id, name, desc, checked) {
   return '<label class="data-row"><input type="checkbox" data-backup-part="' + esc(id) + '"' +
@@ -2445,6 +2605,7 @@ async function renderData(host) {
         backupPartRow('playlists', '歌单与专辑', '自建歌单、收藏专辑及其曲目', true) +
         backupPartRow('cookies', 'Cookie 登录态', '各音源登录凭据，等同于账号密码，请妥善保管', false) +
         backupPartRow('settings', '应用设置', '主题 / 外观 / 语言 / 播放偏好 / 插件开关', false) +
+        backupPartRow('skins', '皮肤与壁纸', '皮肤栏里的全部皮肤（含视频壁纸）与当前外观，导出前会自动落盘', true) +
       '</div>' +
       '<div class="row wrap" style="gap:10px;margin-top:12px">' +
         '<button class="btn primary" id="backup-export">' + icon('download', 16) + '导出备份</button>' +
@@ -2573,7 +2734,8 @@ async function renderData(host) {
   const backupSummary = (info) => {
     const parts = (info.parts || []).map((id) => BACKUP_PART_LABELS[id] || id).join('、') || '（未标注）';
     return parts + '；曲目 ' + (Number(info.tracks) || 0) + ' 首 · 歌单 ' + (Number(info.playlists) || 0) +
-      ' 个 · 专辑 ' + (Number(info.albums) || 0) + ' 张 · Cookie ' + (Number(info.cookies) || 0) + ' 条';
+      ' 个 · 专辑 ' + (Number(info.albums) || 0) + ' 张 · Cookie ' + (Number(info.cookies) || 0) +
+      ' 条 · 皮肤 ' + (Number(info.skins) || 0) + ' 套';
   };
 
   $('#backup-export', host).addEventListener('click', async () => {
@@ -2587,6 +2749,15 @@ async function renderData(host) {
       if (parts.includes('cookies')) {
         const cookies = androidCookiePayload();
         if (cookies.length) body.cookies = cookies;
+      }
+      // 皮肤本体在 localStorage 里（服务端看不到）：勾了皮肤就先把每套皮肤
+      // 落成 .rsk（含视频壁纸），服务端的 skins 类别才有东西可打包。
+      if (parts.includes('skins')) {
+        backupStatus('正在整理皮肤（含动态壁纸，可能需要一点时间）…');
+        const flushed = await flushSkinsForBackup(state.settings);
+        if (flushed.errors.length) {
+          backupStatus('部分皮肤没能落盘：' + flushed.errors.slice(0, 2).join('；') + '，继续打包其余内容…', true);
+        }
       }
       const response = await api('POST', '/music/backup/export', body);
       if (response.code !== 0) {
@@ -2650,7 +2821,7 @@ async function renderData(host) {
       ' · 歌单 +' + (Number(done.playlists) || 0) +
       (Number(done.playlists_skipped) ? '（跳过 ' + done.playlists_skipped + '）' : '') +
       ' · 专辑 +' + (Number(done.albums) || 0) + ' · 封面 +' + (Number(done.covers) || 0) +
-      ' · Cookie ' + (Number(done.cookies) || 0) + ' 条' +
+      ' · Cookie ' + (Number(done.cookies) || 0) + ' 条 · 皮肤 ' + (Number(done.skins) || 0) + ' 套' +
       (messages.length ? '；' + messages.slice(0, 2).join('；') : ''));
     // 安卓壳的 Java 插件把 Cookie 缓存在内存里，导入后让它们重读一次文件
     if (Number(done.cookies) > 0 && window.RadMusicNative &&
@@ -4215,18 +4386,120 @@ async function renderAbout(host, root) {
   bindUpdateCard(host);
 }
 
-// ---------------------------------------------------------------- 插件设置面板
-async function openPluginSettings(pluginId, parentHost) {
-  const response = await api('GET', '/music/plugins/' + encodeURIComponent(pluginId) + '/settings');
-  if (response.code !== 0) { toast(errText(response), 'error'); return; }
+// ---------------------------------------------------------------- 插件详情（独立页面）
+// 路由：#settings/plugins/<pluginId>。进入页面时若还有未表态的权限，自动弹 MD3 授权对话框
+// （02-Components/dialogs.md：28dp 圆角、24dp 内边距、按钮间距 8dp）。
+const PERMISSION_ICONS = {
+  network: 'globe', account: 'info', library_read: 'library', library_write: 'library',
+  userdata: 'list', filesystem: 'folder', download: 'download', upload: 'upload',
+  audio_dsp: 'equalizer', ui: 'sliders', notify: 'warning', open_url: 'link',
+  update: 'refresh', shell: 'settings', player: 'play'
+};
+// 本次会话里已经弹过授权框的插件：用户手动关掉后不再反复打扰（改了权限自然也不会再弹）
+const permissionPrompted = new Set();
+
+function pluginAvatarHtml(plugin, kind, extraClass) {
+  const src = '/music/plugins/' + encodeURIComponent(plugin.id) + '/icon?t=' + encodeURIComponent(plugin.version || '');
+  return '<span class="plugin-avatar' + (extraClass ? ' ' + extraClass : '') + '">' +
+    icon((kind && kind.icon) || 'plugin', kind && kind.big ? 24 : 20) +
+    '<img src="' + src + '" alt="" data-plugin-icon loading="lazy" />' +
+    '</span>';
+}
+
+function openPluginDetail(pluginId) {
+  const target = '#settings/plugins/' + encodeURIComponent(pluginId);
+  if (location.hash === target) return;
+  location.hash = target;
+}
+
+// 权限授权对话框：一次给这个插件的全部待授权项表态（始终允许 / 仅本次运行 / 拒绝）
+function openPermissionPrompt(pluginId, name, pending, onDone) {
+  const rows = pending.map((item) =>
+    '<div class="perm-prompt-row">' +
+      '<span class="perm-icon">' + icon(PERMISSION_ICONS[item.permission] || 'info', 18) + '</span>' +
+      '<div><strong>' + esc(item.label || PERMISSION_LABELS[item.permission] || item.permission) + '</strong>' +
+      '<span>' + esc(item.permission) + (item.risk ? ' · 风险 ' + esc(item.risk) : '') + '</span></div>' +
+    '</div>').join('');
+  openModal({
+    title: '授予插件权限',
+    body: '<div class="perm-prompt">' +
+      '<div class="perm-prompt-head">' + icon('warning', 24) +
+        '<div><strong>「' + esc(name) + '」请求使用以下能力</strong>' +
+        '<p>授权后插件才能调用对应服务；也可以只允许本次运行，或拒绝（被拒绝的请求会返回 1053）。</p></div></div>' +
+      rows +
+      '<p class="perm-prompt-foot-note">授权随时可以在本页「权限授权」里修改。</p></div>',
+    footer: '<button class="btn ghost" data-perm-mode="denied">拒绝</button>' +
+            '<button class="btn" data-perm-mode="session">仅本次运行</button>' +
+            '<button class="btn primary" data-perm-mode="always">始终允许</button>',
+    onMount: (box, close) => {
+      $$('[data-perm-mode]', box).forEach((button) => {
+        button.addEventListener('click', async () => {
+          const mode = button.dataset.permMode;
+          $$('[data-perm-mode]', box).forEach((entry) => { entry.disabled = true; });
+          let failed = '';
+          for (const item of pending) {
+            const resp = await api('POST', '/music/plugins/' + encodeURIComponent(pluginId) + '/permissions',
+              {permission: item.permission, mode});
+            if (resp.code !== 0 && !failed) failed = errText(resp);
+          }
+          close();
+          if (failed) {
+            toast(failed, 'error');
+          } else {
+            toast(mode === 'always' ? '已始终允许' : mode === 'session' ? '已允许本次运行' : '已拒绝', 'ok');
+          }
+          if (onDone) onDone();
+        });
+      });
+    }
+  });
+}
+
+async function renderPluginDetail(host, pluginId, root) {
+  host.innerHTML = '<div class="empty"><strong>加载中…</strong></div>';
+  const detailSeq = pluginDetailSeq;
+  const [response, listResult] = await Promise.all([
+    api('GET', '/music/plugins/' + encodeURIComponent(pluginId) + '/settings'),
+    api('GET', '/music/plugins')
+  ]);
+  // 等接口的时候用户可能已经切走了：别把旧页面又画回来、更别启动第二条轮询
+  if (detailSeq !== pluginDetailSeq) return;
+  if (response.code !== 0) {
+    host.innerHTML = '<div class="set-card"><h4>打不开插件设置</h4>' +
+      '<p class="hint">' + esc(errText(response)) + '</p>' +
+      '<div class="row" style="gap:10px;margin-top:8px">' +
+        '<button class="btn" data-pd-back>返回插件列表</button>' +
+        '<button class="btn ghost" data-pd-retry>重试</button></div></div>';
+    const back = $('[data-pd-back]', host);
+    if (back) back.addEventListener('click', goPluginList);
+    const retry = $('[data-pd-retry]', host);
+    if (retry) retry.addEventListener('click', () => renderTab(root));
+    return;
+  }
+
   const data = response.data || {};
+  const entry = (((listResult.data || {}).plugins) || []).find((plugin) => plugin.id === pluginId) || {};
   const schema = (data.settings_schema && data.settings_schema.schema) || [];
   const endpoint = data.endpoint || (data.settings_schema && data.settings_schema.endpoint) || '';
-  const loginPage = data.login_page || '';
   const values = data.values || {};
   const login = data.login || {};
   const platform = (data.platforms && data.platforms[0]) || pluginId;
   const canLogin = login.logged_in != null;  // 插件上报了登录态 → 支持登录
+  const permissions = Array.isArray(data.permissions) ? data.permissions : [];
+  const capabilities = Array.isArray(data.capabilities) ? data.capabilities : [];
+  const kind = pluginCategory({type: data.type, capabilities});
+
+  // 移动端顶部条跟着换成插件名（桌面这个头是隐藏的，不影响侧栏布局）
+  const head = $('.settings-mobile-head');
+  if (head) {
+    const eyebrow = $('.eyebrow', head);
+    const title = $('strong', head);
+    const desc = $('.sm-head-desc', head);
+    if (eyebrow) eyebrow.textContent = '设置 · 插件';
+    if (title) title.textContent = data.name || pluginId;
+    if (desc) desc.textContent = [data.version ? 'v' + data.version : '', kind.label,
+      (data.platforms || []).join(' / ')].filter(Boolean).join(' · ');
+  }
 
   const rows = schema.map((field) => {
     const key = field.key;
@@ -4236,14 +4509,42 @@ async function openPluginSettings(pluginId, parentHost) {
     const step = field.type === 'int' || field.type === 'number' ? ' step="1"' : '';
     return '<div class="field">' +
       '<div class="field-info"><strong>' + esc(field.label || key) + '</strong>' +
-      (field.hint ? '<small>' + esc(field.hint) + '</small>' : '') + '</div>' +
+      (field.hint ? '<span>' + esc(field.hint) + '</span>' : '') + '</div>' +
       '<div class="field-control">' +
         '<input id="ps-' + esc(key) + '" type="number"' + min + max + step + ' value="' + esc(value) + '" />' +
       '</div>' +
       '</div>';
   }).join('');
 
-  const capabilities = Array.isArray(data.capabilities) ? data.capabilities : [];
+  const permissionRows = permissions.map((item) => {
+    const mode = item.mode || 'ask';
+    const granted = !!item.granted;
+    const tone = granted ? ' granted' : (mode === 'denied' ? ' denied' : '');
+    const modes = [
+      ['ask', '未授权（用到了再问）'],
+      ['always', '始终允许'],
+      ['session', '仅本次运行'],
+      ['denied', '拒绝']
+    ];
+    const state = granted
+      ? (mode === 'session' ? '仅本次运行有效' : '已授权')
+      : (mode === 'denied' ? '已拒绝：请求会返回 1053' : '未授权：插件调用时会被拦截');
+    return '<div class="perm-row">' +
+      '<span class="perm-icon' + tone + '">' + icon(PERMISSION_ICONS[item.permission] || 'info', 20) + '</span>' +
+      '<span class="perm-text"><strong>' + esc(item.label || PERMISSION_LABELS[item.permission] || item.permission) +
+        (item.risk ? '<span class="md-chip" style="margin-left:8px">风险 ' + esc(item.risk) + '</span>' : '') +
+      '</strong><span>' + esc(state) + '</span></span>' +
+      '<select data-permission-mode="' + esc(item.permission) + '">' +
+        modes.map((pair) => '<option value="' + pair[0] + '"' +
+          (pair[0] === mode ? ' selected' : '') + '>' + esc(pair[1]) + '</option>').join('') +
+      '</select></div>';
+  }).join('');
+
+  const permissionBlock = permissions.length
+    ? card('权限授权', '插件使用受限服务（读取曲库、控制播放器、写文件等）前必须先获得你的同意；' +
+        '这里可以随时改：允许 / 仅本次运行 / 拒绝。拒绝后插件的对应请求会返回 1053。', permissionRows)
+    : card('权限授权', '', '<p class="note" style="margin:0">该插件没有声明任何受限权限。</p>');
+
   const canQrLogin = capabilities.indexOf('login_qr_start') >= 0 &&
                      capabilities.indexOf('login_qr_check') >= 0;
   const accountName = login.nickname || login.uname || '';
@@ -4266,16 +4567,16 @@ async function openPluginSettings(pluginId, parentHost) {
     : '粘贴该音源的登录 Cookie 后点「验证并登录」：浏览器打开对应网站并登录，F12 → Application / 应用 → Cookies，复制 <b>SESSDATA</b>（或整段 Cookie）粘贴到下面。';
 
   const loginStateBlock = canLogin ? (
-    '<div class="row"><span>账号</span><b id="ps-who">' + esc(accountName || (login.logged_in ? '已登录' : '未登录')) +
-      (accountId ? '（uid ' + esc(accountId) + '）' : '') + '</b></div>' +
-    '<div class="row"><span>会员</span><b id="ps-vip">' +
-      (login.vip ? '已开通' + (login.vip_label ? '·' + esc(login.vip_label) : '') : '未开通') + '</b></div>' +
-    '<div class="row"><span>Cookie</span><code id="ps-ck">' +
-      (login.cookie_present ? esc(login.cookie_masked || '已配置') : '未配置') + '</code></div>' +
+    '<div class="field"><div class="field-info"><strong>账号</strong><span id="ps-who">' + esc(accountName || (login.logged_in ? '已登录' : '未登录')) +
+      (accountId ? '（uid ' + esc(accountId) + '）' : '') + '</span></div></div>' +
+    '<div class="field"><div class="field-info"><strong>会员</strong><span id="ps-vip">' +
+      (login.vip ? '已开通' + (login.vip_label ? '·' + esc(login.vip_label) : '') : '未开通') + '</span></div></div>' +
+    '<div class="field"><div class="field-info"><strong>Cookie</strong><span id="ps-ck">' +
+      (login.cookie_present ? esc(login.cookie_masked || '已配置') : '未配置') + '</span></div></div>' +
     qrBlock +
     '<p class="hint" style="margin:12px 0 6px">' + cookieHint + '</p>' +
     '<textarea id="ps-cookie" class="ps-cookie" placeholder="SESSDATA=xxxx%2Cxxxx%2Cxxxx%2C*xxxx"></textarea>' +
-    '<div class="row" style="gap:8px;margin-top:10px">' +
+    '<div class="row" style="gap:8px;margin-top:10px;flex-wrap:wrap">' +
       '<button type="button" class="btn primary" id="ps-login">验证并登录</button>' +
       '<button type="button" class="btn ghost" id="ps-export">导出 Cookie</button>' +
       '<button type="button" class="btn ghost" id="ps-logout">退出登录</button>' +
@@ -4284,31 +4585,89 @@ async function openPluginSettings(pluginId, parentHost) {
     '<div class="state" id="ps-login-msg"></div>'
   ) : '';
 
-  const versionBlock = '<div class="row"><span>插件版本</span><b>v' + esc(data.version || '?') + '</b></div>' +
-    '<div class="row"><span>Endpoint</span><code>' + esc(data.endpoint || endpoint || '') + '</code></div>';
+  const diagnostics =
+    '<div class="field"><div class="field-info"><strong>插件版本</strong></div>' +
+      '<div class="field-control"><span class="md-chip">v' + esc(data.version || '?') + '</span></div></div>' +
+    '<div class="field"><div class="field-info"><strong>类型</strong></div>' +
+      '<div class="field-control"><span class="md-chip">' + esc(kind.label) + '</span></div></div>' +
+    (endpoint ? '<div class="field"><div class="field-info"><strong>Endpoint</strong></div>' +
+      '<div class="field-control"><code style="font-size:12px">' + esc(endpoint) + '</code></div></div>' : '') +
+    ((data.platforms || []).length
+      ? '<div class="field"><div class="field-info"><strong>平台</strong></div>' +
+        '<div class="field-control"><span class="md-chip">' + esc(data.platforms.join(' / ')) + '</span></div></div>'
+      : '') +
+    (capabilities.length
+      ? '<div class="field"><div class="field-info"><strong>能力</strong><span>' + esc(capabilities.join(' · ')) + '</span></div></div>'
+      : '');
 
-  const warningBlock = data.warning ? '<div class="note" style="color:var(--warn)">' + esc(data.warning) + '</div>' : '';
+  const removable = data.type !== 'function' && !data.has_implementation;
 
-  const body =
-    warningBlock +
-    (canLogin ? card('账号登录', '登录后可解锁会员音质 / 收藏夹等；凭据写入插件目录的 cookie.txt，修改后可能需要重启插件。', loginStateBlock) : '') +
-    (schema.length ? card('插件行为',
-      '修改后保存到宿主 settings.json，下次启动插件时生效。',
-      '<form id="plugin-settings-form" autocomplete="off">' + rows +
-      '<div class="row" style="gap:8px;margin-top:14px"><button type="submit" class="btn primary">保存到宿主设置</button>' +
-      (endpoint ? '<button type="button" class="btn ghost" id="ps-open-external">打开登录 / 设置页</button>' : '') + '</div></form>'
-    ) : '') +
-    card('版本与诊断', '', versionBlock);
+  const warningBlock = data.warning
+    ? '<div class="assist-card" style="background:var(--md-surface-container-high);color:var(--md-on-surface)">' +
+      icon('warning', 22) + '<div><strong>提示</strong><p>' + esc(data.warning) + '</p></div></div>'
+    : '';
 
-  openModal({title: '插件设置 · ' + (data.name || pluginId), body});
+  host.innerHTML =
+    '<div class="pd-head">' +
+      '<button class="icon-btn pd-back" data-pd-back title="返回插件列表">' + icon('chevronLeft', 24) + '</button>' +
+      pluginAvatarHtml({id: pluginId, version: data.version}, Object.assign({}, kind, {big: true}), 'lg') +
+      '<div class="pd-title"><strong>' + esc(data.name || pluginId) + '</strong>' +
+        '<span>' + esc([data.version ? 'v' + data.version : '', kind.label,
+          (data.platforms || []).join(' / ')].filter(Boolean).join(' · ')) + '</span></div>' +
+      (entry.ui && entry.ui.panel
+        ? '<button class="icon-btn" data-pd-panel title="打开插件面板">' + icon('sliders', 20) + '</button>'
+        : '') +
+      '<label class="switch" title="启用 / 停用"><input type="checkbox" id="pd-enabled"' +
+        (data.enabled !== false ? ' checked' : '') + ' /><span></span></label>' +
+    '</div>' +
+    '<div class="settings-panel-body">' +
+      warningBlock +
+      permissionBlock +
+      (canLogin ? card('账号登录', '登录后可解锁会员音质 / 收藏夹等；凭据写入插件目录的 cookie.txt，修改后可能需要重启插件。', loginStateBlock) : '') +
+      (schema.length ? card('插件行为', '修改后保存到宿主 settings.json，下次启动插件时生效。',
+        '<form id="plugin-settings-form" autocomplete="off">' + rows +
+        '<div class="row" style="gap:8px;margin-top:14px;flex-wrap:wrap">' +
+          '<button type="submit" class="btn primary">保存到宿主设置</button>' +
+          (endpoint ? '<button type="button" class="btn ghost" id="ps-open-external">打开登录 / 设置页</button>' : '') +
+        '</div></form>') : '') +
+      card('版本与诊断', '', diagnostics +
+        '<div class="row" style="gap:8px;margin-top:12px;flex-wrap:wrap">' +
+          '<button class="btn ghost small" data-pd-manifest>' + icon('eye', 16) + '查看清单</button>' +
+        '</div>') +
+      (removable
+        ? card('移除插件', '删除会移除插件清单与插件目录，设置与数据目录一并清理，不可撤销。',
+            '<button class="btn danger" data-pd-delete>' + icon('trash', 16) + '删除插件</button>')
+        : '') +
+    '</div>';
 
-  const form = $('#plugin-settings-form');
+  $$('[data-plugin-icon]', host).forEach((img) => {
+    img.addEventListener('error', () => { img.style.display = 'none'; });
+    img.addEventListener('load', () => { img.classList.add('loaded'); });
+    if (img.complete && img.naturalWidth > 0) img.classList.add('loaded');
+  });
+
+  const back = $('[data-pd-back]', host);
+  if (back) back.addEventListener('click', goPluginList);
+
+  const enabled = $('#pd-enabled', host);
+  if (enabled) enabled.addEventListener('change', async () => {
+    const resp = await api('POST', '/music/plugins/' + encodeURIComponent(pluginId) + '/enabled', {enabled: enabled.checked});
+    if (resp.code === 0) toast(enabled.checked ? '插件已启用' : '插件已禁用', 'ok');
+    else { enabled.checked = !enabled.checked; toast(errText(resp), 'error'); }
+  });
+
+  const panelButton = $('[data-pd-panel]', host);
+  if (panelButton) panelButton.addEventListener('click', () => {
+    openPluginPanel(pluginId, '插件面板 · ' + pluginId);
+  });
+
+  const form = $('#plugin-settings-form', host);
   if (form) {
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
       const next = {};
       for (const field of schema) {
-        const input = $('#ps-' + field.key);
+        const input = $('#ps-' + field.key, host);
         if (!input) continue;
         let value = Number(input.value);
         if (Number.isNaN(value)) value = field.default != null ? field.default : 0;
@@ -4317,27 +4676,67 @@ async function openPluginSettings(pluginId, parentHost) {
         next[field.key] = value;
       }
       const resp = await api('POST', '/music/plugins/' + encodeURIComponent(pluginId) + '/settings', {values: next});
-      if (resp.code === 0) {
-        toast('已保存到 settings.json，下次启动插件生效', 'ok');
-      } else {
-        toast(errText(resp), 'error');
-      }
+      if (resp.code === 0) toast('已保存到 settings.json，下次启动插件生效', 'ok');
+      else toast(errText(resp), 'error');
     });
   }
-  const external = $('#ps-open-external');
+
+  const permissionLabelMap = {};
+  permissions.forEach((item) => { permissionLabelMap[item.permission] = item.label || item.permission; });
+  $$('[data-permission-mode]', host).forEach((select) => {
+    select.addEventListener('change', async () => {
+      const permission = select.dataset.permissionMode;
+      const mode = select.value;
+      const resp = await api('POST', '/music/plugins/' + encodeURIComponent(pluginId) + '/permissions',
+        {permission, mode});
+      if (resp.code === 0) {
+        const label = mode === 'always' ? '已始终允许' : mode === 'session' ? '已允许本次运行'
+          : mode === 'denied' ? '已拒绝' : '已改为未授权';
+        toast((permissionLabelMap[permission] || permission) + '：' + label, 'ok');
+        renderTab(root);   // 状态文案（已授权 / 已拒绝）跟着刷新
+      } else {
+        toast(errText(resp), 'error');
+        select.value = 'ask';
+      }
+    });
+  });
+
+  const external = $('#ps-open-external', host);
   if (external) external.addEventListener('click', () => {
     if (!endpoint) { toast('插件未声明 endpoint', 'warn'); return; }
     // 优先打开登录页（如 /login），否则打开 /settings
-    openPluginPage(endpoint, loginPage);
+    openPluginPage(endpoint, data.login_page || '');
   });
-  const sayLogin = (text, kind) => {
-    const el = $('#ps-login-msg');
+
+  const manifestBtn = $('[data-pd-manifest]', host);
+  if (manifestBtn) manifestBtn.addEventListener('click', async () => {
+    const resp = await api('GET', '/music/plugins/' + encodeURIComponent(pluginId));
+    if (resp.code !== 0) { toast(errText(resp), 'error'); return; }
+    openModal({
+      title: '插件清单 · ' + pluginId,
+      wide: true,
+      body: '<pre class="note mono" style="white-space:pre-wrap;font-size:12px">' +
+        esc(JSON.stringify(resp.data, null, 2)) + '</pre>'
+    });
+  });
+
+  const del = $('[data-pd-delete]', host);  if (del) del.addEventListener('click', async () => {
+    if (!(await confirmDialog({title: '删除插件', message: '确定删除插件「' + pluginId + '」？清单与插件目录都会被移除。',
+      okLabel: '删除', danger: true}))) return;
+    const resp = await api('DELETE', '/music/plugins/' + encodeURIComponent(pluginId));
+    if (resp.code === 0) { toast('插件已删除', 'ok'); goPluginList(); }
+    else toast(errText(resp), 'error');
+  });
+
+  // ---- 账号登录（Cookie / 扫码）
+  const sayLogin = (text, tone) => {
+    const el = $('#ps-login-msg', host);
     if (!el) return;
     el.textContent = text || '';
-    el.className = 'state' + (kind ? ' ' + kind : '');
+    el.className = 'state' + (tone ? ' ' + tone : '');
   };
   const refreshLoginView = (st) => {
-    const who = $('#ps-who'), vip = $('#ps-vip'), ck = $('#ps-ck');
+    const who = $('#ps-who', host), vip = $('#ps-vip', host), ck = $('#ps-ck', host);
     const name = st ? (st.nickname || st.uname || '') : '';
     const uid = st ? (st.user_id || st.mid || '') : '';
     if (who) who.textContent = (name || (st && st.logged_in ? '已登录' : '未登录')) +
@@ -4346,64 +4745,88 @@ async function openPluginSettings(pluginId, parentHost) {
     if (ck) ck.textContent = (st && st.cookie_present) ? (st.cookie_masked || '已配置') : '未配置';
   };
 
-  // 扫码登录：插件声明了 login_qr_start / login_qr_check 才出现（安卓端 bilibili）
   if (canQrLogin) {
     let qrTimer = null;
     let qrBusy = false;
+    let qrErrors = 0;
+    const canvasSel = '#ps-qr-canvas';
     const stopQrPoll = () => {
       if (qrTimer) { clearInterval(qrTimer); qrTimer = null; }
+      if (pluginQrStop === stopQrPoll) pluginQrStop = null;
     };
-    const sayQr = (text, kind) => {
-      const el = $('#ps-qr-state');
+    pluginQrStop = stopQrPoll;   // 交给 renderTab 统一收口，避免旧定时器继续打接口
+    const sayQr = (text, tone) => {
+      const el = $('#ps-qr-state', host);
       if (!el) return;
       el.textContent = text || '';
-      el.className = 'state' + (kind ? ' ' + kind : '');
+      el.className = 'state' + (tone ? ' ' + tone : '');
     };
     const pollQr = async (key) => {
       if (qrBusy) return;
-      if (!$('#ps-qr-canvas')) { stopQrPoll(); return; }   // 弹窗已关闭
+      if (!$(canvasSel, host)) { stopQrPoll(); return; }   // 已离开页面
       qrBusy = true;
       const resp = await api('POST', '/music/request', {source: platform, op: 'login_qr_check', params: {key}});
       qrBusy = false;
-      if (!$('#ps-qr-canvas')) { stopQrPoll(); return; }
-      if (resp.code !== 0) { stopQrPoll(); sayQr(errText(resp), 'err'); return; }
+      if (!$(canvasSel, host)) { stopQrPoll(); return; }
+      if (resp.code !== 0) {
+        // 宿主单线程同步转发插件，偶发一次超时/限流很正常；一失败就停轮询的话，
+        // 手机那边扫了也永远不会被感知，用户看到的就是「扫码没反应」。
+        qrErrors += 1;
+        if (qrErrors < 3) { sayQr(errText(resp) + '（重试中…）', 'warn'); return; }
+        stopQrPoll(); sayQr(errText(resp), 'err'); return;
+      }
+      qrErrors = 0;
       const st = (resp.data && resp.data.result) || {};
-      if (st.status === 'waiting') { sayQr('等待扫码…'); return; }
-      if (st.status === 'scanned') { sayQr(st.hint || '已扫码，请在手机上确认登录', 'warn'); return; }
-      if (st.status === 'expired') { stopQrPoll(); sayQr(st.hint || '二维码已过期，请刷新', 'warn'); return; }
-      if (st.status === 'success') {
+      const status = st.status || st.state || '';
+      if (status === 'waiting') { sayQr(st.hint || '等待扫码…'); return; }
+      if (status === 'scanned') { sayQr(st.hint || '已扫码，请在手机上确认登录', 'warn'); return; }
+      if (status === 'expired') { stopQrPoll(); sayQr(st.hint || '二维码已过期，请刷新', 'warn'); return; }
+      if (status === 'blocked') {
+        // 8821：扫码链路通了（能看到「已扫码」），但网易云账号级风控拒绝签发凭据，
+        // 继续轮询也没有意义，直接引导改走 Cookie。
         stopQrPoll();
-        refreshLoginView(st.login || {});
+        sayQr(st.hint || '网易云风控拒绝了扫码登录，请改用下方的 Cookie 登录', 'err');
+        return;
+      }
+      if (status === 'success') {
+        stopQrPoll();
+        const loginState = st.login || st;
+        refreshLoginView(loginState);
         sayQr(st.hint || '登录成功', 'ok');
-        toast('登录成功' + (st.login && st.login.uname ? '：' + st.login.uname : ''), 'ok');
+        toast('登录成功' + (loginState.uname || loginState.nickname ? '：' + (loginState.uname || loginState.nickname) : ''), 'ok');
       }
     };
     const startQr = async () => {
+      if (detailSeq !== pluginDetailSeq) return;   // 页面已经切走，别再发请求
       stopQrPoll();
-      const canvas = $('#ps-qr-canvas');
+      const canvas = $(canvasSel, host);
       if (!canvas) return;
       sayQr('正在生成二维码…');
       const resp = await api('POST', '/music/request', {source: platform, op: 'login_qr_start', params: {}});
+      if (detailSeq !== pluginDetailSeq) return;
       if (resp.code !== 0) { sayQr(errText(resp), 'err'); return; }
       const info = (resp.data && resp.data.result) || {};
-      if (!info.url) { sayQr('插件没有返回二维码内容', 'err'); return; }
+      const qrUrl = info.url || info.qr_url || '';
+      if (!qrUrl) { sayQr('插件没有返回二维码内容', 'err'); return; }
       try {
-        drawQr(canvas, info.url, {size: 200});
+        drawQr(canvas, qrUrl, {size: 200});
       } catch (error) {
         sayQr('二维码绘制失败：' + (error && error.message ? error.message : error), 'err');
         return;
       }
-      sayQr(info.hint || '用哔哩哔哩 App 扫码');
+      sayQr(info.hint || (platform === 'netease' ? '用网易云音乐 App 扫码' : '用哔哩哔哩 App 扫码'));
       const key = info.key || '';
-      qrTimer = setInterval(() => { pollQr(key); }, 2000);
+      qrErrors = 0;
+      qrTimer = setInterval(() => { pollQr(key); }, 2500);
     };
-    const qrRefresh = $('#ps-qr-refresh');
+    const qrRefresh = $('#ps-qr-refresh', host);
     if (qrRefresh) qrRefresh.addEventListener('click', startQr);
     startQr();
   }
-  const loginBtn = $('#ps-login');
+
+  const loginBtn = $('#ps-login', host);
   if (loginBtn) loginBtn.addEventListener('click', async () => {
-    const cookie = String($('#ps-cookie').value || '').trim();
+    const cookie = String($('#ps-cookie', host).value || '').trim();
     if (!cookie) { sayLogin('请先粘贴 Cookie 或 SESSDATA', 'warn'); return; }
     loginBtn.disabled = true;
     sayLogin('验证中…');
@@ -4412,45 +4835,52 @@ async function openPluginSettings(pluginId, parentHost) {
     if (resp.code === 0) {
       const st = (resp.data && resp.data.result) || {};
       refreshLoginView(st);
-      $('#ps-cookie').value = '';
+      $('#ps-cookie', host).value = '';
       sayLogin('登录成功：' + (st.uname || '已登录'), 'ok');
     } else {
       sayLogin(errText(resp), 'err');
     }
   });
-  const logoutBtn = $('#ps-logout');
+  const logoutBtn = $('#ps-logout', host);
   if (logoutBtn) logoutBtn.addEventListener('click', async () => {
     logoutBtn.disabled = true;
     const resp = await api('POST', '/music/request', {source: platform, op: 'logout', params: {}});
     logoutBtn.disabled = false;
     if (resp.code === 0) {
       refreshLoginView({logged_in: false, cookie_present: false});
-      const box = $('#ps-export-box');
+      const box = $('#ps-export-box', host);
       if (box) { box.hidden = true; box.innerHTML = ''; }
       sayLogin('已退出登录', 'ok');
     } else {
       sayLogin(errText(resp), 'err');
     }
   });
-  const exportBtn = $('#ps-export');
+  const exportBtn = $('#ps-export', host);
   if (exportBtn) exportBtn.addEventListener('click', async () => {
-    const box = $('#ps-export-box');
+    const box = $('#ps-export-box', host);
     exportBtn.disabled = true;
     exportBtn.textContent = '导出中…';
     const resp = await api('POST', '/music/request', {source: platform, op: 'export_cookie', params: {}});
     exportBtn.disabled = false;
     exportBtn.textContent = '导出 Cookie';
     if (resp.code !== 0) { sayLogin(errText(resp), 'err'); return; }
-    const data = (resp.data && resp.data.result) || {};
-    const text = String(data.cookie || '');
+    const data2 = (resp.data && resp.data.result) || {};
+    const text = String(data2.cookie || '');
     if (!text) {
       if (box) { box.hidden = true; box.innerHTML = ''; }
       sayLogin('当前没有可导出的 Cookie（该音源尚未登录）', 'warn');
       return;
     }
-    sayLogin('已导出 ' + (data.cookie_count || 0) + ' 个字段 · 来源 ' + (data.cookie_source || '未知'), 'ok');
-    renderCookieExport(box, data, text);
+    sayLogin('已导出 ' + (data2.cookie_count || 0) + ' 个字段 · 来源 ' + (data2.cookie_source || '未知'), 'ok');
+    renderCookieExport(box, data2, text);
   });
+
+  // 进入页面自动提示授权（只对「还没表过态」的权限，一次会话最多提醒一次）
+  const pending = permissions.filter((item) => item.requires_consent || item.mode === 'ask');
+  if (pending.length && !permissionPrompted.has(pluginId)) {
+    permissionPrompted.add(pluginId);
+    openPermissionPrompt(pluginId, data.name || pluginId, pending, () => renderTab(root));
+  }
 }
 
 // 导出 Cookie 的结果面板：只读文本 + 复制 + 保存为 .txt
@@ -4487,8 +4917,8 @@ function renderCookieExport(box, data, text) {
     }
     toast(copied ? '已复制到剪贴板' : '复制失败，请手动选中后 Ctrl+C', copied ? 'ok' : 'warn');
   });
-  box.querySelector('#ps-export-save').addEventListener('click', () => {
-    downloadBytes(new TextEncoder().encode(text + '\n'), filename);
+  box.querySelector('#ps-export-save').addEventListener('click', async () => {
+    await downloadBytes(new TextEncoder().encode(text + '\n'), filename);
     toast('已保存 ' + filename, 'ok');
   });
   box.querySelector('#ps-export-hide').addEventListener('click', () => {

@@ -46,6 +46,22 @@ const Entry kEntries[] = {
     {ErrorCode::PlaylistNotFound, "playlist not found", "歌单不存在", false},
     {ErrorCode::AlbumNotFound, "album not found", "专辑不存在", false},
     {ErrorCode::MvNotFound, "mv not found", "MV 不存在", false},
+    {ErrorCode::InvalidPackage, "invalid package", "插件包损坏或不是合法 ZIP", false},
+    {ErrorCode::InvalidManifest, "invalid manifest", "plugindefine.json 缺失/非法/字段不完整", false},
+    {ErrorCode::UnsafePackage, "unsafe package", "插件包结构不安全（路径穿越/超大/链接）", false},
+    {ErrorCode::SignatureMismatch, "signature mismatch", "密钥校验或解密失败", false},
+    {ErrorCode::PackageConflict, "package conflict", "包名重复、同版本重装或版本降级", false},
+    {ErrorCode::Incompatible, "incompatible", "api_version / min_host_version 不兼容", false},
+    {ErrorCode::MissingDependency, "missing dependency", "依赖或运行时缺失", false},
+    {ErrorCode::PluginBusy, "plugin busy", "插件运行中，无法覆盖或卸载", false},
+    {ErrorCode::PluginNotFound, "plugin not found", "插件不存在", false},
+    {ErrorCode::InstallFailed, "install failed", "解包/安装/回滚失败", false},
+    {ErrorCode::PluginProtocolError, "plugin protocol error", "插件响应不符合 pluginapi 协议", false},
+    {ErrorCode::Unauthorized, "unauthorized", "pluginapi 鉴权失败或未注册", false},
+    {ErrorCode::SessionExpired, "session expired", "会话失效", false},
+    {ErrorCode::PermissionDenied, "permission denied", "未声明权限或用户拒绝", false},
+    {ErrorCode::UnsupportedInMode, "unsupported in mode", "当前运行模式不支持该操作", false},
+    {ErrorCode::NotReady, "not ready", "插件进程未就绪", false},
 };
 
 const Entry* lookup(ErrorCode code) {

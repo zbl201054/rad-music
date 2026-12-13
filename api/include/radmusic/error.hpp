@@ -41,6 +41,24 @@ enum class ErrorCode : int {
     PlaylistNotFound = 1030,       // 歌单不存在（v0.10）
     AlbumNotFound = 1031,          // 专辑不存在（v0.10）
     MvNotFound = 1032,             // MV 不存在（v0.10）
+
+    // 插件框架 / .rdp 导入（pluginapi.md 附录 B「本版新增」）
+    InvalidPackage = 1040,         // 包损坏或不是合法 ZIP
+    InvalidManifest = 1041,        // plugindefine.json 缺失/非法/字段不完整
+    UnsafePackage = 1042,          // 包结构不安全（路径穿越/超大/符号链接/明文条目越界）
+    SignatureMismatch = 1043,      // 密码校验（secsha）失败、解密失败、未签名被策略拒绝
+    PackageConflict = 1044,        // pakagename 重复、同版本重装或版本降级
+    Incompatible = 1045,           // api_version / min_host_version 不兼容
+    MissingDependency = 1046,      // 依赖或运行时缺失（Python/Java/依赖库）
+    PluginBusy = 1047,             // 插件运行中，无法覆盖/卸载
+    PluginNotFound = 1048,         // 插件不存在（卸载/查询）
+    InstallFailed = 1049,          // 解包/安装/回滚失败
+    PluginProtocolError = 1050,    // 插件响应不符合 pluginapi 协议
+    Unauthorized = 1051,           // pluginapi 鉴权失败/未注册
+    SessionExpired = 1052,         // 会话失效（插件重启或旧会话被替换）
+    PermissionDenied = 1053,       // 未声明权限或用户拒绝
+    UnsupportedInMode = 1054,      // 当前运行模式不支持（如服务器模式无文件选择器）
+    NotReady = 1055,               // 插件进程未就绪
 };
 
 // base.json / API 中的历史错误字符串（如 "platform error"）

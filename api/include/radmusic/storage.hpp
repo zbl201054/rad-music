@@ -73,6 +73,11 @@ struct LibraryPaths {
     std::filesystem::path usec_file() const { return root / "usec.json"; }
     std::filesystem::path presets() const { return root / "presets"; }
     std::filesystem::path plugins() const { return root / "plugins"; }
+    // 插件可写数据目录（pluginapi.md 3.3）：日志 / 缓存 / 数据库，升级与卸载默认保留
+    std::filesystem::path plugin_data() const { return root / "plugin-data"; }
+    std::filesystem::path plugin_data_dir(std::string_view pakagename) const {
+        return plugin_data() / std::string(pakagename);
+    }
 
     // 歌单 / 专辑 / MV / 日志（v0.10 新增；全部是新增目录，旧曲库缺省也合法）
     std::filesystem::path library() const { return root / "library"; }
