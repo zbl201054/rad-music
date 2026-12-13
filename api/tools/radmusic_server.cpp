@@ -1031,6 +1031,13 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // 旧曲库的 base.json 在 cache/meta 下：搬进 library/meta，之后清缓存不会再删掉曲库条目
+    const Status migrated = paths.migrate_legacy_meta();
+    if (!migrated.ok()) {
+        // 迁移失败不致命：旧路径仍可读，下次启动再试
+        std::fprintf(stderr, "曲库元数据迁移失败（继续启动）: %s\n", migrated.message.c_str());
+    }
+
     // 设置页持久化（<root>/settings.json）：主题 / 音质偏好 / 视频源 / 插件启用状态
     SettingsStore settings_store(paths);
     settings_store.load();

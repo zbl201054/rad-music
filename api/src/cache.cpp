@@ -9,6 +9,7 @@
 
 #include "radmusic/groupkey.hpp"
 #include "radmusic/json.hpp"
+#include "radmusic/log.hpp"
 #include "radmusic/quality.hpp"
 
 namespace radmusic {
@@ -128,42 +129,6 @@ std::uintmax_t dir_bytes(const std::filesystem::path& dir) {
     return total;
 }
 
-// 这个 sha 在曲库里是否还有实体音频（tracks/<sha>/audio.*）。
-//
-// cache/meta 名义上是「缓存」，但它同时是曲库唯一的元数据来源：tracks/ 里只有音频、
-// sec.json 与歌词，没有歌名 / 歌手 / 专辑。清掉下载来的在线条目的 meta 可以重建，
-// 清掉本地曲目的 meta 就等于把这首歌从曲库里抹掉（文件还在，但再也列不出来）。
-bool track_audio_exists(const LibraryPaths& paths, const std::string& sha) {
-    if (sha.empty()) return false;
-    const std::filesystem::path dir = paths.track_dir(sha);
-    std::error_code ec;
-    if (!std::filesystem::is_directory(dir, ec) || ec) return false;
-    const std::filesystem::directory_iterator end;
-    for (std::filesystem::directory_iterator it(dir, ec); !ec && it != end; it.increment(ec)) {
-        std::error_code fec;
-        if (!it->is_regular_file(fec) || fec) continue;
-        const std::string name = path_to_utf8(it->path().filename());
-        if (name.rfind("audio.", 0) == 0) return true;
-    }
-    return false;
-}
-
-// 曲库里是否还有任何实体音频：meta 被外部清空时用来判断「索引是不是真的该清」。
-bool library_has_audio(const LibraryPaths& paths) {
-    const std::filesystem::path tracks = paths.tracks();
-    std::error_code ec;
-    if (!std::filesystem::is_directory(tracks, ec) || ec) return false;
-    const std::filesystem::directory_iterator end;
-    for (std::filesystem::directory_iterator it(tracks, ec); !ec && it != end; it.increment(ec)) {
-        std::error_code dec;
-        if (!it->is_directory(dec) || dec) continue;
-        const std::string name = path_to_utf8(it->path().filename());
-        if (!name.empty() && name[0] == '.') continue;   // .staging
-        if (track_audio_exists(paths, name)) return true;
-    }
-    return false;
-}
-
 }  // namespace
 
 // ---------------------------------------------------------------- CacheConfig
@@ -254,7 +219,9 @@ CacheStats CacheManager::stats() const {
             ++layer.entries;
             if (!ec) layer.bytes += size;
         }
-        out.usage_bytes += layer.bytes;
+        // meta 层的条目数照常统计（设置页要显示曲库元数据有多大、有没有损坏），
+        // 但它不是缓存：不计入「缓存总占用」，否则用户看到的总量里混着曲库本身的数据。
+        if (std::string_view(name) != "meta") out.usage_bytes += layer.bytes;
         out.layers.push_back(layer);
     }
     out.limit_bytes = config_.limit_meta + config_.limit_audio + config_.limit_lyric + config_.limit_cover;
@@ -271,50 +238,16 @@ Result<size_t> CacheManager::clear(std::string_view type, size_t* skipped) {
 
     size_t removed = 0;
     size_t skipped_count = 0;
-    bool meta_cleared = false;
 
     for (const auto& layer : layers) {
         if (layer == "meta") {
-            meta_cleared = true;
-            const auto root = paths_.meta();
-            std::error_code ec;
-            if (!std::filesystem::exists(root, ec)) continue;
-            const std::filesystem::directory_iterator end;
-            // 显式 increment(ec)：任何一步失败都以 error_code 表达，绝不抛出
-            for (std::filesystem::directory_iterator song_it(root, ec); song_it != end;
-                 song_it.increment(ec)) {
-                if (ec) break;
-                std::error_code sec;
-                if (!song_it->is_directory(sec) || sec) continue;
-                const std::string song_name = path_to_utf8(song_it->path().filename());
-                if (!song_name.empty() && song_name[0] == '.') continue;   // .staging 等
-                std::error_code inner_ec;
-                for (std::filesystem::directory_iterator quality_it(song_it->path(), inner_ec);
-                     quality_it != end; quality_it.increment(inner_ec)) {
-                    if (inner_ec) break;
-                    std::error_code qec;
-                    if (!quality_it->is_directory(qec) || qec) continue;
-                    const std::string quality_name = path_to_utf8(quality_it->path().filename());
-                    if (!quality_name.empty() && quality_name[0] == '.') continue;
-
-                    const MetaPath path = meta_.path_for_song_quality(song_name, quality_name);
-                    bool in_use = key_in_use(song_name) || key_in_use(quality_name) ||
-                                  key_in_use(song_name + "/" + quality_name);
-                    const auto existing = meta_.read(path);
-                    if (!in_use && existing.ok()) in_use = key_in_use(existing.value().sha);
-                    if (in_use || (existing.ok() && track_audio_exists(paths_, existing.value().sha))) {
-                        // 1.9 规则 2 / 2.11 规则 4：in_use 的条目跳过并计入 skipped。
-                        // 另外：tracks/ 里还有音频的条目是曲库的唯一元数据来源，清掉它会让
-                        // 这首歌从曲库消失（音频却还在磁盘上），因此同样视为不可清理。
-                        ++skipped_count;
-                        continue;
-                    }
-                    std::error_code rec;
-                    std::filesystem::remove_all(quality_it->path(), rec);
-                    if (!rec) ++removed;
-                }
-            }
-            prune_empty_dirs(root);
+            // 曲库元数据不是缓存：base.json 是每个曲库条目的唯一来源 —— 本地曲目还能靠
+            // tracks/ 里的音频重建，在线曲目连音频都在 CDN 上，meta 一删这首歌就永久消失
+            // （历史 bug：点「清理全部缓存」会把在线曲目从曲库整条抹掉）。
+            // 统计层仍然保留（容量面板还在显示它的大小），但清理一律跳过；
+            // 真要删请走「数据管理 → 曲目与元数据」的显式清除。
+            ++skipped_count;
+            RM_LOG_WARN("cache", "已忽略对 meta 的清理请求：曲库元数据请用「数据管理」里的清除");
             continue;
         }
 
@@ -331,25 +264,6 @@ Result<size_t> CacheManager::clear(std::string_view type, size_t* skipped) {
             if (!rec) ++removed;
         }
         prune_empty_dirs(dir);
-    }
-
-    if (meta_cleared) {
-        // meta 层是缓存，重建来源是库索引（1.9 规则 8 / 2.11 规则 2/3）。
-        // 注意：只有在 meta 里确实还有条目时才重建。曲库有音频但 meta 被外部清空时，
-        // 绝不能反过来把 index.json 清掉 —— 那会让「文件都还在、曲库却空了」。
-        Status refreshed;
-        if (meta_.count() > 0) {
-            refreshed = index_.rebuild_from_disk(meta_);
-        } else if (!library_has_audio(paths_)) {
-            index_.clear();
-            refreshed = index_.save();
-        } else {
-            refreshed = Status::success();
-        }
-        if (!refreshed.ok()) {
-            if (skipped) *skipped = skipped_count;
-            return Result<size_t>(refreshed);
-        }
     }
 
     if (skipped) *skipped = skipped_count;

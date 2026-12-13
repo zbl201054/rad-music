@@ -11,8 +11,8 @@ package com.radmusic.app;
  * 装上更旧的包。注入规则见 android/build_apk.sh 的 version_code()。
  */
 final class BuildConfigVersion {
-    static final String NAME = "0.18.0-canary-android";
-    static final int CODE = 1800050;
+    static final String NAME = "0.20.0-android";
+    static final int CODE = 2000090;
 
     private BuildConfigVersion() {}
 }

@@ -198,6 +198,14 @@ public class MainActivity extends Activity {
 
         CookieManager.getInstance().setAcceptCookie(true);
 
+        // 后台播放的关键：默认策略在 WebView 不可见时把渲染进程降为 WAIVED（等同普通后台
+        // 进程，随时可被冻结 / 回收）。声音在 WebView 的 <audio> 与 WebAudio 图里，进程一被
+        // 降级，解码与音频线程就抢不到 CPU，缓冲欠载 —— 表现就是切到后台 / 锁屏后卡顿、
+        // 夹「呲呲」爆音。IMPORTANT + 不可见也不 waive，才会按前台优先级养着这个渲染进程。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            web.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false);
+        }
+
         web.setBackgroundColor(Color.parseColor("#0F0F12"));
         web.setOverScrollMode(View.OVER_SCROLL_NEVER);
 

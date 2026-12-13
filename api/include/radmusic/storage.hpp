@@ -99,7 +99,12 @@ struct LibraryPaths {
 
     // cache 层（1.9）
     std::filesystem::path cache() const { return root / "cache"; }
-    std::filesystem::path meta() const { return cache() / "meta"; }
+    // 曲库元数据（base.json）属于「数据」而不是「缓存」：放在 library/meta，清缓存永远不碰它。
+    // 早期版本把它放在 cache/meta，导致「清理全部缓存」会把在线曲目从曲库整条抹掉
+    // （本地曲目还有 tracks/ 下的音频可以重建，在线曲目只剩 base.json，一删就永久消失）。
+    // 旧位置在启动时一次性迁移过来，见 migrate_legacy_meta()。
+    std::filesystem::path meta() const { return library() / "meta"; }
+    std::filesystem::path legacy_meta() const { return cache() / "meta"; }
     std::filesystem::path meta_staging() const { return meta() / ".staging"; }
     std::filesystem::path meta_dir(const MetaPath& p) const {
         return meta() / p.song_key / p.quality_key;
@@ -113,6 +118,10 @@ struct LibraryPaths {
 
     // 幂等创建全部目录
     Status ensure_layout() const;
+
+    // 把旧版曲库（cache/meta）的元数据迁到 library/meta。
+    // 逐条搬：目标已存在同名条目就跳过（不覆盖新库），搬完清掉旧目录。幂等，可重复调用。
+    Status migrate_legacy_meta() const;
 };
 
 // ---------------- 库写锁（library.lock，防并发导入冲突） ----------------

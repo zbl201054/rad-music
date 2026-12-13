@@ -2433,7 +2433,7 @@ async function renderCache(host) {
       '<button class="btn" id="cache-clear-all">' + icon('trash', 16) + '清理全部缓存</button>' +
       '<button class="btn ghost" id="cache-refresh">' + icon('refresh', 16) + '刷新</button></div>') +
     card('清理单层缓存', '',
-      '<div class="row wrap" style="gap:8px">' + ['meta', 'audio', 'lyric', 'cover', 'tmp'].map((name) =>
+      '<div class="row wrap" style="gap:8px">' + ['audio', 'stream', 'lyric', 'cover', 'tmp'].map((name) =>
         '<button class="chip-btn" data-cache-clear="' + name + '">清理 ' + name + '</button>').join('') + '</div>') +
     card('缓存配置', '容量以 MB 为单位（0 表示不限制）。',
       '<div class="field-grid">' +
@@ -2460,7 +2460,9 @@ async function renderCache(host) {
     } else toast(errText(response), 'error');
   };
   $('#cache-clear-all', host).addEventListener('click', async () => {
-    if (!(await confirmDialog({title: '清理全部缓存', message: '会删除可重建的缓存（音频缓存、歌词、封面、临时文件）与在线条目的元数据；曲库里的本地曲目元数据会保留，否则曲库会变空。', okLabel: '清理', danger: true}))) return;
+    // 曲库元数据（base.json）已经从 cache/meta 搬到 library/meta：清缓存不再碰它，
+    // 在线曲目也就不会因为清一次缓存从曲库里永久消失。
+    if (!(await confirmDialog({title: '清理全部缓存', message: '会删除音频 / 流 / 歌词 / 封面缓存，曲库条目与元数据不受影响。', okLabel: '清理', danger: true}))) return;
     clear('all');
   });
   $$('[data-cache-clear]', host).forEach((button) =>
@@ -4562,9 +4564,15 @@ async function renderPluginDetail(host, pluginId, root) {
     '</div>'
   ) : '';
 
+  // 扫码块的文案与 Cookie 字段按音源区分：网易云是 MUSIC_U，哔哩哔哩是 SESSDATA。
+  // 之前这里一律写死 b 站，网易云插件一开就显示「复制 SESSDATA」，照着做必然登录失败。
+  const isNetease = platform === 'netease';
+  const qrAppName = isNetease ? '网易云音乐' : '哔哩哔哩';
+  const cookieField = isNetease ? 'MUSIC_U' : 'SESSDATA';
   const cookieHint = canQrLogin
-    ? '扫码不方便时，也可以在电脑浏览器登录 b 站，F12 → Application / 应用 → Cookies，复制 <b>SESSDATA</b>（或整段 Cookie）粘贴到下面。'
-    : '粘贴该音源的登录 Cookie 后点「验证并登录」：浏览器打开对应网站并登录，F12 → Application / 应用 → Cookies，复制 <b>SESSDATA</b>（或整段 Cookie）粘贴到下面。';
+    ? '扫码不方便时，也可以在电脑浏览器登录 ' + (isNetease ? 'music.163.com' : 'b 站') +
+      '，F12 → Application / 应用 → Cookies，复制 <b>' + cookieField + '</b>（或整段 Cookie）粘贴到下面。'
+    : '粘贴该音源的登录 Cookie 后点「验证并登录」：浏览器打开对应网站并登录，F12 → Application / 应用 → Cookies，复制 <b>' + cookieField + '</b>（或整段 Cookie）粘贴到下面。';
 
   const loginStateBlock = canLogin ? (
     '<div class="field"><div class="field-info"><strong>账号</strong><span id="ps-who">' + esc(accountName || (login.logged_in ? '已登录' : '未登录')) +
@@ -4575,7 +4583,8 @@ async function renderPluginDetail(host, pluginId, root) {
       (login.cookie_present ? esc(login.cookie_masked || '已配置') : '未配置') + '</span></div></div>' +
     qrBlock +
     '<p class="hint" style="margin:12px 0 6px">' + cookieHint + '</p>' +
-    '<textarea id="ps-cookie" class="ps-cookie" placeholder="SESSDATA=xxxx%2Cxxxx%2Cxxxx%2C*xxxx"></textarea>' +
+    '<textarea id="ps-cookie" class="ps-cookie" placeholder="' +
+      esc(cookieField) + '=xxxxx（也可粘贴整段 Cookie）"></textarea>' +
     '<div class="row" style="gap:8px;margin-top:10px;flex-wrap:wrap">' +
       '<button type="button" class="btn primary" id="ps-login">验证并登录</button>' +
       '<button type="button" class="btn ghost" id="ps-export">导出 Cookie</button>' +

@@ -83,7 +83,7 @@ json::Value purge_body(const json::Value& targets, const std::string& confirm) {
 TEST_CASE(test_api_data_overview) {
     DataFixture f("overview");
     write_file(f.paths->track_dir("sha-a") / "audio.flac", "audio-bytes");
-    write_file(f.paths->cache() / "meta" / "song" / "quality" / "base.json", "{\"a\":1}");
+    write_file(f.paths->meta() / "song" / "quality" / "base.json", "{\"a\":1}");
     write_file(f.paths->covers() / "c1.jpg", "cover");
     write_file(f.paths->logs() / "radmusic.log", "log line");
 
@@ -131,7 +131,7 @@ TEST_CASE(test_api_data_purge_requires_confirm) {
 TEST_CASE(test_api_data_purge_all) {
     DataFixture f("purge_all");
     write_file(f.paths->track_dir("sha-c") / "audio.flac", "audio-bytes");
-    write_file(f.paths->cache() / "meta" / "song" / "quality" / "base.json", "{\"a\":1}");
+    write_file(f.paths->meta() / "song" / "quality" / "base.json", "{\"a\":1}");
     write_file(f.paths->covers() / "c1.jpg", "cover");
     write_file(f.paths->logs() / "radmusic.log", "log line");
     write_file(f.paths->playlist_file("pl_1"), "{}");

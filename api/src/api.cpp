@@ -897,6 +897,7 @@ ApiResponse ApiDispatcher::h_library(const ApiRequest& request) {
     if (action == "merge") return library_merge(request);
     if (action == "unmerge") return library_unmerge(request);
     if (action == "merges") return library_merges(request);
+    if (action == "covers") return library_covers(request);
     const std::string filter = request.query_value("platform", request.body.get_string("platform"));
     json::Value tracks = json::Value::array();
     for (const auto& entry : meta_.list_all_with_paths()) {
@@ -1422,6 +1423,116 @@ ApiResponse ApiDispatcher::library_merges(const ApiRequest& request) {
     json::Value data = json::Value::object();
     data.set("groups", groups);
     data.set("total", static_cast<long long>(groups.as_array().size()));
+    return ApiResponse::success(data);
+}
+
+namespace {
+
+// 只去首尾空白：pic 字段里偶尔带着换行（手改过 base.json），直接拿去拼路径会失效
+std::string trim_space(std::string_view text) {
+    size_t begin = 0;
+    size_t end = text.size();
+    auto is_space = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    while (begin < end && is_space(text[begin])) ++begin;
+    while (end > begin && is_space(text[end - 1])) --end;
+    return std::string(text.substr(begin, end - begin));
+}
+
+}  // namespace
+
+// 播放计数 / 封面补齐
+//
+// 封面补齐的动机：曲库里绝大多数条目的 pic 是音源 CDN 的远程地址（网易 p*.126.net、
+// B 站 i*.hdslb.com），列表里每一行都要现拉一次 CDN，弱网 / 带 Referer 校验的源就直接
+// 掉成默认占位图；本地导入的曲目则常常压根没有内嵌封面。这里把它们统一落成
+// covers/<hash>.<ext>（走同源 /music/cover/ 路由，不依赖 CDN 也不怕 Referer），
+// 并回写 base.json —— 之后封面是曲库自己的一份文件，清缓存、换网络都不影响。
+//
+// 按批处理（默认 6 条、上限 20）：补封面要联网搜索 / 下载，一次做太多会把
+// 单线程服务端堵住，前端进曲库页时静默分几轮调完即可。
+ApiResponse ApiDispatcher::library_covers(const ApiRequest& request) {
+    if (!identifier_) return ApiResponse::failure(ErrorCode::RequestFailed, "识别模块未装配");
+    if (request.method != "POST") {
+        return ApiResponse::failure(ErrorCode::InvalidMetadata, "请使用 POST /music/library/covers");
+    }
+    const long long limit = std::max<long long>(1, std::min<long long>(20,
+                                request.body.get_int("limit", 6)));
+
+    // 先收集「需要补」的条目：pic 为空 / pic 是远程地址 / pic 指向的 covers/ 文件已不存在
+    struct Target {
+        MetaPath path;
+        BaseInfo base;
+        bool remote = false;
+    };
+    std::vector<Target> targets;
+    for (const auto& entry : meta_.list_all_with_paths()) {
+        const BaseInfo& base = entry.second;
+        const std::string pic = trim_space(base.pic);
+        bool need = false;
+        bool remote = false;
+        if (pic.empty()) {
+            need = true;
+        } else if (pic.rfind("http://", 0) == 0 || pic.rfind("https://", 0) == 0) {
+            // 远程图：落盘成本很低（一次下载），优先做
+            need = true;
+            remote = true;
+        } else {
+            std::error_code ec;
+            const auto file = paths_.root / pic;
+            if (!std::filesystem::is_regular_file(file, ec) || ec) need = true;
+        }
+        if (!need) continue;
+        targets.push_back(Target{entry.first, base, remote});
+    }
+
+    const size_t total_need = targets.size();
+    json::Value items = json::Value::array();
+    size_t updated = 0;
+    size_t processed = 0;
+    bool index_dirty = false;
+
+    for (auto& target : targets) {
+        if (processed >= static_cast<size_t>(limit)) break;
+        ++processed;
+        BaseInfo base = target.base;
+        std::string saved;
+        if (target.remote) {
+            saved = identifier_->cache_cover_from_url(trim_space(base.pic));
+        }
+        if (saved.empty()) {
+            // 没有可用远程图（或下载失败）：按「歌名 + 歌手」去启用源里找一张
+            saved = identifier_->find_cover_for(base.name, base.author, base.duration_seconds);
+        }
+        if (saved.empty()) continue;
+
+        base.pic = saved;
+        auto put = meta_.put(base, ConflictPolicy::Overwrite);
+        if (!put.ok()) {
+            RM_LOG_WARN("library", "封面回写失败: " + base.name + " (" + put.status().message + ")");
+            continue;
+        }
+        index_.upsert(put.value().base, put.value().path);
+        index_dirty = true;
+        ++updated;
+
+        json::Value item = json::Value::object();
+        item.set("sha", put.value().base.sha);
+        item.set("song_key", put.value().path.song_key);
+        item.set("quality_key", put.value().path.quality_key);
+        item.set("pic", saved);
+        items.push_back(item);
+    }
+
+    if (index_dirty) {
+        const Status saved = index_.save();
+        if (!saved.ok()) RM_LOG_WARN("library", "索引保存失败: " + saved.message);
+    }
+
+    json::Value data = json::Value::object();
+    data.set("processed", static_cast<long long>(processed));
+    data.set("updated", static_cast<long long>(updated));
+    data.set("remaining", static_cast<long long>(total_need - std::min(total_need, static_cast<size_t>(limit))));
+    data.set("items", items);
     return ApiResponse::success(data);
 }
 
@@ -3186,14 +3297,17 @@ struct PurgeReport {
 std::vector<DataGroupSpec> data_group_specs(const LibraryPaths& paths) {
     std::vector<DataGroupSpec> groups;
     groups.push_back({"tracks", "曲目与元数据",
-                      "曲库音频及其 base.json 元数据（tracks/、cache/meta）",
+                      "曲库音频及其 base.json 元数据（tracks/、library/meta）",
                       {paths.tracks(), paths.meta()}});
     groups.push_back({"cache", "缓存文件",
                       "音频 / 流 / 歌词 / 封面缓存与下载任务（cache/ 其余部分）",
                       {paths.audio_cache(), paths.stream_cache(), paths.lyric_cache(), paths.cover_cache(),
                        paths.tmp(), paths.cache() / "cache.json", paths.cache() / "downloads.json"}});
     groups.push_back({"covers", "封面", "曲库封面图片（covers/）", {paths.covers()}});
-    groups.push_back({"library", "歌单与专辑", "自建歌单、专辑（library/）", {paths.library()}});
+    // 注意：不能用 paths.library() 整目录删 —— 元数据搬进来之后（library/meta），
+    // 清「歌单与专辑」会连所有曲目的 base.json 一起带走。这里只列歌单 / 专辑 / 合并记录。
+    groups.push_back({"library", "歌单与专辑", "自建歌单、专辑与合并记录（library/playlists、library/albums、merge.json）",
+                      {paths.playlists(), paths.albums(), paths.library() / "merge.json"}});
     groups.push_back({"mv", "MV", "已下载的 MV 视频（mv/）", {paths.mv()}});
     groups.push_back({"index", "索引与统计", "曲库索引、播放次数（index/、usec.json）",
                       {paths.index_dir(), paths.usec_file()}});

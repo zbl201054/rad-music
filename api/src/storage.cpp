@@ -21,6 +21,7 @@
 #endif
 
 #include "radmusic/groupkey.hpp"
+#include "radmusic/log.hpp"
 #include "radmusic/merge.hpp"
 #include "radmusic/quality.hpp"
 
@@ -145,6 +146,75 @@ Status LibraryPaths::ensure_layout() const {
         if (ec) {
             return Status(ErrorCode::RequestFailed, "无法创建目录: " + path_to_utf8(d) + " (" + ec.message() + ")");
         }
+    }
+    return Status::success();
+}
+
+// 旧版把 base.json 放在 cache/meta：这里一次性搬到 library/meta。
+//
+// 为什么要迁：curd「清理全部缓存」会把 cache/ 下各层连同 meta 一起删掉，而在线条目只有
+// base.json 这一份来源（音频在 CDN 上），删了就永久拿不回来。搬进 library/ 之后，
+// 清缓存 / 缓存容量淘汰都碰不到它，只有「清除曲目与元数据」这种显式操作才会删。
+Status LibraryPaths::migrate_legacy_meta() const {
+    std::error_code ec;
+    const auto legacy = legacy_meta();
+    if (!std::filesystem::exists(legacy, ec) || !std::filesystem::is_directory(legacy, ec)) {
+        return Status::success();
+    }
+    const auto target = meta();
+    std::filesystem::create_directories(target, ec);
+    if (ec) return Status(ErrorCode::RequestFailed, "无法创建元数据目录: " + path_to_utf8(target));
+
+    size_t moved = 0;
+    size_t skipped = 0;
+    for (const auto& song_dir : std::filesystem::directory_iterator(
+             legacy, std::filesystem::directory_options::skip_permission_denied, ec)) {
+        if (ec) break;
+        std::error_code sec;
+        if (!song_dir.is_directory(sec) || sec) continue;
+        const std::string song_name = path_to_utf8(song_dir.path().filename());
+        if (!song_name.empty() && song_name[0] == '.') continue;   // .staging 之类
+        for (const auto& quality_dir : std::filesystem::directory_iterator(
+                 song_dir.path(), std::filesystem::directory_options::skip_permission_denied, sec)) {
+            if (sec) break;
+            std::error_code qec;
+            if (!quality_dir.is_directory(qec) || qec) continue;
+            const auto source = quality_dir.path() / "base.json";
+            std::error_code fec;
+            if (!std::filesystem::is_regular_file(source, fec) || fec) continue;
+
+            const auto destination = target / song_name / quality_dir.path().filename() / "base.json";
+            std::error_code dex;
+            if (std::filesystem::exists(destination, dex)) {   // 新库已有这条：以新库为准
+                ++skipped;
+                continue;
+            }
+            std::filesystem::create_directories(destination.parent_path(), dex);
+            std::filesystem::rename(source, destination, dex);
+            if (dex) {
+                // 跨盘 / 被占用：退化成拷贝（拷贝成功后由下面的清理删除旧目录）
+                std::error_code cec;
+                std::filesystem::copy_file(source, destination,
+                                           std::filesystem::copy_options::overwrite_existing, cec);
+                if (cec) { ++skipped; continue; }
+            }
+            ++moved;
+        }
+    }
+
+    // 旧目录里已经搬空才删；还剩文件（占用/失败）就留着，下次启动再试
+    std::error_code count_ec;
+    bool leftovers = false;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(
+             legacy, std::filesystem::directory_options::skip_permission_denied, count_ec)) {
+        if (count_ec) { leftovers = true; break; }
+        if (entry.is_regular_file(count_ec) && !count_ec) { leftovers = true; break; }
+    }
+    if (!leftovers) std::filesystem::remove_all(legacy, count_ec);
+
+    if (moved > 0 || skipped > 0) {
+        RM_LOG_INFO("storage", "曲库元数据迁移完成：搬迁 " + std::to_string(moved) +
+                                   " 条、保留 " + std::to_string(skipped) + " 条（cache/meta → library/meta）");
     }
     return Status::success();
 }
