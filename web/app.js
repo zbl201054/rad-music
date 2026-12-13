@@ -122,6 +122,56 @@ export const player = {
 
 // 给音频元素挂上播放器需要的全部监听。正式播放元素与「无缝播放」预取的元素都要挂，
 // 否则接力上来的那一首不会有 timeupdate → 进度条和歌词不会走。
+// ---------------------------------------------------------------- 后台音频诊断
+// 后台爆音 / 卡顿的排查开关：只在「真的发生事」时打一行 console（安卓 logcat 里 tag 是
+// chromium，过滤 `adb logcat -s chromium` 即可）。信息足够判定到底是缓冲饿死（buf→0）
+// 还是出音链路本身在抖（buf 很足、仍报 waiting/stalled 或 context 被挂起）。
+function audioBufferAhead(audio) {
+  try {
+    const ranges = audio.buffered;
+    if (!ranges || !ranges.length) return 0;
+    const t = audio.currentTime;
+    for (let i = 0; i < ranges.length; i++) {
+      if (ranges.start(i) <= t && t <= ranges.end(i)) return ranges.end(i) - t;
+    }
+    return 0;
+  } catch (error) {
+    return 0;
+  }
+}
+
+function audioDiag(line) {
+  try { console.log('[RadMusicAudio] ' + line); } catch (error) { /* 没有 console 就算了 */ }
+}
+
+function audioDiagSnapshot(tag) {
+  const audio = player.audio;
+  if (!audio) return;
+  audioDiag(tag + ' t=' + (Number(audio.currentTime) || 0).toFixed(1) +
+    ' buf=' + audioBufferAhead(audio).toFixed(1) +
+    ' paused=' + (audio.paused ? 1 : 0) +
+    ' rs=' + (Number(audio.readyState) || 0) +
+    ' hidden=' + (isPageHidden() ? 1 : 0) +
+    ' eq=' + (eqEngine.preamp ? 1 : 0) +
+    ' ctx=' + (eqEngine.ctx ? eqEngine.ctx.state : 'none'));
+}
+
+let audioDiagTimer = null;
+function startAudioDiag() {
+  if (audioDiagTimer) return;
+  // 只在后台跑，10 秒一行：前台刷屏没意义，后台才是出事的地方
+  audioDiagTimer = setInterval(() => {
+    const audio = player.audio;
+    if (!audio || audio.paused) return;
+    audioDiagSnapshot('alive');
+  }, 10000);
+}
+function stopAudioDiag() {
+  if (!audioDiagTimer) return;
+  clearInterval(audioDiagTimer);
+  audioDiagTimer = null;
+}
+
 function bindAudioListeners(audio) {
   // 无缝播放会同时存在两个元素（正在播放的 + 预取下一首的）。旧元素被暂停时不能改动全局
   // 播放状态，所以 play / pause 一律先确认事件来自「当前元素」。
@@ -145,6 +195,13 @@ function bindAudioListeners(audio) {
   });
   audio.addEventListener('ended', onAudioEnded);
   audio.addEventListener('error', onAudioError);
+  // 缓冲饿死 / 出音链路打嗝时立刻留痕（见 audioDiag 的说明）
+  ['waiting', 'stalled', 'suspend'].forEach((name) => {
+    audio.addEventListener(name, (event) => {
+      if (!isCurrent(event)) return;
+      audioDiagSnapshot(name);
+    });
+  });
 }
 
 function audioEl() {
@@ -328,6 +385,11 @@ function eqBuildGraph() {
 }
 
 function ensureEqEngine() {
+  // EQ 没启用、图也没建过时，绝不接管 <audio>。
+  // createMediaElementSource 一旦接管，声音必须绕一圈 AudioContext 才出声；页面切到后台
+  // 被节流 / context 被系统挂起时，这一圈就是「卡顿 + 呲呲爆音」的来源。原生出声最稳，
+  // 也不用为「直通」白付一个 AudioContext 的 CPU。
+  if (!eqEngine.enabled && !eqEngine.preamp) return false;
   // ready 只代表「图建好了」；换了播放元素后要重新接线（gapless 接力）
   const current = player.audio || audioEl();
   if (eqEngine.ready && eqEngine.sourceEl === current) { eqResume(); return true; }
@@ -3541,7 +3603,16 @@ function bindPlayerUi() {
 
   // 页面在后台时不更新封面 / 壁纸（见 isPageHidden 的说明），回到前台补一次
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) renderPlayer();
+    audioDiagSnapshot('visibility hidden=' + (document.hidden ? 1 : 0));
+    if (document.hidden) {
+      startAudioDiag();
+      return;
+    }
+    stopAudioDiag();
+    renderPlayer();
+    // 后台期间系统可能把 AudioContext 挂起（开过 EQ 的机器尤其明显），回来不 resume
+    // 就会一直是「进度照走、没有声音」，看起来像播放卡死。
+    if (eqEngine.preamp) eqResume();
   });
 
   // 封面兜底：直连失败 → 同源 /music/img 代理重试一次 → 再失败才交给行内 onerror 收尾。

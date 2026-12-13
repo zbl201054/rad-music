@@ -330,6 +330,45 @@ export async function renderLibrary(root) {
   root.innerHTML = spinnerRow('读取曲库…');
   await Promise.all([loadLibrary(), ensureSearchPlatforms().catch(() => {})]);
   renderLibraryBody(root);
+  backfillCovers(root);
+}
+
+// 封面补齐（后台静默，最多 3 轮、每轮 6 条）
+//
+// 曲库里多数条目的 pic 还是音源 CDN 的远程地址，本地导入的甚至没有 pic —— 列表每行都得
+// 现拉一次 CDN，弱网或带 Referer 校验的源直接掉成默认占位图。服务端能把它们落成
+// covers/ 本地文件并回写 base.json（同源 /music/cover/ 路由），这里分几轮叫它做，
+// 拿到结果就地替换 pic 再重画列表，用户不用手动刷新。
+let coverBackfillRunning = false;
+
+async function backfillCovers(root) {
+  if (coverBackfillRunning) return;
+  const needsCover = () => (state.library || []).filter((item) => {
+    const pic = String(item.pic || '');
+    return !pic || /^https?:/i.test(pic);
+  });
+  if (!needsCover().length) return;
+  coverBackfillRunning = true;
+  try {
+    for (let round = 0; round < 3; round++) {
+      if (!needsCover().length) break;
+      const result = await api('POST', '/music/library/covers', {limit: 6});
+      if (!result || result.code !== 0) break;
+      const items = (result.data && result.data.items) || [];
+      if (!items.length) break;
+      for (const entry of items) {
+        const target = (state.library || []).find((item) => item.sha && item.sha === entry.sha);
+        if (target) target.pic = entry.pic;
+      }
+      // 页面还在曲库上才重画（用户可能已经切走），否则只更新内存，下次进来自带封面
+      if (root && root.isConnected) renderLibraryBody(root);
+      if (!Number(result.data && result.data.remaining)) break;
+    }
+  } catch (error) {
+    // 补封面是锦上添花：失败就留着远程图，不影响曲库其他功能
+  } finally {
+    coverBackfillRunning = false;
+  }
 }
 
 function libraryFilter() {

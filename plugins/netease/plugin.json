@@ -4,7 +4,7 @@
   "type": "source",
   "platforms": ["netease"],
   "api_version": "1",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "version_range": ">=1.0.0",
   "entry": "main.py",
   "transport": "http",

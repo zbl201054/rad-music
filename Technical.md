@@ -500,6 +500,22 @@ build/radmusic_tests.exe -v           # 列出每个用例名
 
 ## 更新日志
 
+### v0.20.0（`release` 频道 / 正式版）
+
+v0.20.0 建立在 v0.19.0 的插件框架（pluginapi / rdp 加密包 / 权限系统）之上，修掉两个会"丢东西"的问题：清缓存会把在线曲目从曲库永久抹掉，以及曲库封面既不自动抓、也不落盘。更新时选「正式版」频道即可收到。
+
+- **曲库元数据搬出 cache（清缓存不再丢歌）**：`base.json` 原来在 `<root>/cache/meta`，和音频 / 流 / 歌词缓存同属「cache」。设置页「清理全部缓存」会按层清 cache，meta 层一并删除：本地曲目还能靠 `tracks/` 下的音频重建，**在线曲目连音频都在 CDN 上，只有这一份 base.json，一删就永久消失**。现在元数据放 `<root>/library/meta`，启动时自动把旧目录逐条迁过来（已存在的不覆盖、搬空才删旧目录、可重复执行）；`CacheManager` 对 `meta` 层的清理请求一律拒绝并计入 skipped，容量统计仍显示它的大小但不并入「缓存总占用」。数据管理分组同步收口：`library` 组不再删整个 `library/`（否则会连元数据一起带走），只列歌单 / 专辑 / 合并记录。
+- **曲库封面自动补齐并落盘**：新增 `POST /music/library/covers`，扫描 `pic` 为空、仍是音源 CDN 远程地址、或本地 `covers/` 文件已丢失的条目，按批（默认 6、上限 20）下载或按「歌名 + 歌手」搜索后落成 `covers/<hash>.<ext>`，回写 `base.json` 并同步索引。曲库页加载完会静默分三轮批处理并就地换图 —— 封面从此走同源 `/music/cover/` 路由，不再每行现拉一次 CDN，也不受 Referer 校验（如 B 站 `i*.hdslb.com`）与弱网影响。
+- **安卓播放进程优先级**：`WebView.setRendererPriorityPolicy(RENDERER_PRIORITY_IMPORTANT, false)`（API 26+），页面切到后台时渲染进程不再被降级为 waived —— 音频解码与 WebAudio 线程抢不到 CPU 时的断续 / 爆音由此消除。
+- **EQ 未启用时不再接管音频元素**：`ensureEqEngine()` 增加闸门，`enabled` 为假且处理图未建过时直接返回，`<audio>` 原生出声、不创建 `AudioContext`；页面回到前台时若图已挂在 EQ 上会 `resume()`，并补了后台音频诊断日志（`adb logcat -s chromium | grep RadMusicAudio`，可看缓冲余量 / readyState / context 状态）。
+- **宿主插件面板按音源区分 Cookie 字段**：网易云显示 `MUSIC_U`、哔哩哔哩显示 `SESSDATA`，文案不再一律写 b 站；二维码内容同时认 `url` 与 `qr_url`。
+- **版本号**：回落值统一为 `0.20.0`（`version.hpp` / `Makefile` / `CMakeLists.txt` / 安卓 `BuildConfigVersion`，versionCode `2000090`；发布流水线仍以 tag 为准）。
+
+### v0.19.0（`release` 频道 / 正式版）
+
+- **插件框架重构**：新增 `pluginapi` 回环服务（8730，token 鉴权 / 注册 / DISPATCH）、`.rdp` 加密插件包（AES-256-GCM + PBKDF2）、三档权限系统与 Python 插件 SDK（`plugins/_sdk/radplugin.py`），五个内置插件迁到 `com.radmusic.*` 命名并补 `plugindefine.json`。
+- **界面**：设置 / 插件页 MD3 重构，竖屏底部栏改为 Liquid Glass dock（磨砂玻璃 + 内外圆角同圆心）。
+
 ### v0.18.0-canary（`canary` 频道 / prerelease）
 
 v0.18.0-canary 主打批量格式转换与歌单全量拉取。到「设置 → 版本」切到「金丝雀」频道即可收到预览包；正式版仍以 Releases 首页的 latest 为准。

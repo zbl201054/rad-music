@@ -215,6 +215,9 @@ private:
     ApiResponse library_merge(const ApiRequest&);
     ApiResponse library_unmerge(const ApiRequest&);
     ApiResponse library_merges(const ApiRequest&);
+    // 封面补齐（POST /music/library/covers）：把曲库里缺封面 / 只有远程地址的条目
+    // 落成 covers/<hash>.<ext> 并回写 base.json，前端进曲库页时静默分批调用
+    ApiResponse library_covers(const ApiRequest&);
     ApiResponse h_eq(const ApiRequest&);
     ApiResponse h_dsp(const ApiRequest&);
     // v0.10：歌单 / 专辑 / MV / 日志

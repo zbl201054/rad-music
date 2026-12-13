@@ -124,8 +124,13 @@ TEST_CASE(test_cache_stats_counts_each_layer) {
     CHECK(meta_layer != nullptr);
     if (meta_layer != nullptr) CHECK_EQ(meta_layer->entries, size_t{2});   // 合法 + 损坏
 
+    // usage_bytes 只累计「可清理的缓存层」：meta 因为已经搬去 library/meta（曲库数据）
+    // 只参与统计展示，不算缓存占用。
     std::uintmax_t sum = 0;
-    for (const auto& layer : stats.layers) sum += layer.bytes;
+    for (const auto& layer : stats.layers) {
+        if (layer.name == "meta") continue;
+        sum += layer.bytes;
+    }
     CHECK_EQ(stats.usage_bytes, sum);
     CHECK_EQ(stats.broken_meta, size_t{1});
     CHECK_EQ(stats.pending_eviction, size_t{0});
@@ -193,7 +198,7 @@ TEST_CASE(test_cache_clear_audio_keeps_tracks_and_index) {
     CHECK(bad.status().code == ErrorCode::InvalidMetadata);
 }
 
-TEST_CASE(test_cache_clear_meta_keeps_library_backed_entries) {
+TEST_CASE(test_cache_clear_meta_is_refused_and_keeps_base_json) {
     const auto root = fresh_root("clear_meta");
     LibraryPaths paths(root);
     CHECK(paths.ensure_layout().ok());
@@ -224,26 +229,25 @@ TEST_CASE(test_cache_clear_meta_keeps_library_backed_entries) {
     CHECK(reloaded.load().ok());
     CHECK_EQ(reloaded.size(), size_t{2});
 
-    size_t skipped = 99;
+    // 曲库元数据不再算缓存：clear("meta") 一律拒绝，只计入 skipped。
+    // 历史 bug：这一层放在 cache/meta 时，「清理全部缓存」会把在线曲目从曲库整条抹掉。
+    size_t skipped = 0;
     const auto cleared = manager.clear("meta", &skipped);
     CHECK(cleared.ok());
-    // 有实体音频的曲目（first）必须保留：meta 是曲库唯一的元数据来源
-    if (cleared.ok()) CHECK_EQ(cleared.value(), size_t{1});
+    if (cleared.ok()) CHECK_EQ(cleared.value(), size_t{0});
     CHECK_EQ(skipped, size_t{1});
 
     CHECK(std::filesystem::exists(paths.meta_file(first_path)));
-    CHECK_FALSE(std::filesystem::exists(paths.meta_file(second_path)));
-    CHECK_EQ(index.size(), size_t{1});          // 索引按剩余条目重建，未被清空
+    CHECK(std::filesystem::exists(paths.meta_file(second_path)));
+    CHECK_EQ(index.size(), size_t{2});
     LibraryIndex after(paths);
     CHECK(after.load().ok());
-    CHECK_EQ(after.size(), size_t{1});
-
-    // 音频本体（tracks/）不受影响
+    CHECK_EQ(after.size(), size_t{2});
     CHECK(std::filesystem::exists(paths.track_dir(first.sha) / "audio.flac"));
     CHECK_EQ(manager.stats().broken_meta, size_t{0});
 }
 
-TEST_CASE(test_cache_clear_meta_skips_in_use_entry) {
+TEST_CASE(test_cache_clear_meta_never_removes_entries) {
     const auto root = fresh_root("clear_meta_in_use");
     LibraryPaths paths(root);
     CHECK(paths.ensure_layout().ok());
@@ -270,22 +274,22 @@ TEST_CASE(test_cache_clear_meta_skips_in_use_entry) {
     size_t skipped = 0;
     const auto cleared = manager.clear("meta", &skipped);
     CHECK(cleared.ok());
-    if (cleared.ok()) CHECK_EQ(cleared.value(), size_t{1});
+    if (cleared.ok()) CHECK_EQ(cleared.value(), size_t{0});
     CHECK_EQ(skipped, size_t{1});
 
-    CHECK(std::filesystem::exists(paths.meta_file(playing_path)));      // 被跳过，保留
-    CHECK_FALSE(std::filesystem::exists(paths.meta_file(idle_path)));
-    CHECK_EQ(index.size(), size_t{1});                                  // 由磁盘剩余条目重建
+    // 不管在不在用，meta 层都原样保留（元数据是曲库条目，不是可清缓存）
+    CHECK(std::filesystem::exists(paths.meta_file(playing_path)));
+    CHECK(std::filesystem::exists(paths.meta_file(idle_path)));
+    CHECK_EQ(index.size(), size_t{0});   // 没清过 meta，索引也不该被动过
 
-    // 释放后可清理
     manager.release_in_use(playing.sha);
     CHECK_EQ(manager.in_use().size(), size_t{0});
     size_t skipped_after = 0;
     const auto again = manager.clear("meta", &skipped_after);
     CHECK(again.ok());
-    if (again.ok()) CHECK_EQ(again.value(), size_t{1});
-    CHECK_EQ(skipped_after, size_t{0});
-    CHECK_EQ(index.size(), size_t{0});
+    if (again.ok()) CHECK_EQ(again.value(), size_t{0});
+    CHECK_EQ(skipped_after, size_t{1});
+    CHECK(std::filesystem::exists(paths.meta_file(idle_path)));
 }
 
 TEST_CASE(test_cache_touch_audio_updates_mtime_and_missing_is_1004) {
@@ -453,10 +457,11 @@ TEST_CASE(test_cache_clear_all_never_touches_library_files) {
     size_t skipped = 42;
     const auto cleared = manager.clear("all", &skipped);
     CHECK(cleared.ok());
-    // 5 个缓存层文件；曲库条目的 meta 因 tracks/ 有音频而保留
+    // 5 个缓存文件；meta 层现在被明确拒绝（skipped 计 1），base.json 必须还在
     if (cleared.ok()) CHECK_EQ(cleared.value(), size_t{5});
     CHECK_EQ(skipped, size_t{1});
-    CHECK(manager.stats().usage_bytes > 0);   // 剩下的是曲库条目的 base.json
+    CHECK_EQ(manager.stats().usage_bytes, std::uintmax_t{0});   // 缓存层归零，meta 不在其中
+    CHECK_EQ(meta.count(), size_t{1});   // 元数据仍完整，只是没被当成缓存删
 
     // 1.9 规则 3 / 2.11 规则 1：tracks/、预设、usec、库锁、index/ 一律保留
     CHECK(std::filesystem::exists(paths.track_dir(base.sha) / "audio.flac", ec));
@@ -466,7 +471,7 @@ TEST_CASE(test_cache_clear_all_never_touches_library_files) {
     CHECK(std::filesystem::exists(paths.index_file(), ec));
     CHECK(std::filesystem::exists(paths.library_lock(), ec));
 
-    // ""/"meta,audio" 等价写法
+    // "meta,audio" 等价写法：meta 仍被拒，只有 audio 真被清
     write_file(paths.audio_cache() / "cccc.flac", "01");
     write_file(paths.lyric_cache() / "cccc.json", "01");
     const auto partial = manager.clear("meta,audio");
