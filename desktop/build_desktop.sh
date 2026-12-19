@@ -65,18 +65,21 @@ if [[ -d "$ROOT/plugins" ]]; then
 fi
 cp "$ROOT/Readme.md" "$DIST/" 2>/dev/null || true
 
-# 去掉「低完整性（Low）」标签：某些受保护 / 沙箱化的目录（本机工作区 G:\Rad music 就是）
-# 会给里面新建的文件套上 Mandatory Label\Low，而低完整性镜像启动的进程会被降到 Low ——
-# 写不了自己的数据目录、也建不了 %TEMP% 里的临时目录，表现就是「双击没反应 / 静默 exit 1 /
-# 安装包报 Error 5 拒绝访问」。只在确实带 Low 时才改（CI 产物没有标签，这条不生效）。
+# 强制把产物抬到 Medium 完整性级别（无条件，失败就报错）：
+# 受保护的目录（本机 G:\Rad music 就是）会给新建文件套上 Mandatory Label\Low，
+# 低完整性启动的桌面壳写不了 %LOCALAPPDATA% —— 复制安装包失败（error=5）后只能从原位置跑，
+# 安装程序同样是 Low 就建不了 %TEMP%\is-XXXX.tmp，弹「错误 5：拒绝访问」。
+# 曾经只在检测到 Low 时才抬、且失败 || true 吞掉，结果一次失败就把 Low 交付了出去。
+# icacls 对本来就是 Medium 的文件是无害的 no-op，所以这里无条件执行；CI 上没有 icacls 则跳过。
 if command -v icacls >/dev/null 2>&1 && command -v cygpath >/dev/null 2>&1; then
     for f in "$DIST/radmusic_desktop.exe" "$DIST/radmusic_server.exe"; do
         [[ -f "$f" ]] || continue
         WIN="$(cygpath -w "$f")"
-        if icacls "$WIN" 2>/dev/null | grep -qi "low mandatory"; then
-            icacls "$WIN" //setintegritylevel Medium >/dev/null 2>&1 || true
-            echo "-- 已去掉低完整性标签: $(basename "$f")"
+        if ! icacls "$WIN" //setintegritylevel Medium >/dev/null 2>&1; then
+            echo "::error::无法把 $(basename "$f") 抬到 Medium 完整性级别；从 Low 目录运行会导致更新报 Error 5" >&2
+            exit 1
         fi
+        echo "-- 已确保完整性级别为 Medium: $(basename "$f")"
     done
 fi
 
