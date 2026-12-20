@@ -92,21 +92,20 @@ if [[ ! -f "$TARGET" ]]; then
     exit 1
 fi
 
-# 去掉「低完整性（Low）」标签再交付。
-#   Inno Setup 的安装程序启动时要把自己解到 %TEMP%\is-XXXX.tmp。如果这个 exe 带着
-#   Mandatory Label\Low，Windows 会把进程也降到 Low，而 %TEMP% 是 Medium ——
-#   于是立刻报「Setup was unable to create the directory …\is-XXXX.tmp，
-#   Error 5: 拒绝访问」，exit 4、几百毫秒就死、连日志都不留。
-#   某些受保护 / 沙箱化的目录（本机工作区 G:\Rad music 就是）会给里面新建的文件打上
-#   Low 标签，于是「同一个安装包，在仓库里双击装不上、复制到桌面就能装」。
-#   只在确实带 Low 时才动它：CI 上产出的文件没有标签，这条不生效。
+# 强制把安装包抬到 Medium 完整性级别再交付（无条件，失败就报错）。
+#   Inno Setup 启动时要把自己解到 %TEMP%\is-XXXX.tmp。exe 带着 Mandatory Label\Low
+#   时进程也被降到 Low，而 %TEMP% 是 Medium —— 立刻报「错误 5：拒绝访问」、exit 4、
+#   几百毫秒就死、连日志都不留。受保护的目录（本机 G:\Rad music）会给新建文件打 Low 标签。
+#   以前只在检测到 Low 时才抬、失败 || true 吞掉，结果一次失败就把 Low 交付了出去。
+#   icacls 对本来就是 Medium 的文件是无害的 no-op；CI 上没有 icacls 则跳过。
 #   注意 icacls 的开关要用 // 开头，否则 MSYS/git-bash 会把 /setintegritylevel 当成路径改写。
 if command -v icacls >/dev/null 2>&1; then
     TARGET_WIN="$(win_path "$TARGET")"
-    if icacls "$TARGET_WIN" 2>/dev/null | grep -qi "low mandatory"; then
-        icacls "$TARGET_WIN" //setintegritylevel Medium >/dev/null 2>&1 || true
-        echo "   已去掉低完整性标签（否则安装程序建不了 %TEMP% 目录）"
+    if ! icacls "$TARGET_WIN" //setintegritylevel Medium >/dev/null 2>&1; then
+        echo "::error::无法把安装包抬到 Medium 完整性级别；双击会报「错误 5：拒绝访问」" >&2
+        exit 1
     fi
+    echo "   已确保完整性级别为 Medium（否则安装程序建不了 %TEMP% 目录）"
 fi
 
 echo "已生成 $TARGET ($(du -h "$TARGET" | cut -f1))"
