@@ -292,6 +292,7 @@ json::Value PluginSidebar::to_json() const {
     v.set("enabled", enabled);
     if (!title.empty()) v.set("title", title);
     if (!icon.empty()) v.set("icon", icon);
+    if (!icon_svg.empty()) v.set("icon_svg", icon_svg);
     v.set("order", static_cast<long long>(order));
     return v;
 }
@@ -306,6 +307,8 @@ PluginSidebar PluginSidebar::from_json(const json::Value& v) {
     sidebar.enabled = v.get_bool("enabled", true);
     sidebar.title = v.get_string("title");
     sidebar.icon = v.get_string("icon");
+    sidebar.icon_svg = v.get_string("icon_svg");
+    if (sidebar.icon_svg.size() > 16384) sidebar.icon_svg.clear();
     sidebar.order = static_cast<int>(v.get_int("order", 100));
     return sidebar;
 }

@@ -666,12 +666,19 @@ bool try_static_response(const std::string& root, const std::string& raw_path, H
     std::string path = url_decode(raw_path);
     if (path.empty() || path[0] != '/') return false;
     if (path.find('\\') != std::string::npos) return false;
-    if (path.rfind("/langs/", 0) == 0) {
-        // 内置语言包目录：只许单层文件名，不许点开头（. / ..）
-        const std::string name = path.substr(std::strlen("/langs/"));
-        if (name.empty() || name.find('/') != std::string::npos) return false;
-        if (name[0] == '.') return false;
-    } else if (path.size() > 1 && path.find('/', 1) != std::string::npos) {
+    // v0.21：除根目录一级文件外，允许内置语言包 /langs/ 与前端模块目录 /ui/、/core/（仅单层文件名）
+    static const char* const kSubDirs[] = {"/langs/", "/ui/", "/core/"};
+    bool in_subdir = false;
+    for (const char* prefix : kSubDirs) {
+        if (path.rfind(prefix, 0) == 0) {
+            in_subdir = true;
+            const std::string name = path.substr(std::strlen(prefix));
+            if (name.empty() || name.find('/') != std::string::npos) return false;
+            if (name[0] == '.') return false;
+            break;
+        }
+    }
+    if (!in_subdir && path.size() > 1 && path.find('/', 1) != std::string::npos) {
         return false;  // 仅一级
     }
     if (path.size() > 1 && path[1] == '.') return false;                          // 隐藏文件
@@ -1357,6 +1364,31 @@ bool HttpServer::poll_once(int timeout_ms) {
             // GET /music/plugins/{id}/panel：发送功能插件的面板 HTML（ui.panel），宿主以 text/html 提供
             if (request.method == "GET" && request.path.rfind("/music/plugins/", 0) == 0) {
                 const std::string tail = request.path.substr(std::strlen("/music/plugins/"));  // "<id>/panel"
+                // GET /music/plugins/{id}/sidebar-icon：插件侧边栏图标（plugindefine.json 的 sidebar.icon）
+                const std::string sidebar_icon_marker = "/sidebar-icon";
+                if (tail.size() > sidebar_icon_marker.size() &&
+                    tail.compare(tail.size() - sidebar_icon_marker.size(), sidebar_icon_marker.size(), sidebar_icon_marker) == 0) {
+                    const std::string icon_id = tail.substr(0, tail.size() - sidebar_icon_marker.size());
+                    std::string mime;
+                    auto icon = impl_->dispatcher->plugin_sidebar_icon_content(icon_id, &mime);
+                    if (icon.ok()) {
+                        HttpResponse icon_resp;
+                        icon_resp.status = 200;
+                        icon_resp.reason = "OK";
+                        icon_resp.body = icon.value();
+                        icon_resp.set_header("Content-Type", mime);
+                        icon_resp.set_header("Cache-Control", "public, max-age=86400");
+                        icon_resp.set_header("X-Content-Type-Options", "nosniff");
+                        icon_resp.set_header("Access-Control-Allow-Origin", "*");
+                        send_response(icon_resp);
+                    } else {
+                        send_response(HttpResponse::json(
+                            ApiResponse::failure(icon.status().code, icon.status().message).to_json(), 404));
+                    }
+                    close_socket(client);
+                    ++impl_->served;
+                    return true;
+                }
                 // GET /music/plugins/{id}/icon：插件图标（plugindefine.json 的 icon，二进制）
                 const std::string icon_marker = "/icon";
                 if (tail.size() > icon_marker.size() &&

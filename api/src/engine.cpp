@@ -25,6 +25,16 @@ struct KeyParts {
     bool online() const { return !platform.empty() && !item_id.empty(); }
 };
 
+// 在线曲目播放留下的占位记录（location 是 plugin.invalid / http URL，或本地文件已不存在），
+// 不是曲库里真正可播放的本地文件。
+bool is_online_placeholder(const BaseInfo& base, const LibraryPaths& paths) {
+    const std::string& loc = base.location;
+    if (loc.empty()) return true;
+    if (loc.rfind("http://", 0) == 0 || loc.rfind("https://", 0) == 0) return true;
+    std::error_code ec;
+    return !std::filesystem::is_regular_file(paths.root / loc, ec);
+}
+
 KeyParts parse_key(std::string_view key) {
     KeyParts parts;
     std::string s(key);
@@ -108,6 +118,20 @@ Result<BaseInfo> CoreEngine::resolve_base(std::string_view key) {
     BaseInfo base = rebuilt.value();
     Status valid = base.validate();
     if (!valid.ok()) return Result<BaseInfo>(valid);
+
+    // 同名同艺术家同时长的在线版本可能对应不同 item_id（如单曲版与专辑版），
+    // 但元数据槽位只按 (song_key, quality_key) 唯一，不能因此报 1023：
+    //   - 已有真实本地文件：直接复用（本地优先，不覆盖曲库）
+    //   - 只是旧的在线占位：允许覆写，让当前选中的版本正常播放
+    const MetaPath target = meta_.path_for(base);
+    if (const auto existing = meta_.read(target); existing.ok() && existing.value().sha != base.sha) {
+        if (!is_online_placeholder(existing.value(), paths_)) {
+            return Result<BaseInfo>::success(existing.value());
+        }
+        auto stored = meta_.put(base, ConflictPolicy::Overwrite);
+        if (!stored.ok()) return Result<BaseInfo>(stored.status());
+        return Result<BaseInfo>::success(stored.value().base);
+    }
 
     auto stored = meta_.put(base);
     if (!stored.ok()) return Result<BaseInfo>(stored.status());

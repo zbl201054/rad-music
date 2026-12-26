@@ -25,6 +25,16 @@ struct AppSettings {
     // 竖屏底部 dock（Liquid Glass 悬浮栏）的磨砂强度：0 = 不通透，40 = 强磨砂
     int dock_blur = 24;
     bool compact_player = false;
+    // 组件主题：md3（Material 3 Expressive）/ miuix（HyperOS）/ fluent（Fluent 2）
+    std::string ui_system = "md3";
+    // 动效性格：smooth（默认平滑无回弹）/ expressive（主题原生弹性）/ reduced（减少动态）
+    std::string motion_character = "smooth";
+    // 主题切换过渡动画开关
+    bool theme_transition = true;
+    // 主页布局：grid（规整网格）/ expressive（Material 图形表现力）
+    std::string home_layout = "grid";
+    // 被隐藏的导航按钮 id（route id 或 plugin:<pakagename>；settings 永远不可隐藏）
+    json::Value nav_hidden = json::Value::array();
 
     // 界面语言（.rlan 语言包 id，见 web/i18n.js）。zh-CN = 界面原始中文
     std::string language = "zh-CN";

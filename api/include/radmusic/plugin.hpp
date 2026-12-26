@@ -89,9 +89,10 @@ struct PluginSidebar {
     bool enabled = false;
     std::string title;
     std::string icon;
+    std::string icon_svg;   // 内联 SVG（≤16KB，前端消毒后渲染并跟随主题前景色）
     int order = 100;
 
-    bool present() const { return enabled || !title.empty() || !icon.empty(); }
+    bool present() const { return enabled || !title.empty() || !icon.empty() || !icon_svg.empty(); }
     json::Value to_json() const;
     static PluginSidebar from_json(const json::Value& v);
 };

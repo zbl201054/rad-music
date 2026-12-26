@@ -169,6 +169,11 @@ json::Value AppSettings::to_json() const {
     v.set("player_radius", static_cast<long long>(player_radius));
     v.set("dock_blur", static_cast<long long>(dock_blur));
     v.set("compact_player", compact_player);
+    v.set("ui_system", ui_system);
+    v.set("motion_character", motion_character);
+    v.set("theme_transition", theme_transition);
+    v.set("home_layout", home_layout);
+    v.set("nav_hidden", nav_hidden);
     v.set("language", language);
     v.set("preferred_quality", preferred_quality);
     v.set("volume", volume);
@@ -218,6 +223,34 @@ void AppSettings::merge_json(const json::Value& v) {
         dock_blur = blur;
     }
     if (v.contains("compact_player")) compact_player = v.get_bool("compact_player", compact_player);
+    if (v.contains("ui_system")) {
+        const std::string next = v.get_string("ui_system", ui_system);
+        if (next == "md3" || next == "miuix" || next == "fluent") ui_system = next;
+    }
+    if (v.contains("motion_character")) {
+        const std::string next = v.get_string("motion_character", motion_character);
+        if (next == "smooth" || next == "expressive" || next == "reduced") motion_character = next;
+    }
+    if (v.contains("theme_transition")) theme_transition = v.get_bool("theme_transition", theme_transition);
+    if (v.contains("home_layout")) {
+        const std::string layout = v.get_string("home_layout", home_layout);
+        if (layout == "grid" || layout == "expressive") home_layout = layout;
+    }
+    if (const json::Value* hidden = v.find("nav_hidden"); hidden && hidden->is_array()) {
+        json::Value list = json::Value::array();
+        size_t count = 0;
+        for (const auto& item : hidden->as_array()) {
+            if (!item.is_string()) continue;
+            const std::string key = item.as_string();
+            if (key.empty() || key.size() > 64 || key == "settings") continue;
+            bool dup = false;
+            for (const auto& kept : list.as_array()) if (kept.as_string() == key) { dup = true; break; }
+            if (dup) continue;
+            list.push_back(key);
+            if (++count >= 64) break;
+        }
+        nav_hidden = list;
+    }
     if (v.contains("language")) {
         // 只接受形如 en-US / zh-Moe 的包 id（实际是否存在由前端校验，这里只挡脏数据）
         const std::string id = v.get_string("language", language);

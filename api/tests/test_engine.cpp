@@ -502,6 +502,73 @@ TEST_CASE(test_engine_lyric_from_plugin_and_unavailable) {
     CHECK(is_non_fatal(ErrorCode::LyricUnavailable));
 }
 
+TEST_CASE(test_engine_same_name_online_versions_compatible) {
+    const auto root = fresh_root("online_dupes");
+    LibraryPaths paths(root);
+    CHECK(paths.ensure_layout().ok());
+    PluginRegistry plugins;
+    auto fake = std::make_shared<FakeSource>();
+    plugins.add_source(fake);
+    CoreEngine engine(paths, plugins);
+
+    Quality quality = local_quality();
+    quality.quality_id = "lossless";
+    quality.label = "无损";
+
+    auto online_base = [&](const std::string& item_id) {
+        BaseInfo base;
+        base.platform = "fake";
+        base.version = "1.0.0";
+        base.sha = crypto::sha256_hex("fake:" + item_id);
+        base.location = "http://plugin.invalid/fake/" + item_id;
+        base.name = "Flight";
+        base.author = "Tristam / Braken";
+        base.duration_seconds = 219;
+        base.item_id = item_id;
+        base.quality = quality;
+        return base;
+    };
+    engine.rebuild_base = [&](std::string_view key) -> Result<BaseInfo> {
+        const std::string prefix = "online:fake:";
+        const std::string k(key);
+        if (k.rfind(prefix, 0) != 0) return Result<BaseInfo>::failure(ErrorCode::InvalidMetadata, "bad key");
+        return Result<BaseInfo>::success(online_base(k.substr(prefix.size())));
+    };
+    int open_calls = 0;
+    engine.open_online = [&](const BaseInfo&) -> Result<std::string> {
+        ++open_calls;
+        return Result<std::string>::success("https://example.invalid/stream.flac");
+    };
+
+    // 同歌同质的两个在线 item_id 共用一个元数据槽位，来回加载都不能 1023
+    auto first = engine.load("online:fake:1001");
+    CHECK(first.ok());
+    if (first.ok()) CHECK_EQ(first.value().base.item_id, std::string("1001"));
+    auto second = engine.load("online:fake:1002");
+    CHECK(second.ok());
+    if (second.ok()) CHECK_EQ(second.value().base.item_id, std::string("1002"));
+    auto first_again = engine.load("online:fake:1001");
+    CHECK(first_again.ok());
+    if (first_again.ok()) CHECK_EQ(first_again.value().base.item_id, std::string("1001"));
+    CHECK_EQ(engine.meta_cache().count(), size_t{1});
+
+    // 槽位已有真实本地文件时：在线版本直接复用本地文件（本地优先，不再请求在线地址）
+    const RealTrack track = make_real_track(root, "flight local content");
+    BaseInfo local_base = online_base("1002");
+    local_base.sha = track.sha;
+    local_base.location = "tracks/" + track.sha + "/audio.flac";
+    CHECK(engine.meta_cache().put(local_base, ConflictPolicy::Overwrite).ok());
+    open_calls = 0;
+    auto reused = engine.load("online:fake:1003");
+    CHECK(reused.ok());
+    if (reused.ok()) {
+        CHECK_EQ(reused.value().base.sha, track.sha);
+        CHECK_EQ(read_file(reused.value().play_path), std::string("flight local content"));
+    }
+    CHECK_EQ(open_calls, 0);
+    CHECK_EQ(engine.meta_cache().count(), size_t{1});
+}
+
 TEST_CASE(test_engine_smtc_failure_is_non_fatal) {
     const auto root = fresh_root("smtcfail");
     LibraryPaths paths(root);

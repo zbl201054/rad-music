@@ -33,7 +33,7 @@
     "panel": "panel.html"
   },
   "sidebar": {
-    "enabled": false,
+    "enabled": true,
     "title": "格式转换",
     "order": 70
   },

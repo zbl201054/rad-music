@@ -94,8 +94,10 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\radmusic_desktop.exe"; Work
 [Run]
 ; 某些沙箱 / 受保护目录（例如 G:\ 工作区）会给安装出来的文件继承「低完整性（Low）」标签，
 ; 之后桌面壳和它拉起的安装程序都会被 Windows 降权：写不了 %TEMP%、也暂存不了更新包
-; （表现为 Error 5 拒绝访问 / 静默 exit 4）。这里把两个 exe 抬回 Medium；普通目录里
-; 文件本来就是 Medium，这两条是无害的 no-op。放在启动程序之前，保证新版本一运行就是正常权限。
+; （表现为 Error 5 拒绝访问 / 静默 exit 4）。这里把安装目录本身抬回带继承的 Medium，
+; 以后目录里新建 / 新下载的文件都继承 Medium；两个 exe 再各自抬一次兜底。
+; 普通目录里本来就是 Medium，这几条都是无害的 no-op。放在启动程序之前，保证新版本一运行就是正常权限。
+Filename: "{sys}\icacls.exe"; Parameters: """{app}"" /setintegritylevel (OI)(CI)Medium"; Flags: runhidden
 Filename: "{sys}\icacls.exe"; Parameters: """{app}\radmusic_desktop.exe"" /setintegritylevel Medium"; Flags: runhidden
 Filename: "{sys}\icacls.exe"; Parameters: """{app}\radmusic_server.exe"" /setintegritylevel Medium"; Flags: runhidden
 Filename: "{app}\radmusic_desktop.exe"; Description: "{cm:LaunchApp}"; WorkingDir: "{app}"; \
