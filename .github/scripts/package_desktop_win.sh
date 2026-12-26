@@ -26,7 +26,7 @@ fi
 [[ -n "$VER" ]] || { echo "无法确定版本号"; exit 1; }
 
 NAME="rad-music-v${VER}-win64-desktop"
-STAGE="dist/${NAME}"
+STAGE="$ROOT/dist/${NAME}"
 
 echo "== Rad Music 桌面端（Windows）打包 =="
 echo "   版本: $VER"
@@ -55,14 +55,11 @@ fi
 cp -R web/. "$STAGE/web/"
 cp Readme.md "$STAGE/"
 
-# 插件只收源码与清单（与 web 版同一份清单，见 package.sh）
-for plugin in netease bilibili recommend equalizer ffmpeg; do
-  mkdir -p "$STAGE/plugins/${plugin}"
-  ( cd "plugins/${plugin}" && find . -type f \
-      ! -name 'cookie.txt' ! -name '*.log' ! -name '*.pyc' ! -name 'preferences.json' \
-      ! -name 'selftest_out.txt' ! -path './__pycache__/*' ! -path './bin/*' \
-      -exec sh -c 'mkdir -p "$0/$(dirname "$1")" && cp "$1" "$0/$1"' "$STAGE/plugins/${plugin}" {} \; )
-done
+# 插件直接复用 build_desktop.sh 已过滤好的清单（不含 cookie / 日志 / 缓存）
+if [[ -d "$SRC/plugins" ]]; then
+  rm -rf "$STAGE/plugins"
+  cp -R "$SRC/plugins" "$STAGE/plugins"
+fi
 
 cat > "$STAGE/使用说明.txt" <<'TXT'
 Rad Music 桌面端

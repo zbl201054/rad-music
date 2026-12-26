@@ -20,6 +20,8 @@
 #endif
 
 #include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <objbase.h>
@@ -201,6 +203,31 @@ std::wstring local_app_dir() {
     }
     if (raw != nullptr) CoTaskMemFree(raw);
     return out;
+}
+
+// 把文件 / 目录的完整性标签设为 Medium；目录带 (OI)(CI) 让以后新建的文件也继承 Medium。
+// 为什么要自己设：受保护 / 沙箱目录（本机 G:\Rad music 就是）会给里面新建的文件套上
+// Mandatory Label\Low，Windows 启动这种 exe 时会把进程一起降到 Low —— 写不了 Medium 的
+// %TEMP%，Inno Setup 解压 is-XXXX.tmp 直接失败（Error 5 拒绝访问 / 静默 exit 4）。
+// 已是 Medium 时是无害的 no-op；失败（例如当前进程本身就是 Low）返回 false。
+bool set_medium_integrity(const std::wstring& path, bool inherit_children) {
+    if (path.empty()) return false;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    const wchar_t* sddl = inherit_children ? L"S:(ML;OICI;NW;;;ME)" : L"S:(ML;;NW;;;ME)";
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, nullptr)) {
+        return false;
+    }
+    BOOL present = FALSE;
+    BOOL defaulted = FALSE;
+    PACL sacl = nullptr;
+    bool ok = false;
+    if (GetSecurityDescriptorSacl(sd, &present, &sacl, &defaulted) && present && sacl != nullptr) {
+        ok = SetNamedSecurityInfoW(const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT,
+                                   LABEL_SECURITY_INFORMATION, nullptr, nullptr, nullptr, sacl) ==
+             ERROR_SUCCESS;
+    }
+    if (sd != nullptr) LocalFree(sd);
+    return ok;
 }
 
 // ---------------------------------------------------------------- WebView2 残留进程
@@ -639,9 +666,18 @@ std::wstring stage_installer(const std::wstring& installer) {
     if (name.empty()) return installer;
     const std::wstring target = join(dir, name.c_str());
     if (!CopyFileW(installer.c_str(), target.c_str(), FALSE)) {
-        log_line(L"安装包复制到临时目录失败（error=" + std::to_wstring(GetLastError()) +
-                 L"），直接从原位置运行；若安装程序报 Error 5，说明程序装在带低完整性标签的目录");
+        const DWORD copy_error = GetLastError();
+        // 外壳自己被 Low 标签降权时写不了 Medium 的 %LOCALAPPDATA%；至少把原位置的安装包
+        // 抬成 Medium —— 即使从原路径拉起，安装程序也能正常建 %TEMP%\is-XXXX.tmp。
+        const bool raised = set_medium_integrity(installer, false);
+        log_line(L"安装包复制到临时目录失败（error=" + std::to_wstring(copy_error) +
+                 (raised ? L"），已把原安装包抬到 Medium，从原位置运行"
+                         : L"），直接从原位置运行；若安装程序报 Error 5，说明程序装在带低完整性标签的目录"));
         return installer;
+    }
+    // 复制过来的文件可能继承 Low 标签（或目标目录本身被标成 Low）：拉起前显式抬到 Medium。
+    if (!set_medium_integrity(target, false)) {
+        log_line(L"无法把暂存的安装包设为 Medium 完整性级别（安装程序可能报 Error 5）：" + target);
     }
     log_line(L"安装包已复制到 " + target);
     return target;
@@ -710,6 +746,12 @@ void cleanup_staged_installers() {
 // 启动时准备更新交接：写能力标记 + 收拾上次的残局。必须在拉起服务端之前调用。
 void prepare_update_handoff() {
     if (g_install_dir.empty()) return;
+    // 安装目录带 Low 标签时，目录里新下载的安装包 / 新编译出来的 exe 都会继承 Low。
+    // 启动时把目录本身改回 Medium（带继承），以后新建的文件就都是 Medium；
+    // 已是 Medium 的文件 / 目录上这一步是无害的 no-op。
+    if (!set_medium_integrity(g_install_dir, true)) {
+        log_line(L"无法把安装目录的完整性级别设为 Medium（当前可能已是低权限进程）：" + g_install_dir);
+    }
     const std::wstring updates = join(g_install_dir, kUpdatesDirName);
     CreateDirectoryW(updates.c_str(), nullptr);
     if (!write_small_text(join(updates, kShellCapabilityName), "installer-v1")) {

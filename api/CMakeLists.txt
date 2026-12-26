@@ -36,7 +36,7 @@ endif()
 # HTTP 传输层在 Windows 上需要 Winsock2（ws2_32）；下载走 WinHTTP；
 # shell32 供 ShellExecuteW（「打开所在文件夹」）
 if(WIN32)
-  target_link_libraries(radmusic_core PUBLIC ws2_32 winhttp shell32)
+  target_link_libraries(radmusic_core PUBLIC ws2_32 winhttp shell32 advapi32)
 else()
   find_package(Threads REQUIRED)
   target_link_libraries(radmusic_core PUBLIC Threads::Threads)

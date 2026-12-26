@@ -28,6 +28,7 @@ const PATHS = {
   album: '<circle cx="12" cy="12" r="8.2"/><circle cx="12" cy="12" r="2.4"/>',
   playlist: '<path d="M4 6.5h9M4 11h9M4 15.5h6"/><path d="M18.5 6.5v9.8a2.2 2.2 0 1 1-1.7-2.1"/>',
   library: '<path d="M4.5 6.5v11M8.5 4.5v13M12.5 6v11"/><path d="m16 5.5 3.5 12.5"/>',
+  home: '<path d="M4 11.5 12 4l8 7.5v7.5a1 1 0 0 1-1 1h-4.5v-5.5h-5V20H5a1 1 0 0 1-1-1z"/>',
   settings: '<path d="M4 7.5h7M15 7.5h5M4 16.5h5M13 16.5h7"/><circle cx="13" cy="7.5" r="2.2"/><circle cx="11" cy="16.5" r="2.2"/>',
   heart: '<path d="M12 19.5S4.5 15 4.5 9.9A4.1 4.1 0 0 1 12 7.4a4.1 4.1 0 0 1 7.5 2.5c0 5.1-7.5 9.6-7.5 9.6z"/>',
   heartFill: '<path d="M12 19.5S4.5 15 4.5 9.9A4.1 4.1 0 0 1 12 7.4a4.1 4.1 0 0 1 7.5 2.5c0 5.1-7.5 9.6-7.5 9.6z" fill="currentColor" stroke="none"/>',

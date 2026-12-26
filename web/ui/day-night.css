@@ -1,0 +1,167 @@
+/* ============================================================
+   Day / Night 切换按钮
+   移植自 github.com/Xiumuzaidiao/Day-night-toggle-button（白天黑夜切换按钮 1.0）
+   原版 180×70 的「太阳/月亮 + 云 + 星星」按钮，类名统一加 dnt- 前缀并限定在 .dnt 下，
+   避免与原版全局 * / .moon / .cloud / .star 等选择器冲突。
+   ============================================================ */
+.dnt-slot { display: inline-flex; align-items: center; justify-content: flex-end; }
+.dnt-scale {
+  --dnt-scale: .74;
+  position: relative;
+  width: calc(180px * var(--dnt-scale));
+  height: calc(70px * var(--dnt-scale));
+  flex: none;
+}
+.dnt {
+  position: relative;
+  width: 180px;
+  height: 70px;
+  background-color: rgba(70, 133, 192, 1);
+  border-radius: 100px;
+  box-shadow: inset 0 0 5px 3px rgba(0, 0, 0, .5);
+  overflow: hidden;
+  isolation: isolate;
+  cursor: pointer;
+  transform: scale(var(--dnt-scale, .74));
+  transform-origin: top left;
+  transition: background-color .32s cubic-bezier(0, .5, 1, 1), box-shadow .32s cubic-bezier(0, .5, 1, 1);
+  outline: none;
+  -webkit-tap-highlight-color: transparent;
+  user-select: none;
+  touch-action: manipulation;
+}
+.dnt:focus-visible { box-shadow: inset 0 0 5px 3px rgba(0, 0, 0, .5), 0 0 0 2px var(--md-surface, #1c1c1c), 0 0 0 4px var(--md-primary, #4cc2ff); }
+.dnt[data-night="1"] { background-color: rgba(25, 30, 50, 1); }
+.dnt.is-disabled { opacity: .55; cursor: not-allowed; }
+
+/* 太阳 / 月亮圆钮 */
+.dnt-btn {
+  position: absolute;
+  left: 0;
+  top: 0;
+  margin: 7.5px 0 0 7.5px;
+  width: 55px;
+  height: 55px;
+  background-color: rgba(255, 195, 35, 1);
+  border-radius: 50%;
+  box-shadow: 3px 3px 5px rgba(0, 0, 0, .5), inset -3px -5px 3px -3px rgba(0, 0, 0, .5), inset 4px 5px 2px -2px rgba(255, 230, 80, 1);
+  z-index: 4;
+  transition: transform .5s cubic-bezier(.56, 1.35, .52, 1), background-color .5s cubic-bezier(.56, 1.35, .52, 1), box-shadow .5s cubic-bezier(.56, 1.35, .52, 1);
+}
+.dnt[data-night="1"] .dnt-btn {
+  transform: translateX(110px);
+  background-color: rgba(195, 200, 210, 1);
+  box-shadow: 3px 3px 5px rgba(0, 0, 0, .5), inset -3px -5px 3px -3px rgba(0, 0, 0, .5), inset 4px 5px 2px -2px rgba(255, 255, 210, 1);
+}
+
+/* 月亮上的陨石坑（相对圆钮的偏移：原版以 .components 为定位上下文，这里换算成相对圆钮） */
+.dnt-moon {
+  position: absolute;
+  background-color: rgba(150, 160, 180, 1);
+  box-shadow: inset 0 0 1px 1px rgba(0, 0, 0, .3);
+  border-radius: 50%;
+  transition: opacity .22s;
+  opacity: 0;
+  pointer-events: none;
+}
+.dnt-moon:nth-of-type(1) { top: 0; left: 17.5px; width: 12.5px; height: 12.5px; }
+.dnt-moon:nth-of-type(2) { top: 12.5px; left: 0; width: 20px; height: 20px; }
+.dnt-moon:nth-of-type(3) { top: 25px; left: 25px; width: 12.5px; height: 12.5px; }
+.dnt[data-night="1"] .dnt-moon { opacity: 1; }
+
+/* 按钮背后的三圈虚影 */
+.dnt-aura {
+  position: absolute;
+  border-radius: 50%;
+  transition: transform .5s cubic-bezier(.56, 1.35, .52, 1);
+  pointer-events: none;
+}
+.dnt-aura.a1 { top: -20px; left: -20px; width: 110px; height: 110px; background-color: rgba(255, 255, 255, .2); z-index: 1; }
+.dnt-aura.a2 { top: -32.5px; left: -17.5px; width: 135px; height: 135px; background-color: rgba(255, 255, 255, .1); z-index: 1; }
+.dnt-aura.a3 { top: -45px; left: -15px; width: 160px; height: 160px; background-color: rgba(255, 255, 255, .05); z-index: 1; }
+.dnt[data-night="1"] .dnt-aura.a1 { transform: translateX(110px); }
+.dnt[data-night="1"] .dnt-aura.a2 { transform: translateX(80px); }
+.dnt[data-night="1"] .dnt-aura.a3 { transform: translateX(50px); }
+
+/* 云层（由 6 个圆组成），白天在底部，夜里下降隐藏 */
+.dnt-cloud,
+.dnt-cloud-ghost {
+  position: absolute;
+  inset: 0;
+  transform: translateY(10px);
+  transition: transform .5s cubic-bezier(.56, 1.35, .52, 1);
+  pointer-events: none;
+}
+.dnt-cloud { z-index: 2; }
+.dnt-cloud-ghost { right: 0; bottom: 25px; opacity: .5; z-index: 2; }
+.dnt[data-night="1"] .dnt-cloud,
+.dnt[data-night="1"] .dnt-cloud-ghost { transform: translateY(80px); }
+.dnt-puff {
+  position: absolute;
+  background-color: #fff;
+  border-radius: 50%;
+  transition-property: transform;
+  transition-duration: 6s;
+}
+.dnt-puff:nth-child(6n+1) { right: -20px; bottom: 10px; width: 50px; height: 50px; }
+.dnt-puff:nth-child(6n+2) { right: -10px; bottom: -25px; width: 60px; height: 60px; }
+.dnt-puff:nth-child(6n+3) { right: 20px; bottom: -40px; width: 60px; height: 60px; }
+.dnt-puff:nth-child(6n+4) { right: 50px; bottom: -35px; width: 60px; height: 60px; }
+.dnt-puff:nth-child(6n+5) { right: 75px; bottom: -60px; width: 75px; height: 75px; }
+.dnt-puff:nth-child(6n+6) { right: 110px; bottom: -50px; width: 60px; height: 60px; }
+.dnt-cloud-ghost .dnt-puff { opacity: .55; }
+
+/* 星空：白天在上方隐藏，夜里下降到按钮内部显示 */
+.dnt-stars {
+  position: absolute;
+  inset: 0;
+  transform: translateY(-125px);
+  opacity: 0;
+  z-index: 3;
+  transition: transform .5s cubic-bezier(.56, 1.35, .52, 1), opacity .5s cubic-bezier(.56, 1.35, .52, 1);
+  pointer-events: none;
+}
+.dnt[data-night="1"] .dnt-stars { transform: translateY(-62.5px); opacity: 1; }
+.dnt-star { position: absolute; width: calc(2 * var(--dnt-size)); height: calc(2 * var(--dnt-size)); transform: scale(1); transition: transform .28s; }
+.dnt-star.big { --dnt-size: 7.5px; }
+.dnt-star.medium { --dnt-size: 5px; }
+.dnt-star.small { --dnt-size: 3px; }
+.dnt-star:nth-child(1) { top: 10px; left: 40px; }
+.dnt-star:nth-child(2) { top: 20px; left: 95px; }
+.dnt-star:nth-child(3) { top: 20px; left: 20px; }
+.dnt-star:nth-child(4) { top: 35px; left: 50px; }
+.dnt-star:nth-child(5) { top: 50px; left: 80px; }
+.dnt-star:nth-child(6) { top: 50px; left: 20px; }
+.dnt-star:nth-child(7) { top: 40px; left: 27.5px; }
+.dnt-star:nth-child(8) { top: 55px; left: 45px; }
+.dnt-star:nth-child(9) { top: 20px; left: 75px; }
+.dnt-star:nth-child(10) { top: 32.5px; left: 67.5px; }
+.dnt-star:nth-child(11) { top: 40px; left: 95px; }
+.dnt-star.twinkle { transform: scale(0); }
+.dnt-star-part { float: left; width: var(--dnt-size); height: var(--dnt-size); background-image: radial-gradient(circle var(--dnt-size) at var(--dnt-pos), transparent var(--dnt-size), #fff); }
+.dnt-star-part:nth-child(1) { --dnt-pos: left 0; }
+.dnt-star-part:nth-child(2) { --dnt-pos: right 0; }
+.dnt-star-part:nth-child(3) { --dnt-pos: 0 bottom; }
+.dnt-star-part:nth-child(4) { --dnt-pos: right bottom; }
+
+/* 悬停微移（原版鼠标移入时按钮和虚影朝当前方向再挪 10px；点击后 0.5s 内不触发） */
+.dnt:not(.is-disabled):not(.is-clicked):hover .dnt-btn { transform: translateX(10px); }
+.dnt:not(.is-disabled):not(.is-clicked):hover .dnt-aura.a1 { transform: translateX(10px); }
+.dnt:not(.is-disabled):not(.is-clicked):hover .dnt-aura.a2 { transform: translateX(7px); }
+.dnt:not(.is-disabled):not(.is-clicked):hover .dnt-aura.a3 { transform: translateX(4px); }
+.dnt[data-night="1"]:not(.is-disabled):not(.is-clicked):hover .dnt-btn { transform: translateX(100px); }
+.dnt[data-night="1"]:not(.is-disabled):not(.is-clicked):hover .dnt-aura.a1 { transform: translateX(100px); }
+.dnt[data-night="1"]:not(.is-disabled):not(.is-clicked):hover .dnt-aura.a2 { transform: translateX(73px); }
+.dnt[data-night="1"]:not(.is-disabled):not(.is-clicked):hover .dnt-aura.a3 { transform: translateX(46px); }
+
+/* 减少动态：停掉位移 / 闪烁，保留即时状态切换 */
+html[data-motion="reduced"] .dnt,
+html[data-motion="reduced"] .dnt * { transition-duration: 1ms !important; animation: none !important; }
+@media (prefers-reduced-motion: reduce) {
+  .dnt, .dnt * { transition-duration: 1ms !important; animation: none !important; }
+}
+@media (max-width: 560px) {
+  .dnt-scale { --dnt-scale: .68; }
+  .field:has(.dnt-slot) { flex-wrap: wrap; gap: 8px; }
+  .field:has(.dnt-slot) .field-control { width: 100%; justify-content: flex-end; }
+}

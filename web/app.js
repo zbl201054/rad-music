@@ -10,6 +10,9 @@ import { DEFAULT_APPEARANCE, applyAppearance, normalizeAppearance, readSkinCache
 import { queueAutoBackup } from './skinbackup.js';
 import { initI18n, setLanguage, currentLanguage, onLanguageChange, translate as i18nText } from './i18n.js';
 import { initMediaBridge } from './media.js';
+import { buildNavModel, CORE_NAV_ITEMS, SETTINGS_NAV_ID } from './core/nav-model.js';
+import { pluginIconMarkup, hydratePluginIcons } from './ui/plugin-icon.js';
+import { noteTrackStart, notePlayStarted, noteListenDelta } from './core/play-stats.js';
 
 export const $ = (selector, root = document) => root.querySelector(selector);
 export const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
@@ -42,7 +45,7 @@ export const toast = apiToast;
 
 // ---------------------------------------------------------------- 全局状态
 export const state = {
-  route: 'library',
+  route: 'home',
   routeParams: {},
   conn: 'unknown',
   settings: {
@@ -57,6 +60,8 @@ export const state = {
     update_threads: 4, update_channel: 'release', update_auto_apply: true,
     // 侧边栏：折叠为图标栏 + 「更多」分组里放哪些功能
     sidebar_collapsed: false, nav_more: [],
+    // v0.21 三套组件主题 / 动效性格 / 主题切换过渡 / 每个导航按钮可隐藏（设置除外）
+    ui_system: 'md3', motion_character: 'smooth', theme_transition: true, nav_hidden: [], home_layout: 'grid',
     // 自定义外观（颜色 / 形状 / 背景图），见 appearance.js
     appearance: Object.assign({}, DEFAULT_APPEARANCE)
   },
@@ -72,7 +77,7 @@ export const state = {
   playlists: [], albums: [], mvs: [], downloads: [], plugins: [],
   pluginsLoaded: false, mvPlatforms: [],
   cache: null, sources: [], platforms: [],
-  viewState: {}
+  viewState: {}, pluginOrigin: null
 };
 
 // 播放页两种模式的偏好：cover = 壁纸 + 单句歌词；lyric = 歌词列表（记住上次选择）
@@ -190,6 +195,7 @@ function bindAudioListeners(audio) {
     // 不能在这里改成「暂停」—— 否则进度条 / 系统面板会在切歌途中闪一下暂停。
     if (player.loading) return;
     if (player.audio && player.audio.ended) return;
+    flushListenPending();
     player.playing = false; renderPlayer();
     gaplessSync();
   });
@@ -876,6 +882,7 @@ export function openModal({title, body = '', footer = '', wide = false, onMount 
     if (onClose) onClose();
   };
   if (onMount) onMount(box, close);
+  notifyBackAvailability();
   return {box, close};
 }
 
@@ -884,22 +891,76 @@ export function closeModal() {
   if (backdrop) backdrop.hidden = true;
   if (modalCleanup) { const cleanup = modalCleanup; modalCleanup = null; cleanup(); }
   $$('.modal-body .lyric-line.active').forEach((node) => node.classList.remove('active'));
+  notifyBackAvailability();
+}
+
+// 独立模态层栈：confirm / prompt 不再占用静态 #modal，嵌套确认不会把底层弹窗顶掉
+const dialogLayers = [];
+
+function openDialogLayer({title, body = '', footer = '', onMount = null, onClose = null}) {
+  const backdrop = document.createElement('div');
+  backdrop.className = 'modal-backdrop modal-layer';
+  backdrop.innerHTML =
+    '<div class="modal" role="dialog" aria-modal="true">' +
+      '<div class="modal-head"><h3>' + esc(title) + '</h3><span class="spacer"></span>' +
+      '<button class="icon-btn" data-modal-close title="关闭" type="button">' + icon('close', 20) + '</button></div>' +
+      '<div class="modal-body">' + body + '</div>' +
+      (footer ? '<div class="modal-foot">' + footer + '</div>' : '') +
+    '</div>';
+  document.body.appendChild(backdrop);
+  const box = backdrop.querySelector('.modal');
+  let closed = false;
+  const layer = {
+    el: backdrop,
+    box,
+    close(reason = 'close') {
+      if (closed) return;
+      closed = true;
+      const idx = dialogLayers.indexOf(layer);
+      if (idx >= 0) dialogLayers.splice(idx, 1);
+      backdrop.classList.add('closing');
+      setTimeout(() => backdrop.remove(), 180);
+      document.removeEventListener('keydown', onKeyDown, true);
+      if (onClose) onClose(reason);
+      notifyBackAvailability();
+    },
+  };
+  const onKeyDown = (event) => {
+    if (event.key !== 'Escape') return;
+    if (dialogLayers[dialogLayers.length - 1] !== layer) return;
+    event.preventDefault();
+    event.stopPropagation();
+    layer.close('escape');
+  };
+  backdrop.addEventListener('click', (event) => { if (event.target === backdrop) layer.close('backdrop'); });
+  backdrop.querySelectorAll('[data-modal-close]').forEach((button) => button.addEventListener('click', () => layer.close('close')));
+  document.addEventListener('keydown', onKeyDown, true);
+  dialogLayers.push(layer);
+  if (onMount) onMount(box, layer);
+  notifyBackAvailability();
+  return layer;
 }
 
 export function confirmDialog({title, message, okLabel = '确定', cancelLabel = '取消', danger = false}) {
   return new Promise((resolve) => {
     let settled = false;
-    const finish = (value) => { if (settled) return; settled = true; resolve(value); closeModal(); };
-    openModal({
+    let layer = null;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+      if (layer) layer.close('choice');
+    };
+    layer = openDialogLayer({
       title,
       body: '<p class="note" style="font-size:13.5px;line-height:1.7">' + esc(message || '') + '</p>',
-      footer: '<button class="btn ghost" data-cancel>' + esc(cancelLabel) + '</button>' +
-              '<button class="btn ' + (danger ? 'danger' : 'primary') + '" data-ok>' + esc(okLabel) + '</button>',
+      footer: '<button class="btn ghost" data-cancel type="button">' + esc(cancelLabel) + '</button>' +
+              '<button class="btn ' + (danger ? 'danger' : 'primary') + '" data-ok type="button">' + esc(okLabel) + '</button>',
       onMount: (box) => {
         $('[data-ok]', box).addEventListener('click', () => finish(true));
         $('[data-cancel]', box).addEventListener('click', () => finish(false));
       },
-      onClose: () => finish(false)
+      onClose: () => { if (!settled) { settled = true; resolve(false); } },
     });
   });
 }
@@ -907,14 +968,20 @@ export function confirmDialog({title, message, okLabel = '确定', cancelLabel =
 export function promptDialog({title, label, value = '', placeholder = '', multiline = false, okLabel = '保存'}) {
   return new Promise((resolve) => {
     let settled = false;
-    const finish = (result) => { if (settled) return; settled = true; resolve(result); if ($('#modal-backdrop') && !$('#modal-backdrop').hidden) closeModal(); };
+    let layer = null;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+      if (layer) layer.close('choice');
+    };
     const field = multiline
       ? '<textarea data-input placeholder="' + esc(placeholder) + '">' + esc(value) + '</textarea>'
       : '<input type="text" data-input value="' + esc(value) + '" placeholder="' + esc(placeholder) + '" />';
-    openModal({
+    layer = openDialogLayer({
       title,
       body: '<label class="col" style="gap:8px"><span class="note">' + esc(label || '') + '</span>' + field + '</label>',
-      footer: '<button class="btn ghost" data-cancel>取消</button><button class="btn primary" data-ok>' + esc(okLabel) + '</button>',
+      footer: '<button class="btn ghost" data-cancel type="button">取消</button><button class="btn primary" data-ok type="button">' + esc(okLabel) + '</button>',
       onMount: (box) => {
         const input = $('[data-input]', box);
         if (input) { input.focus(); input.select && input.select(); }
@@ -922,7 +989,7 @@ export function promptDialog({title, label, value = '', placeholder = '', multil
         $('[data-cancel]', box).addEventListener('click', () => finish(null));
         if (input && !multiline) input.addEventListener('keydown', (event) => { if (event.key === 'Enter') finish(input.value); });
       },
-      onClose: () => finish(null)
+      onClose: () => { if (!settled) { settled = true; resolve(null); } },
     });
   });
 }
@@ -941,6 +1008,7 @@ export function contextMenu(x, y, items) {
       (item.icon ? icon(item.icon, 17) : '') + '<span>' + esc(item.label) + '</span></button>';
   }).join('');
   menu.hidden = false;
+  notifyBackAvailability();
   menu.style.left = '0px';
   menu.style.top = '0px';
   const rect = menu.getBoundingClientRect();
@@ -956,11 +1024,12 @@ export function contextMenu(x, y, items) {
       if (item && item.onClick) item.onClick();
     });
   });
+  notifyBackAvailability();
 }
 
 export function closeContextMenu() {
   const menu = $('#ctx-menu');
-  if (menu) menu.hidden = true;
+  if (menu && !menu.hidden) { menu.hidden = true; notifyBackAvailability(); }
 }
 
 // 安卓首次启动跟随系统语言：中文系统保持原文案，英文 / 繁体系统自动切到对应内置包。
@@ -1004,6 +1073,11 @@ export function applySettings(settings) {
   const root = document.documentElement;
   root.dataset.theme = state.settings.theme || 'violet';
   root.dataset.scheme = state.settings.color_scheme === 'light' ? 'light' : 'dark';
+  root.dataset.ui = ['md3', 'miuix', 'fluent'].includes(state.settings.ui_system) ? state.settings.ui_system : 'md3';
+  const sysReduced = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const motion = state.settings.motion_character === 'reduced' || sysReduced ? 'reduced'
+    : state.settings.motion_character === 'expressive' ? 'expressive' : 'smooth';
+  root.dataset.motion = motion;
   root.style.setProperty('--player-radius', (Number(state.settings.player_radius) || 0) + 'px');
   // 竖屏底部 dock 的磨砂强度（Liquid Glass；0 = 近乎实心，40 = 强模糊）
   root.style.setProperty('--dock-blur', Math.max(0, Math.min(48, Number(state.settings.dock_blur) || 0)) + 'px');
@@ -1069,6 +1143,11 @@ export async function refreshConnection() {
 
 // ---------------------------------------------------------------- 路由
 export const ROUTE_META = {
+  home: {title: '主页', subtitle: '今日推荐 · 曲库 · 歌手 · 搜索', icon: 'home'},
+  recent: {title: '最近播放', subtitle: '按最近播放时间排列', icon: 'clock'},
+  stats: {title: '听歌统计', subtitle: '听歌时长、趋势与常听排行', icon: 'equalizer'},
+  more: {title: '全部功能', subtitle: '所有页面与插件入口', icon: 'more'},
+  plugin: {title: '插件功能', subtitle: '插件独立页面', icon: 'plugin'},
   library: {title: '曲库', subtitle: '本地音乐与在线曲目', icon: 'library'},
   search: {title: '搜索', subtitle: '跨音源搜索并折叠同一首歌', icon: 'search'},
   playlists: {title: '歌单', subtitle: '从本地曲库或在线音源同步', icon: 'playlist'},
@@ -1082,10 +1161,10 @@ export const ROUTE_META = {
   settings: {title: '设置', subtitle: '主题、音源、插件与播放体验', icon: 'settings'}
 };
 
-// 侧边栏导航项（顺序即展示顺序；哪些进「更多」由设置 sidebar.nav_more 决定）
+// 宿主核心导航项（只含宿主页面；插件入口由 /music/plugins 的 sidebar 元数据动态生成）
 export const NAV_ITEMS = [
-  'library', 'search', 'playlists', 'albums', 'artists',
-  'mv', 'downloads', 'import', 'convert', 'discover', 'settings'
+  'home', 'library', 'search', 'discover',
+  'playlists', 'albums', 'artists', 'mv', 'downloads', 'import', 'settings'
 ];
 
 // ---------------------------------------------------------------- 竖屏导航结构
@@ -1094,65 +1173,162 @@ export const NAV_ITEMS = [
 //   曲库页顶部标签 = 曲库 / 歌单 / 专辑 / 歌手 / MV
 //   顶栏「更多」   = 下载 / 导入
 // 桌面横屏（>900）完全走原来的侧边栏，不受影响。
-export const HANDHELD_TABS = ['library', 'search', 'discover', 'settings'];
+export const HANDHELD_TABS = ['home', 'library', 'search', 'discover', 'settings'];
 export const LIBRARY_SUBTABS = ['library', 'playlists', 'albums', 'artists', 'mv'];
 const handheldQuery = window.matchMedia('(max-width: 900px)');
 export function isHandheld() { return handheldQuery.matches; }
 
-// 「更多」分组的展开状态（纯 UI 状态，不持久化；当前路由落在分组内时会自动展开）
-let navMoreOpen = false;
+// v0.21：插件侧边栏入口完全由 /music/plugins 的 sidebar 元数据动态生成（不写死内置插件）
+let navPlugins = [];
+let navPluginsAt = 0;
+let navPluginsLoading = false;
+let navPluginsKey = '';
 let navRenderSig = '';
+let activePluginKey = '';
+
+function navPluginStateKey(list) {
+  return JSON.stringify((list || []).map((p) => [
+    p.id, p.enabled !== false, p.sidebar && p.sidebar.enabled === true,
+    p.sidebar && p.sidebar.order, p.sidebar && p.sidebar.title,
+    p.sidebar && (p.sidebar.icon_svg || p.sidebar.icon), p.icon, p.name, p.version,
+  ]));
+}
+
+async function loadNavPlugins(force = false) {
+  if (navPluginsLoading) return;
+  if (!force && navPluginsAt && Date.now() - navPluginsAt < 8000) return;
+  navPluginsLoading = true;
+  try {
+    const result = await api('GET', '/music/plugins');
+    if (result.code === 0 && result.data) {
+      const list = Array.isArray(result.data.plugins) ? result.data.plugins : [];
+      const key = navPluginStateKey(list);
+      navPlugins = list;
+      navPluginsAt = Date.now();
+      if (key !== navPluginsKey) {
+        navPluginsKey = key;
+        navRenderSig = '';
+        renderNav();
+      }
+    }
+  } catch (error) { /* 插件列表暂不可得不影响导航 */ }
+  finally { navPluginsLoading = false; }
+}
+
+export function refreshNavPlugins() {
+  navPluginsAt = 0;
+  navPluginsKey = '';
+  loadNavPlugins(true);
+  renderNav();
+}
+
+function navModel() {
+  return buildNavModel({
+    plugins: navPlugins,
+    hidden: Array.isArray(state.settings.nav_hidden) ? state.settings.nav_hidden : [],
+    mode: isHandheld() ? 'mobile' : 'desktop',
+  });
+}
 
 function navItemHtml(route) {
   const meta = ROUTE_META[route] || {title: route, icon: 'music'};
   return '<button class="nav-item" data-route="' + route + '" data-label="' + esc(meta.title) + '" title="' + esc(meta.title) + '">' +
-    icon(meta.icon || 'music', 19) + '<span>' + esc(meta.title) + '</span></button>';
+    icon(meta.icon || 'music', 19) + '<span class="nav-label">' + esc(meta.title) + '</span></button>';
 }
 
-function navMoreList() {
-  const list = Array.isArray(state.settings.nav_more) ? state.settings.nav_more : [];
-  return NAV_ITEMS.filter((route) => list.indexOf(route) >= 0);
+function pluginNavItemHtml(entry) {
+  const routePlugin = state.route === 'plugin' && state.routeParams ? String(state.routeParams.id || '') : '';
+  const active = (activePluginKey && activePluginKey === entry.id) || (!!routePlugin && String(entry.pluginId) === routePlugin);
+  return '<button class="nav-item nav-plugin' + (active ? ' active' : '') + '" type="button" data-plugin-nav="' +
+    esc(entry.pluginId) + '" data-plugin-key="' + esc(entry.id) + '" data-plugin-title="' + esc(entry.title) +
+    '" data-label="' + esc(entry.title) + '" title="' + esc(entry.title) + '">' +
+    pluginIconMarkup(entry.icon, 19) + '<span class="nav-label">' + esc(entry.title) + '</span></button>';
 }
 
-// 重建侧边栏导航：主分组 + 可选「更多」分组（折叠时点击「更多」临时展开）
+function allFunctionsBodyHtml(model) {
+  const rows = model.all.map((entry) => {
+    if (entry.kind === 'plugin') {
+      return '<button class="fn-item" type="button" data-plugin-nav="' + esc(entry.pluginId) +
+        '" data-plugin-key="' + esc(entry.id) + '" data-plugin-title="' + esc(entry.title) + '">' +
+        pluginIconMarkup(entry.icon, 20) + '<span class="fn-text"><strong>' + esc(entry.title) + '</strong>' +
+        '<span>插件功能' + (entry.hidden ? ' · 已从导航隐藏' : '') + '</span></span>' +
+        (entry.hidden ? '<span class="fn-tag">已隐藏</span>' : '') + '</button>';
+    }
+    const meta = ROUTE_META[entry.route] || {title: entry.id, icon: 'music'};
+    const sub = entry.group === 'secondary' ? '更多功能' : (entry.id === 'home' ? '默认首页' : '');
+    return '<button class="fn-item" type="button" data-route="' + esc(entry.route) + '">' +
+      icon(meta.icon || 'music', 20) + '<span class="fn-text"><strong>' + esc(meta.title) + '</strong>' +
+      (sub ? '<span>' + esc(sub) + '</span>' : '') + '</span>' +
+      (entry.hidden ? '<span class="fn-tag">已隐藏</span>' : '<span class="fn-arrow">' + icon('chevronRight', 16) + '</span>') +
+      '</button>';
+  }).join('');
+  return '<div class="fn-list">' + rows + '</div>' +
+    '<p class="note fn-note">隐藏的按钮会从侧边栏 / 底栏消失，但仍可在这里和设置里重新打开；「设置」固定不可隐藏。</p>';
+}
+
+/** 「全部功能」是真实页面 #more（不是弹窗）；插件入口打开独立页面 #plugin/<id> */
+export function openAllFunctions() {
+  navigate('more');
+}
+
+export function openPluginPanel(pluginId, title = '', pluginKey = '') {
+  if (!pluginId) return;
+  navigate('plugin', { id: pluginId, title: title || '', key: pluginKey || '' });
+}
+
+function markNavActive() {
+  const navHost = $('#nav');
+  if (!navHost) return;
+  const routePlugin = state.route === 'plugin' && state.routeParams ? String(state.routeParams.id || '') : '';
+  $$('.nav-plugin', navHost).forEach((node) => {
+    node.classList.toggle('active',
+      (!!activePluginKey && node.dataset.pluginKey === activePluginKey) ||
+      (!!routePlugin && node.dataset.pluginNav === routePlugin));
+  });
+}
+
+// 重建侧边栏 / 底栏导航：核心项来自宿主，插件项来自 buildNavModel 动态生成
 export function renderNav() {
   const nav = $('#nav');
   if (!nav) return;
+  nav._indicatorTarget = null;
+  if (!navPluginsAt) loadNavPlugins();
+  else if (Date.now() - navPluginsAt > 15000) loadNavPlugins(true);
+  const model = navModel();
   if (isHandheld()) {
-    nav.innerHTML = HANDHELD_TABS.map(navItemHtml).join('');
+    nav.innerHTML = model.dock.map((entry) => navItemHtml(entry.route)).join('');
     bindNavItems(nav);
+    const moreBtn = $('#btn-more');
+    if (moreBtn) moreBtn.hidden = false;
     navRenderSig = navSignature();
     renderSubnav();
+    scheduleNavIndicator(nav, true);
+    notifyBackAvailability();
     return;
   }
-  const extra = navMoreList();
-  const primary = NAV_ITEMS.filter((route) => extra.indexOf(route) < 0);
-  const activeInMore = extra.indexOf(state.route) >= 0;
-  const open = extra.length > 0 && (navMoreOpen || activeInMore);
-  let html = primary.map(navItemHtml).join('');
-  if (extra.length) {
-    html += '<button class="nav-item nav-more-toggle' + (open ? ' open' : '') + '" id="nav-more-toggle" title="更多功能">' +
-      icon('more', 19) + '<span>更多</span>' + icon('chevronDown', 16, 'nav-more-caret') + '</button>' +
-      '<div class="nav-more" id="nav-more"' + (open ? '' : ' hidden') + '>' + extra.map(navItemHtml).join('') + '</div>';
-  }
-  nav.innerHTML = html;
+  // v0.21 rev：所有「未隐藏」的按钮都直接显示在侧栏（不再把二级项/插件项折叠进更多）；
+  // 「更多」固定作为进入全部功能页面的入口放在设置上方。
+  const primaryVisible = model.all.filter((e) => e.kind === 'core' && e.group === 'primary' && e.id !== 'settings' && !e.hidden);
+  const pluginVisible = model.all.filter((e) => e.kind === 'plugin' && !e.hidden);
+  const secondaryVisible = model.all.filter((e) => e.kind === 'core' && e.group === 'secondary' && !e.hidden);
+  const ordered = [...primaryVisible, ...pluginVisible, ...secondaryVisible];
+  const items = ordered.map((entry) => (
+    entry.kind === 'plugin' ? pluginNavItemHtml(entry) : navItemHtml(entry.route)
+  )).join('');
+  const moreHtml = '<button class="nav-item nav-all-btn' + (state.route === 'more' ? ' active' : '') + '" id="nav-all-btn" type="button" title="全部功能（含已隐藏入口）">' +
+    icon('more', 19) + '<span class="nav-label">更多' +
+      (model.hidden.length ? '<em class="nav-more-badge">' + model.hidden.length + '</em>' : '') + '</span></button>';
+  const settingsHtml = navItemHtml('settings');
+  nav.innerHTML = items + moreHtml + settingsHtml;
   bindNavItems(nav);
-  // 桌面分支也要同步一次：从竖屏转到横屏（>900）时走的就是这条路径，
-  // 不同步的话竖屏留下的二级标签会一直挂在页面上
+  hydratePluginIcons(nav);
+  const allBtn = $('#nav-all-btn', nav);
+  if (allBtn) allBtn.addEventListener('click', () => openAllFunctions());
   renderSubnav();
-  const moreButton = $('#nav-more-toggle', nav);
-  if (moreButton) {
-    moreButton.classList.toggle('has-active', activeInMore);
-    moreButton.addEventListener('click', () => {
-      navMoreOpen = !navMoreOpen;
-      const app = $('#app');
-      // 折叠成图标栏时，展开「更多」需要临时把侧边栏撑开，否则只看到一排图标
-      if (app && app.classList.contains('rail')) app.classList.toggle('more-open', navMoreOpen && !activeInMore);
-      navRenderSig = '';
-      renderNav();
-    });
-  }
+  markNavActive();
   navRenderSig = navSignature();
+  scheduleNavIndicator(nav, true);
+  notifyBackAvailability();
 }
 
 function bindNavItems(nav) {
@@ -1162,12 +1338,291 @@ function bindNavItems(nav) {
     const inLibraryGroup = handheld && LIBRARY_SUBTABS.indexOf(state.route) >= 0;
     button.classList.toggle('active',
       button.dataset.route === state.route || (inLibraryGroup && button.dataset.route === 'library'));
-    button.addEventListener('click', () => {
-      navMoreOpen = false;
+    button.addEventListener('click', (event) => {
+      if (nav._suppressClickUntil && performance.now() < nav._suppressClickUntil) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return;
+      }
       const app = $('#app');
       if (app) app.classList.remove('more-open');
       navigate(button.dataset.route);
     });
+  });
+  $$('.nav-item[data-plugin-nav]', nav).forEach((button) => {
+    button.addEventListener('click', () => {
+      const app = $('#app');
+      if (app) app.classList.remove('more-open');
+      navigate('plugin', { id: button.dataset.pluginNav, title: button.dataset.pluginTitle || '', key: button.dataset.pluginKey || '' });
+    });
+  });
+}
+
+
+// ---------------------------------------------------------------- 竖屏 Dock 手势（FlClash 风格）
+// 按住：整个 Dock 微膨胀抬升；横向拖动：选中胶囊跟着手指滑到经过的页签（不切页）；
+// 松手：切到预览页签并弹性落位；取消 / 拖出范围：回弹到当前页签。
+function bindDockGestures() {
+  const nav = $('#nav');
+  if (!nav || nav._dockGesturesBound) return;
+  nav._dockGesturesBound = true;
+  let gesture = null;
+
+  const dockEl = () => nav.closest('.sidebar');
+
+  const previewAt = (x) => {
+    const navRect = nav.getBoundingClientRect();
+    if (x < navRect.left - 20 || x > navRect.right + 20) return null;
+    const items = $$('.nav-item[data-route]', nav);
+    let best = null;
+    let bestDist = Infinity;
+    for (const item of items) {
+      const r = item.getBoundingClientRect();
+      const dist = Math.abs(x - (r.left + r.width / 2));
+      if (dist < bestDist) { bestDist = dist; best = item; }
+    }
+    return best;
+  };
+
+  const setPreview = (item) => {
+    if (!gesture || gesture.preview === item) return;
+    if (gesture.preview) gesture.preview.classList.remove('dock-preview');
+    gesture.preview = item;
+    if (item) item.classList.add('dock-preview');
+    nav._indicatorTarget = item || null;
+    syncNavIndicator(nav, { animate: true });
+    if (item && gesture.lastVibrated !== item) {
+      gesture.lastVibrated = item;
+      try { if (typeof navigator.vibrate === 'function') navigator.vibrate(6); } catch (error) { /* 不支持震动 */ }
+    }
+  };
+
+  const detach = () => {
+    window.removeEventListener('pointermove', onMove, true);
+    window.removeEventListener('pointerup', onUp, true);
+    window.removeEventListener('pointercancel', onCancel, true);
+  };
+
+  const finish = (cancelled) => {
+    if (!gesture) return;
+    const g = gesture;
+    gesture = null;
+    detach();
+    const dock = dockEl();
+    if (dock) dock.classList.remove('dock-pressing');
+    nav.classList.remove('dock-dragging');
+    if (g.preview) g.preview.classList.remove('dock-preview');
+    nav._indicatorTarget = null;
+    if (g.dragging) {
+      // 拖动松手后浏览器可能还补发一次 click：短暂屏蔽，避免二次跳转
+      nav._suppressClickUntil = performance.now() + 380;
+      if (!cancelled && g.preview && g.preview.dataset.route) {
+        const app = $('#app');
+        if (app) app.classList.remove('more-open');
+        navigate(g.preview.dataset.route);
+        return;
+      }
+      syncNavIndicator(nav, { animate: true });
+      return;
+    }
+    syncNavIndicator(nav, { animate: true });
+  };
+
+  function onMove(event) {
+    if (!gesture || event.pointerId !== gesture.id) return;
+    const dx = event.clientX - gesture.startX;
+    const dy = event.clientY - gesture.startY;
+    if (!gesture.dragging) {
+      if (Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(dy) * 1.15) {
+        gesture.dragging = true;
+        nav.classList.add('dock-dragging');
+        try { if (nav.setPointerCapture) nav.setPointerCapture(event.pointerId); } catch (error) { /* 忽略 */ }
+      } else {
+        return;
+      }
+    }
+    if (event.cancelable) event.preventDefault();
+    setPreview(previewAt(event.clientX));
+  }
+
+  function onUp(event) {
+    if (!gesture || event.pointerId !== gesture.id) return;
+    finish(false);
+  }
+
+  function onCancel(event) {
+    if (!gesture || event.pointerId !== gesture.id) return;
+    finish(true);
+  }
+
+  nav.addEventListener('pointerdown', (event) => {
+    if (!isHandheld()) return;
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    const item = event.target && event.target.closest ? event.target.closest('.nav-item[data-route]') : null;
+    if (!item) return;
+    if (gesture) finish(true);
+    gesture = {
+      id: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      item,
+      preview: null,
+      dragging: false,
+      lastVibrated: null,
+    };
+    const dock = dockEl();
+    if (dock) dock.classList.add('dock-pressing');
+    window.addEventListener('pointermove', onMove, true);
+    window.addEventListener('pointerup', onUp, true);
+    window.addEventListener('pointercancel', onCancel, true);
+  });
+}
+
+// ---------------------------------------------------------------- 导航指示块（Q 弹滑动）
+// 选中色块 / Fluent 细线是独立元素，切换页面时按非线性曲线滑到目标按钮并带一点拉伸回弹。
+function ensureNavIndicator(nav) {
+  let ind = nav.querySelector(':scope > .nav-indicator');
+  if (!ind) {
+    ind = document.createElement('span');
+    ind.className = 'nav-indicator';
+    ind.setAttribute('aria-hidden', 'true');
+    nav.appendChild(ind);
+  }
+  return ind;
+}
+
+function indicatorTargetRect(nav, active) {
+  const navRect = nav.getBoundingClientRect();
+  const rect = active.getBoundingClientRect();
+  const left = rect.left - navRect.left + nav.scrollLeft;
+  const top = rect.top - navRect.top + nav.scrollTop;
+  const style = getComputedStyle(nav);
+  const horizontal = style.flexDirection === 'row' || nav.classList.contains('nav-horizontal');
+  const theme = document.documentElement.dataset.ui || 'md3';
+  if (horizontal && isHandheld()) {
+    // FlClash 风格悬浮 Dock：选中胶囊宽于图标+文字内容、并严格居中于该项 slot
+    // （72–88px 宽、44–52px 高；不再比 slot 宽太多，避免视觉上盖住隔壁页签）
+    const width = Math.min(88, Math.max(72, rect.width - 4));
+    const height = Math.min(52, Math.max(44, rect.height - 4));
+    return {
+      left: left + (rect.width - width) / 2,
+      top: top + (rect.height - height) / 2,
+      width, height, horizontal: true,
+    };
+  }
+  if (theme === 'fluent') {
+    // Fluent：一条圆润的细线（侧栏在左缘竖直，底栏在底部水平），不再是尖锐厚条
+    if (horizontal) {
+      const width = Math.min(20, Math.max(10, rect.width - 18));
+      return { left: left + (rect.width - width) / 2, top: top + rect.height - 5, width, height: 3, horizontal };
+    }
+    const height = Math.max(16, rect.height - 20);
+    return { left: left + 2, top: top + (rect.height - height) / 2, width: 4, height, horizontal };
+  }
+  const padX = horizontal ? 5 : 3;
+  const padY = horizontal ? 5 : 3;
+  return { left: left + padX, top: top + padY, width: Math.max(8, rect.width - padX * 2), height: Math.max(8, rect.height - padY * 2), horizontal };
+}
+
+function applyIndicatorRect(ind, r) {
+  ind.style.width = r.width + 'px';
+  ind.style.height = r.height + 'px';
+  ind.style.transform = 'translate3d(' + r.left + 'px,' + r.top + 'px,0)';
+}
+
+function syncNavIndicator(nav, { animate = true } = {}) {
+  if (!nav || !nav.isConnected) return;
+  const active = (nav._indicatorTarget && nav._indicatorTarget.isConnected)
+    ? nav._indicatorTarget
+    : nav.querySelector('.nav-item.active');
+  const ind = ensureNavIndicator(nav);
+  if (!active) {
+    ind.style.opacity = '0';
+    nav._indicatorRect = null;
+    return;
+  }
+  const target = indicatorTargetRect(nav, active);
+  const prev = nav._indicatorRect || null;
+  ind.style.opacity = '1';
+  const theme = document.documentElement.dataset.ui || 'md3';
+  const same = prev && Math.abs(prev.left - target.left) < 0.5 && Math.abs(prev.top - target.top) < 0.5
+    && Math.abs(prev.width - target.width) < 0.5 && Math.abs(prev.height - target.height) < 0.5;
+  const dock = isHandheld() && !!nav.closest('.sidebar');
+  const dragging = nav.classList.contains('dock-dragging');
+  const sizeChanged = !prev || Math.abs(prev.width - target.width) > 0.5 || Math.abs(prev.height - target.height) > 0.5;
+  nav._indicatorRect = target;
+  if (ind.getAnimations) ind.getAnimations().forEach((anim) => anim.cancel());
+  if (!animate || !prev || same || sizeChanged) {
+    // 首次出现 / 尺寸变化（旋屏、字号缩放）：直接落位，不播宽高动画
+    ind.style.transition = 'none';
+    applyIndicatorRect(ind, target);
+    ind.style.borderRadius = '999px';
+    return;
+  }
+  if (dock) {
+    // 竖屏 Dock：同一 Dock 内所有 tab 的胶囊宽高一致，只位移 transform —— 全程走合成器，不触发布局
+    ind.style.borderRadius = '999px';
+    if (dragging) {
+      // 拖动预览：用 CSS transition 改 transform。CSS 会从「当前视觉位置」直接重定向，
+      // 快速划过多项时不会像 cancel + 重播那样跳回去，手感更跟手
+      ind.style.transition = 'transform 100ms cubic-bezier(.2, .8, .2, 1)';
+      applyIndicatorRect(ind, target);
+      return;
+    }
+    ind.style.transition = 'none';
+    applyIndicatorRect(ind, target);
+    if (typeof ind.animate === 'function') {
+      ind.animate([
+        { transform: 'translate3d(' + prev.left + 'px,' + prev.top + 'px,0)' },
+        { transform: 'translate3d(' + target.left + 'px,' + target.top + 'px,0)' },
+      ], { duration: 280, easing: 'cubic-bezier(.3,1.22,.36,1)', fill: 'none' });
+    }
+    return;
+  }
+  const dx = target.left - prev.left;
+  const dy = target.top - prev.top;
+  const horizontalMove = Math.abs(dx) >= Math.abs(dy);
+  // Fluent 细线只做平滑滑动；桌面侧栏保留原有的拉伸回弹
+  const q = theme === 'fluent' ? 0 : 1;
+  const stretchW = q ? Math.min(1.16, 1 + Math.min(0.16, Math.abs(dx) / Math.max(140, target.width * 6))) : 1;
+  const stretchH = q ? Math.min(1.14, 1 + Math.min(0.14, Math.abs(dy) / Math.max(180, target.height * 4))) : 1;
+  const over = q ? 0.055 : 0;
+  const frames = q ? [
+    { transform: 'translate3d(' + prev.left + 'px,' + prev.top + 'px,0)', width: prev.width + 'px', height: prev.height + 'px', offset: 0 },
+    { transform: 'translate3d(' + (prev.left + dx * 0.78) + 'px,' + (prev.top + dy * 0.78) + 'px,0)',
+      width: (target.width * (horizontalMove ? stretchW : 0.97)) + 'px',
+      height: (target.height * (horizontalMove ? 0.96 : stretchH)) + 'px', offset: 0.64 },
+    { transform: 'translate3d(' + (target.left + dx * over) + 'px,' + (target.top + dy * over) + 'px,0)',
+      width: (target.width * (horizontalMove ? 1.02 : 1)) + 'px', height: (target.height * (horizontalMove ? 1 : 1.02)) + 'px', offset: 0.84 },
+    { transform: 'translate3d(' + target.left + 'px,' + target.top + 'px,0)', width: target.width + 'px', height: target.height + 'px', offset: 1 },
+  ] : [
+    { transform: 'translate3d(' + prev.left + 'px,' + prev.top + 'px,0)', width: prev.width + 'px', height: prev.height + 'px', offset: 0 },
+    { transform: 'translate3d(' + (prev.left + dx * 0.86) + 'px,' + (prev.top + dy * 0.86) + 'px,0)',
+      width: (prev.width + (target.width - prev.width) * 0.86) + 'px', height: (prev.height + (target.height - prev.height) * 0.86) + 'px', offset: 0.72 },
+    { transform: 'translate3d(' + target.left + 'px,' + target.top + 'px,0)', width: target.width + 'px', height: target.height + 'px', offset: 1 },
+  ];
+  applyIndicatorRect(ind, target);
+  ind.style.borderRadius = '999px';
+  if (typeof ind.animate === 'function') {
+    ind.animate(frames, {
+      duration: theme === 'fluent' ? 340 : 520,
+      easing: theme === 'fluent' ? 'cubic-bezier(.22,.9,.24,1)' : 'cubic-bezier(.2,.86,.24,1)',
+      fill: 'none',
+    });
+  }
+}
+
+function scheduleNavIndicator(nav, animate = true) {
+  if (!nav) return;
+  // 同一帧内可能被 renderNav / navigate / resize 连续调度多次：合并成一次，
+  // 否则第二次 sync 看到 rect 相同会把第一次刚起播的滑动动画立刻 cancel 掉。
+  if (nav._indicatorRaf) cancelAnimationFrame(nav._indicatorRaf);
+  if (nav._indicatorTimer) clearTimeout(nav._indicatorTimer);
+  nav._indicatorRaf = requestAnimationFrame(() => {
+    nav._indicatorRaf = 0;
+    syncNavIndicator(nav, { animate });
+    // 侧栏宽度过渡（300–420ms）结束后再按最终布局对齐一次
+    nav._indicatorTimer = setTimeout(() => syncNavIndicator(nav, { animate: true }), 360);
   });
 }
 
@@ -1199,7 +1654,11 @@ export function renderSubnav() {
 }
 
 function navSignature() {
-  return JSON.stringify([state.settings.nav_more || [], state.route, !!state.settings.sidebar_collapsed]);
+  return JSON.stringify([
+    state.route, !!state.settings.sidebar_collapsed, isHandheld(),
+    Array.isArray(state.settings.nav_hidden) ? state.settings.nav_hidden : [],
+    navPluginsKey, activePluginKey, state.settings.ui_system || 'md3',
+  ]);
 }
 
 // 侧边栏折叠（图标栏）状态 + 折叠按钮图标
@@ -1219,6 +1678,10 @@ export function applySidebarChrome() {
     button.title = collapsed ? '展开侧边栏' : '收起侧边栏';
   }
   if (navRenderSig !== navSignature()) renderNav();
+  else {
+    const navHost = $('#nav');
+    if (navHost) scheduleNavIndicator(navHost, true);
+  }
 }
 
 // ---------------------------------------------------------------- 页面转场
@@ -1260,7 +1723,18 @@ function playViewEnter(root, route, params) {
 }
 
 export function navigate(route, params = {}) {
-  if (!VIEWS[route] && route !== 'settings') route = 'library';
+  if (!VIEWS[route] && route !== 'settings') route = 'home';
+  // 插件页面是真实页面（不是弹窗）：记录来源页，返回时回到来源（深链回全部功能）
+  if (route === 'plugin') {
+    const prevRoute = state.route;
+    if (prevRoute !== 'plugin') {
+      state.pluginOrigin = { route: prevRoute, params: Object.assign({}, state.routeParams || {}) };
+    } else if (!state.pluginOrigin || state.pluginOrigin.route === 'plugin') {
+      state.pluginOrigin = { route: 'more', params: {} };
+    }
+  } else {
+    state.pluginOrigin = null;
+  }
   state.route = route;
   state.routeParams = params || {};
   renderNav();
@@ -1284,6 +1758,9 @@ export function navigate(route, params = {}) {
   const sidebar = $('#sidebar');
   if (sidebar) sidebar.classList.remove('open');
   syncHash();
+  notifyBackAvailability();
+  const navHost = $('#nav');
+  if (navHost) scheduleNavIndicator(navHost, true);
 }
 
 export function setTopbarActions(html, onMount = null) {
@@ -1336,7 +1813,7 @@ function parseHash() {
       return part;
     }
   });
-  const route = parts[0] && (VIEWS[parts[0]] || parts[0] === 'settings') ? parts[0] : 'library';
+  const route = parts[0] && (VIEWS[parts[0]] || parts[0] === 'settings') ? parts[0] : 'home';
   const params = parts[1] ? {id: parts[1], sub: parts[2] || ''} : {};
   return {route, params};
 }
@@ -1383,11 +1860,35 @@ function isPageHidden() {
   return typeof document !== 'undefined' && !!document.hidden;
 }
 
+// 本地听歌时长统计：累积到 5 秒写一次 localStorage，避免每次 timeupdate 都写盘
+let listenLastPos = 0;
+let listenPending = 0;
+let listenPendingItem = null;
+function flushListenPending() {
+  if (listenPending > 0.2) {
+    try { noteListenDelta(Math.min(30, listenPending), listenPendingItem); } catch (error) { /* 忽略 */ }
+  }
+  listenPending = 0;
+  listenPendingItem = null;
+}
+function trackListenProgress(audio) {
+  const pos = audio.currentTime || 0;
+  if (audio.paused || audio.seeking) { listenLastPos = pos; return; }
+  const delta = pos - listenLastPos;
+  listenLastPos = pos;
+  // 跳转进度 / 切歌后跳变：不计入时长
+  if (delta <= 0 || delta > 1.6) return;
+  if (!listenPendingItem && player.current) listenPendingItem = player.current;
+  listenPending += delta;
+  if (listenPending >= 5) flushListenPending();
+}
+
 function onAudioProgress(event) {
   // 预取元素也会有 timeupdate：只认当前播放元素，别让进度被另一首覆盖
   if (event && event.currentTarget && event.currentTarget !== player.audio) return;
   const audio = player.audio;
   if (!audio) return;
+  trackListenProgress(audio);
   player.position = (audio.currentTime || 0) * 1000;
   player.duration = (audio.duration && isFinite(audio.duration)) ? audio.duration * 1000 : player.duration;
   renderProgress();
@@ -1535,6 +2036,7 @@ export async function playItem(item, {quality = undefined, autoplay = true} = {}
   // 显示暂停，而不是「正在播放新歌但没声音」。新音频起来后 play 事件会再置 true。
   player.playing = false;
   player.current = item;
+  try { noteTrackStart(item); notePlayStarted(item); } catch (error) { /* 统计失败不影响播放 */ }
   player.base = null;
   player.quality = quality === undefined ? defaultQualityFor(item) : quality;
   player.lyric = [];
@@ -2071,11 +2573,13 @@ export function renderPlayerPage() {
 export function openQueueDrawer() {
   player.queueOpen = true;
   renderQueue();
+  notifyBackAvailability();
 }
 export function closeQueueDrawer() {
   if (!player.queueOpen) return;
   player.queueOpen = false;
   renderQueue();
+  notifyBackAvailability();
 }
 
 let ppSwitchTimer = null;
@@ -2186,6 +2690,7 @@ export function openPlayerPage() {
   renderPlayerPage();
   renderProgress();
   renderLyrics();
+  notifyBackAvailability();
   // 第一次进播放页时提示一次「点空白处切换两种模式」
   try {
     if (!localStorage.getItem(PP_MODE_HINT_KEY)) {
@@ -2206,6 +2711,7 @@ export function closePlayerPage() {
   // 移除 .open：触发「打开态 → 关闭态」过渡，结束后再真正隐藏，动画不被中途打断
   page.classList.remove('open');
   if (playerPageCloseTimer) clearTimeout(playerPageCloseTimer);
+  notifyBackAvailability();
   playerPageCloseTimer = setTimeout(() => {
     playerPageCloseTimer = null;
     const current = $('#player-page');
@@ -2494,6 +3000,7 @@ function openQualityMenu() {
   }
   menu.innerHTML = rows.join('');
   menu.hidden = false;
+  notifyBackAvailability();
   $$('[data-quality]', menu).forEach((button) => {
     button.addEventListener('click', () => {
       const value = button.dataset.quality;
@@ -2506,6 +3013,7 @@ function openQualityMenu() {
 export function closeQualityMenu() {
   const menu = $('#quality-menu');
   if (menu) menu.hidden = true;
+  notifyBackAvailability();
 }
 
 // ---------------------------------------------------------------- 播放控制
@@ -2669,6 +3177,7 @@ export function openMvStage(mv) {
   mvStage.open = true;
   mvStage.mv = mv;
   mvStage.quality = '';
+  notifyBackAvailability();
   mvStage.token = (mvStage.token || 0) + 1;
   closeMvQualityMenu();
   stage.hidden = false;
@@ -2718,6 +3227,7 @@ export function closeMvStage({restore = true} = {}) {
   mvStage.open = false;
   mvStage.mv = null;
   mvStage.resumeMusic = false;
+  notifyBackAvailability();
   if (mvStage.keyHandler) {
     document.removeEventListener('keydown', mvStage.keyHandler);
     mvStage.keyHandler = null;
@@ -2897,6 +3407,7 @@ function renderMvStage({seek = 0, resume = true, force = false} = {}) {
 function closeMvQualityMenu() {
   const menu = $('#mv-quality-menu');
   if (menu) menu.hidden = true;
+  notifyBackAvailability();
 }
 
 function openMvQualityMenu() {
@@ -2932,6 +3443,7 @@ function openMvQualityMenu() {
   }
   menu.innerHTML = rows.join('');
   menu.hidden = false;
+  notifyBackAvailability();
   $$('[data-mv-quality]', menu).forEach((button) => {
     button.addEventListener('click', (event) => {
       event.stopPropagation();
@@ -3232,6 +3744,7 @@ async function gaplessAdvance() {
   const token = ++player.token;
   player.index = index;
   player.current = item;
+  try { noteTrackStart(item); notePlayStarted(item); } catch (error) { /* 统计失败不影响播放 */ }
   player.base = base;
   player.serverLoaded = !!base;
   player.quality = quality;
@@ -3658,30 +4171,25 @@ function bindPlayerUi() {
 function bindNav() {
   renderNav();
   applySidebarChrome();
+  bindDockGestures();
   const railToggle = $('#btn-rail');
   if (railToggle) {
     railToggle.addEventListener('click', () => {
       const next = !state.settings.sidebar_collapsed;
-      navMoreOpen = false;
       saveSettings({sidebar_collapsed: next});
     });
   }
   const toggle = $('#btn-nav');
   if (toggle) toggle.addEventListener('click', () => { const sidebar = $('#sidebar'); if (sidebar) sidebar.classList.toggle('open'); });
 
-  // 竖屏顶栏右上角的「更多」：下载 / 导入这类低频入口收在这里
+  // 竖屏顶栏右上角的「更多」：打开「全部功能」（含二级入口、插件入口与已隐藏项）
   const moreButton = $('#btn-more');
   if (moreButton) {
     moreButton.innerHTML = icon('more', 20);
+    moreButton.title = '全部功能';
     moreButton.addEventListener('click', (event) => {
-      // 必须阻止冒泡：document 上的点击监听会在本次点击结束时把刚打开的菜单关掉
       event.stopPropagation();
-      const rect = moreButton.getBoundingClientRect();
-      contextMenu(rect.right - 176, rect.bottom + 6, [
-        {label: '下载', icon: 'download', onClick: () => navigate('downloads')},
-        {label: '导入', icon: 'upload', onClick: () => navigate('import')},
-        {label: '格式转换', icon: 'sliders', onClick: () => navigate('convert')}
-      ]);
+      openAllFunctions();
     });
   }
 
@@ -3698,6 +4206,13 @@ function bindNav() {
   };
   if (handheldQuery.addEventListener) handheldQuery.addEventListener('change', onHandheldChange);
   else if (handheldQuery.addListener) handheldQuery.addListener(onHandheldChange);
+  window.addEventListener('resize', () => {
+    if (window.__navIndicatorResize) clearTimeout(window.__navIndicatorResize);
+    window.__navIndicatorResize = setTimeout(() => {
+      const navHost = $('#nav');
+      if (navHost) syncNavIndicator(navHost, { animate: true });
+    }, 120);
+  });
 }
 
 function bindChrome() {
@@ -3757,6 +4272,163 @@ export async function addToPlaylistFlow(items) {
   });
 }
 
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', flushListenPending);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) flushListenPending(); });
+}
+
+// ---------------------------------------------------------------- 返回栈 / 预测返回（v0.21）
+// 严格层级：瞬时菜单 → 对话框层（LIFO）→ 静态弹窗 → 队列抽屉 → MV 舞台 → 播放页
+//          → 设置子页逐级 → 详情页 → 父列表 → 一级页回主页 → 主页交给系统退出。
+let backNotifyQueued = false;
+let previewTarget = '';
+
+function hasVisible(el) { return !!(el && !el.hidden); }
+
+function currentBackTarget() {
+  if (hasVisible($('#ctx-menu'))) return 'ctx';
+  if (hasVisible($('#quality-menu')) || hasVisible($('#mv-quality-menu'))) return 'menu';
+  if (dialogLayers.length) return 'dialog';
+  if (hasVisible($('#modal-backdrop'))) return 'modal';
+  if (player.queueOpen) return 'queue';
+  if (mvStage.open) return 'mv';
+  if (player.pageOpen) return 'player';
+  if (state.route === 'settings') {
+    const p = state.routeParams || {};
+    if (p.sub) return 'settings-plugin';
+    if (p.id) return 'settings-tab';
+    return 'route';
+  }
+  if (state.route === 'artist' || (state.routeParams && state.routeParams.id)) return 'detail';
+  if (['playlists', 'albums', 'artists', 'mv'].includes(state.route)) return 'secondary';
+  if (state.route !== 'home') return 'route';
+  return '';
+}
+
+function previewKindOf(target) {
+  if (target === 'ctx' || target === 'menu') return 'ctx';
+  if (target === 'dialog' || target === 'modal') return 'dialog';
+  if (target === 'queue') return 'queue';
+  if (target === 'mv' || target === 'player') return 'player';
+  return 'route';
+}
+
+function applyBackPreview(progress) {
+  const p = Math.max(0, Math.min(1, Number(progress) || 0));
+  const html = document.documentElement;
+  if (!previewTarget) html.dataset.backLive = previewKindOf(currentBackTarget() || 'route');
+  html.classList.add('back-previewing');
+  html.style.setProperty('--back-progress', String(p));
+}
+
+function clearBackPreview() {
+  const html = document.documentElement;
+  html.classList.remove('back-previewing');
+  delete html.dataset.backLive;
+  html.style.removeProperty('--back-progress');
+  previewTarget = '';
+}
+
+function notifyBackAvailability() {
+  if (backNotifyQueued) return;
+  backNotifyQueued = true;
+  const fire = () => {
+    backNotifyQueued = false;
+    let enabled = false;
+    try { enabled = !!currentBackTarget(); } catch (_) { enabled = false; }
+    try {
+      if (window.RadMusicNative && typeof window.RadMusicNative.setBackEnabled === 'function') {
+        window.RadMusicNative.setBackEnabled(enabled);
+      }
+    } catch (_) { /* 非安卓壳 / 旧壳 */ }
+  };
+  if (typeof queueMicrotask === 'function') queueMicrotask(fire);
+  else setTimeout(fire, 0);
+}
+
+function invokeBack() {
+  clearBackPreview();
+  let handled = false;
+  if (hasVisible($('#ctx-menu'))) {
+    closeContextMenu();
+    handled = true;
+  } else if (hasVisible($('#quality-menu'))) {
+    closeQualityMenu();
+    handled = true;
+  } else if (hasVisible($('#mv-quality-menu'))) {
+    const btn = $('#mvs-quality');
+    if (btn) btn.click();
+    handled = true;
+  } else if (dialogLayers.length) {
+    dialogLayers[dialogLayers.length - 1].close('back');
+    handled = true;
+  } else if (hasVisible($('#modal-backdrop'))) {
+    closeModal();
+    handled = true;
+  } else if (player.queueOpen) {
+    closeQueueDrawer();
+    handled = true;
+  } else if (mvStage.open) {
+    closeMvStage();
+    handled = true;
+  } else if (player.pageOpen) {
+    closePlayerPage();
+    handled = true;
+  } else if (state.route === 'plugin') {
+    const origin = state.pluginOrigin && state.pluginOrigin.route && state.pluginOrigin.route !== 'plugin'
+      ? state.pluginOrigin : { route: 'more', params: {} };
+    navigate(origin.route, origin.params || {});
+    handled = true;
+  } else if (state.route === 'settings') {
+    const p = state.routeParams || {};
+    if (p.sub) navigate('settings', { id: 'plugins' });
+    else if (p.id) navigate('settings', {});
+    else navigate('home');
+    handled = true;
+  } else if (state.route === 'artist') {
+    navigate('artists');
+    handled = true;
+  } else if (state.routeParams && state.routeParams.id && ['playlists', 'albums', 'artists', 'mv'].includes(state.route)) {
+    navigate(state.route);
+    handled = true;
+  } else if (['playlists', 'albums', 'artists', 'mv'].includes(state.route)) {
+    navigate('library');
+    handled = true;
+  } else if (state.route !== 'home') {
+    navigate('home');
+    handled = true;
+  }
+  notifyBackAvailability();
+  return handled;
+}
+
+window.RadMusicBack = {
+  canGoBack() { return !!currentBackTarget(); },
+  invoke() { return invokeBack(); },
+  start(progress, edge) {
+    const target = currentBackTarget();
+    if (!target) return false;
+    previewTarget = previewKindOf(target);
+    applyBackPreview(progress || 0);
+    return true;
+  },
+  progress(progress) {
+    if (!document.documentElement.classList.contains('back-previewing')) {
+      if (!currentBackTarget()) return;
+      applyBackPreview(0);
+    }
+    applyBackPreview(progress);
+  },
+  cancel() { clearBackPreview(); },
+  commit() {
+    clearBackPreview();
+    return invokeBack();
+  },
+};
+
+// 安卓返回（API<33 / 旧壳）：由原生在 onBackPressed 时评估调用；返回 false 时原生走退出逻辑
+window.RadMusicBackFallback = function () { return invokeBack(); };
+
 // ---------------------------------------------------------------- 启动
 async function init() {
   // 多语言：先把语言装好（本地缓存能同步命中），再渲染任何界面，避免先闪一帧中文
@@ -3782,6 +4454,7 @@ async function init() {
   bindChrome();
   bindNav();
   bindPlayerUi();
+  notifyBackAvailability();
   bindMvStage();
   // 系统媒体控制（Windows SMTC / 安卓 MediaSession / 超级岛）：把播放器状态同步给宿主
   initMediaBridge({player, togglePlay, resume, pause, stop, next, prev, seek});

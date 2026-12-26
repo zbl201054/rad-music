@@ -24,6 +24,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
 #else
 #include <sys/stat.h>
 #endif
@@ -166,6 +168,38 @@ bool write_text_bom(const std::filesystem::path& path, const std::string& text) 
     out.write(text.data(), static_cast<std::streamsize>(text.size()));
     out.flush();
     return out.good();
+}
+
+// 把文件 / 目录的完整性标签设为 Medium；目录带 (OI)(CI) 让以后新建的文件也继承 Medium。
+// 为什么需要：受保护 / 沙箱目录（例如本机 G: 工作区）会给新建文件套上 Mandatory Label\Low，
+// Windows 启动这种 exe 时会把进程一起降到 Low —— 写不了 Medium 的 %TEMP%，Inno Setup
+// 解压 is-XXXX.tmp 直接失败（Error 5 拒绝访问 / exit 4）。已是 Medium 时是无害的 no-op。
+bool set_medium_integrity(const std::filesystem::path& path, bool inherit_children = false) {
+    if (path.empty()) return false;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    const wchar_t* sddl = inherit_children ? L"S:(ML;OICI;NW;;;ME)" : L"S:(ML;;NW;;;ME)";
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, nullptr)) {
+        return false;
+    }
+    BOOL present = FALSE;
+    BOOL defaulted = FALSE;
+    PACL sacl = nullptr;
+    bool ok = false;
+    if (GetSecurityDescriptorSacl(sd, &present, &sacl, &defaulted) && present && sacl != nullptr) {
+        ok = SetNamedSecurityInfoW(const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT,
+                                   LABEL_SECURITY_INFORMATION, nullptr, nullptr, nullptr, sacl) ==
+             ERROR_SUCCESS;
+    }
+    if (sd != nullptr) LocalFree(sd);
+    return ok;
+}
+
+// 安装包落盘 / 运行前确保它是 Medium：下载目录若带 Low 标签，新文件会继承 Low。
+void ensure_installer_medium(const std::filesystem::path& path) {
+    if (!path.empty() && !set_medium_integrity(path)) {
+        RM_LOG_WARN("update", "无法把安装包抬到 Medium 完整性级别（安装程序可能报 Error 5）：" +
+                                  path_to_utf8(path));
+    }
 }
 
 // ---------------------------------------------------------------- 桌面壳直接拉起安装包
@@ -1215,6 +1249,9 @@ void UpdateService::finish_parallel() {
         error_ = "下载完成但无法重命名安装包：" + code.message();
         return;
     }
+#if defined(_WIN32)
+    ensure_installer_medium(archive_path_);
+#endif
     received_ = file_size_or_zero(archive_path_);
     total_ = received_;
     state_ = UpdateState::Downloaded;
@@ -1429,6 +1466,9 @@ void UpdateService::run_download() {
         error_ = "下载完成但无法重命名安装包：" + code.message();
         return;
     }
+#if defined(_WIN32)
+    ensure_installer_medium(archive_path_);
+#endif
     received_ = file_size_or_zero(archive_path_);
     total_ = received_;
     state_ = UpdateState::Downloaded;
@@ -1503,6 +1543,13 @@ Status UpdateService::apply_windows_installer() {
     }
     if (install_dir_.empty()) {
         return Status(ErrorCode::RequestFailed, "未注入安装目录");
+    }
+    // 旧版本下载的安装包 / 老安装目录可能带着 Low 标签：拉起前统一抬回 Medium。
+    // 安装目录本身也设为带继承的 Medium，以后更新目录里新落盘的安装包就不会再继承 Low。
+    ensure_installer_medium(archive_path_);
+    if (!set_medium_integrity(install_dir_, true)) {
+        RM_LOG_WARN("update", "无法把安装目录设为 Medium 完整性级别（安装程序可能报 Error 5）：" +
+                                  path_to_utf8(install_dir_));
     }
     // 必须是真正的安装程序：Start-Process 对 .zip/.tar.gz 只会交给系统关联打开，
     // 既装不上也拿不到退出码（旧版本把安装包存成了 .zip，正是升级失败的主因）。

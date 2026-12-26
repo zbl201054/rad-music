@@ -155,6 +155,8 @@ public:
     Result<std::string> plugin_panel_content(const std::string& id) const;
     // 插件图标（plugindefine.json 的 icon）：供 HTTP 层以二进制发送
     Result<std::string> plugin_icon_content(const std::string& id, std::string* mime) const;
+    // 插件侧边栏图标（sidebar.icon 指向的包内文件，支持 svg / webp / png / jpg）
+    Result<std::string> plugin_sidebar_icon_content(const std::string& id, std::string* mime) const;
     // .rdp 原始字节导入（HTTP /music/plugins/import 用）：写入 .incoming 后交给安装器
     ApiResponse plugin_import_upload(std::string_view filename, const std::string& data,
                                      const std::string& password, bool allow_downgrade = false);

@@ -40,6 +40,10 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.window.BackEvent;
+import android.window.OnBackAnimationCallback;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -83,6 +87,11 @@ public class MainActivity extends Activity {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private long lastBackPressed = 0L;
     private boolean booting = false;
+    // v0.21 预测返回：JS 的 BackController 通过 setBackEnabled 告诉我们当前是否有可关闭的层；
+    // 有 → 注册回调接管返回并把手势进度交给前端预览；无 → 注销回调，让系统做预测回桌面。
+    private volatile boolean webBackEnabled = false;
+    private OnBackInvokedCallback backCallback;
+    private boolean backCallbackRegistered = false;
 
     private FrameLayout contentRoot;
     private View loadingOverlay;            // 「正在启动…」（原生层，不进 WebView 历史）
@@ -873,6 +882,16 @@ public class MainActivity extends Activity {
             return BuildConfigVersion.NAME;
         }
 
+        /** 前端 BackController 更新「当前是否有可返回的层」，据此注册 / 注销预测返回回调。 */
+        @JavascriptInterface
+        public void setBackEnabled(final boolean enabled) {
+            webBackEnabled = enabled;
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() { updateBackCallback(); }
+            });
+        }
+
         /**
          * 系统媒体控制：页面每秒钟把播放状态推过来（k=v&…，值已 encodeURIComponent）。
          * 这里只做转发，真正的 MediaSession / 通知在 PlaybackService 里。
@@ -1231,21 +1250,78 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * 返回（返回键 / 侧滑手势）统一入口。
+     * 返回（返回键 / 侧滑手势）统一入口（API < 33 及未注册回调时的兜底）。
      *
-     * 启动中或出错时，下面那张 WebView 里不是可用的应用页面，回退只会退到空白或
-     * 上层覆盖着的旧内容 —— 直接当「要离开」处理，让用户两下退出，而不是卡住。
+     * 启动中或出错时直接按「要离开」处理；其余情况一律交给前端 BackController 的严格层级：
+     * 瞬时菜单 → 对话框层 → 抽屉 → MV → 播放页 → 设置子页 → 详情页 → 一级页 → 主页 → 退出。
+     * 前端会在处理完后调用 setBackEnabled 更新下一层的可返回状态。
      */
     private void handleBack() {
         if (isShown(loadingOverlay) || isShown(errorOverlay)) {
             confirmExit();
             return;
         }
-        if (web != null && web.canGoBack()) {
-            web.goBack();
+        if (webBackEnabled) {
+            jsBackInvoke();
             return;
         }
         confirmExit();
+    }
+
+    private void jsBackEval(String script) {
+        if (web == null) return;
+        web.evaluateJavascript("(function(){try{" + script + "}catch(e){}})()", null);
+    }
+
+    private void jsBackInvoke() { jsBackEval("window.RadMusicBack&&window.RadMusicBack.invoke();"); }
+
+    /** 在主线程根据 webBackEnabled 注册 / 注销系统返回回调（API 33+）。 */
+    private void updateBackCallback() {
+        if (Build.VERSION.SDK_INT < 33) return;
+        if (web == null) return;
+        OnBackInvokedDispatcher dispatcher = getOnBackInvokedDispatcher();
+        if (webBackEnabled) {
+            if (backCallback == null) {
+                if (Build.VERSION.SDK_INT >= 34) {
+                    backCallback = new OnBackAnimationCallback() {
+                        @Override public void onBackStarted(BackEvent event) {
+                            float progress = event != null ? event.getProgress() : 0f;
+                            int edge = event != null ? event.getSwipeEdge() : 0;
+                            jsBackEval("window.RadMusicBack&&window.RadMusicBack.start(" + progress + "," + edge + ");");
+                        }
+                        @Override public void onBackProgressed(BackEvent event) {
+                            float progress = event != null ? event.getProgress() : 0f;
+                            jsBackEval("window.RadMusicBack&&window.RadMusicBack.progress(" + progress + ");");
+                        }
+                        @Override public void onBackInvoked() {
+                            jsBackEval("window.RadMusicBack&&window.RadMusicBack.commit();");
+                        }
+                        @Override public void onBackCancelled() {
+                            jsBackEval("window.RadMusicBack&&window.RadMusicBack.cancel();");
+                        }
+                    };
+                } else {
+                    backCallback = new OnBackInvokedCallback() {
+                        @Override public void onBackInvoked() { jsBackInvoke(); }
+                    };
+                }
+            }
+            if (!backCallbackRegistered) {
+                dispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback);
+                backCallbackRegistered = true;
+            }
+        } else if (backCallbackRegistered && backCallback != null) {
+            dispatcher.unregisterOnBackInvokedCallback(backCallback);
+            backCallbackRegistered = false;
+        }
+    }
+
+    private void unregisterBackCallback() {
+        if (Build.VERSION.SDK_INT < 33 || web == null) return;
+        if (backCallbackRegistered && backCallback != null) {
+            try { getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback); } catch (Throwable ignored) { }
+            backCallbackRegistered = false;
+        }
     }
 
     private void confirmExit() {
@@ -1292,10 +1368,15 @@ public class MainActivity extends Activity {
         super.onResume();
         web.onResume();
         web.resumeTimers();
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() { updateBackCallback(); }
+        });
     }
 
     @Override
     protected void onDestroy() {
+        unregisterBackCallback();
         handler.removeCallbacksAndMessages(null);
         MediaBridge.detach();
         PlaybackService.stop(this);

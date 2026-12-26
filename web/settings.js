@@ -5,8 +5,12 @@ import { icon } from './icons.js';
 import {
   state, player, $, $$, openModal, closeModal, confirmDialog, promptDialog,
   saveSettings, loadSettings, applySettings, refreshConnection, loadLibrary,
-  stop as stopPlayback, NAV_ITEMS, ROUTE_META, animateContentSwap, isHandheld
+  stop as stopPlayback, NAV_ITEMS, ROUTE_META, animateContentSwap, isHandheld,
+  renderNav, refreshNavPlugins
 } from './app.js';
+import { CORE_NAV_ITEMS, buildNavModel } from './core/nav-model.js';
+import { pluginIconMarkup, hydratePluginIcons } from './ui/plugin-icon.js';
+import { mountDayNightToggle } from './ui/day-night-toggle.js';
 import {
   DEFAULT_APPEARANCE, APPEARANCE_PRESETS, RAINBOW_SPEED_OPTIONS, normalizeAppearance, applyAppearance,
   derivePalette, readLocalBg, writeLocalBg, shrinkImage, appearanceImage, pickColorFromImage,
@@ -1108,6 +1112,152 @@ async function backfillSkinThumbs(host) {
   if (changed) renderAppearance(host);
 }
 
+
+// ---------------------------------------------------------------- v0.21 主题 / 导航重构
+const UI_SYSTEMS = [
+  { id: 'md3', name: 'Material 3', tag: 'Expressive', desc: '圆润 tonal 表面 · 10 档形状 · 弹性可切换',
+    swatch: 'linear-gradient(135deg,#9a7bff,#4a3fd6)' },
+  { id: 'miuix', name: 'Miuix', tag: 'HyperOS', desc: '连续圆角 · 磨砂玻璃 · 蓝色主色',
+    swatch: 'linear-gradient(135deg,#3482FF,#1670e8)' },
+  { id: 'fluent', name: 'Fluent 2', tag: 'Windows 11', desc: '圆角柔和 · 明亮蓝调 · Segoe 字体',
+    swatch: 'linear-gradient(135deg,#0f6cbd,#0a4f8f)' },
+];
+
+function withThemeTransition(mutator) {
+  if (state.settings.theme_transition !== false && typeof document.startViewTransition === 'function') {
+    try {
+      const vt = document.startViewTransition(async () => { await mutator(); });
+      return vt.finished.catch(() => {});
+    } catch (error) { /* 退回直接切换 */ }
+  }
+  return mutator();
+}
+
+function coreNavRowsHtml(hiddenSet) {
+  return CORE_NAV_ITEMS.map((item) => {
+    const meta = ROUTE_META[item.route] || { title: item.id, icon: 'music' };
+    const fixed = item.fixed || !item.hideable;
+    const hidden = item.hideable && hiddenSet.has(item.id);
+    const sub = item.route === 'home' ? '默认首页' : (item.group === 'secondary' ? '更多功能' : '');
+    return '<div class="nav-vis-row' + (fixed ? ' fixed' : '') + '">' +
+      '<span class="nav-vis-ico">' + icon(meta.icon || 'music', 18) + '</span>' +
+      '<span class="nav-vis-text"><strong>' + esc(meta.title) + '</strong>' +
+        (sub ? '<span>' + esc(sub) + '</span>' : '') + '</span>' +
+      (fixed
+        ? '<span class="nav-vis-fixed">' + icon('check', 14) + '固定显示</span>'
+        : '<label class="switch" title="' + (hidden ? '显示' : '隐藏') + '"><input type="checkbox" data-nav-toggle="' +
+          esc(item.id) + '"' + (hidden ? '' : ' checked') + ' /><span></span></label>') +
+    '</div>';
+  }).join('');
+}
+
+async function hydrateNavHiddenRows(host) {
+  if (!host) return;
+  const holder = $('#nav-plugin-rows', host);
+  if (!holder) return;
+  let plugins = [];
+  try {
+    const res = await api('GET', '/music/plugins');
+    if (res.code === 0 && res.data && Array.isArray(res.data.plugins)) plugins = res.data.plugins;
+  } catch (error) { /* 插件列表失败不影响核心列表 */ }
+  const hidden = new Set((Array.isArray(state.settings.nav_hidden) ? state.settings.nav_hidden : []).filter((id) => id !== 'settings'));
+  const model = buildNavModel({ plugins, hidden: Array.from(hidden), mode: 'desktop' });
+  const entries = model.all.filter((entry) => entry.kind === 'plugin');
+  holder.innerHTML = entries.length
+    ? '<div class="nav-vis-subhead">' + icon('plugin', 15) + ' 插件按钮（由插件 sidebar 元数据决定，未启用或 sidebar.enabled=false 的不显示）</div>' +
+      entries.map((entry) => {
+        const hiddenNow = hidden.has(entry.id);
+        return '<div class="nav-vis-row plugin">' +
+          '<span class="nav-vis-ico">' + pluginIconMarkup(entry.icon, 18) + '</span>' +
+          '<span class="nav-vis-text"><strong>' + esc(entry.title) + '</strong><span>插件入口 · ' + esc(entry.pluginKey) + '</span></span>' +
+          '<label class="switch" title="' + (hiddenNow ? '显示' : '隐藏') + '"><input type="checkbox" data-nav-toggle="' +
+            esc(entry.id) + '"' + (hiddenNow ? '' : ' checked') + ' /><span></span></label>' +
+        '</div>';
+      }).join('')
+    : '<div class="nav-vis-empty">当前没有声明 sidebar 的已启用插件；插件入口只按 sidebar 元数据出现，不在宿主写死。</div>';
+  hydratePluginIcons(holder);
+}
+
+function collectHiddenFromHost(host) {
+  const out = [];
+  $$('[data-nav-toggle]', host).forEach((input) => {
+    if (input.disabled || input.closest('.fixed')) return;
+    const id = input.dataset.navToggle;
+    if (!id || id === 'settings') return;
+    if (!input.checked) out.push(id);
+  });
+  return out;
+}
+
+function bindNavVisibility(host, rerender) {
+  const onToggle = async (event) => {
+    const input = event.target.closest('[data-nav-toggle]');
+    if (!input) return;
+    const hidden = collectHiddenFromHost(host);
+    await saveSettings({ nav_hidden: hidden });
+    renderNav();
+    if (refreshNavPlugins) { /* 已由 renderNav 刷新 */ }
+    // 同步其它行的状态提示
+    $$('[data-nav-toggle]', host).forEach((el) => {
+      const label = el.closest('label');
+      if (label) label.title = el.checked ? '隐藏' : '显示';
+    });
+  };
+  host.addEventListener('change', onToggle);
+  const showAll = $('#nav-show-all', host);
+  if (showAll) showAll.addEventListener('click', async () => {
+    await saveSettings({ nav_hidden: [] });
+    renderNav();
+    rerender();
+  });
+  const reset = $('#nav-reset', host);
+  if (reset) reset.addEventListener('click', async () => {
+    await saveSettings({ nav_hidden: [], nav_more: [] });
+    renderNav();
+    rerender();
+  });
+}
+
+function uiSystemCard() {
+  const current = ['md3', 'miuix', 'fluent'].includes(state.settings.ui_system) ? state.settings.ui_system : 'md3';
+  const motion = state.settings.motion_character === 'expressive' ? 'expressive'
+    : state.settings.motion_character === 'reduced' ? 'reduced' : 'smooth';
+  return card('组件主题', '三套完整组件主题：切换后组件颜色、圆角、字体、材质与动效风格一起变化（含过渡动画）。',
+    '<div class="ui-system-grid">' + UI_SYSTEMS.map((sys) =>
+      '<button class="ui-system-card' + (sys.id === current ? ' active' : '') + '" type="button" data-ui-system="' + sys.id + '">' +
+        '<span class="ui-system-swatch" style="background:' + sys.swatch + '"></span>' +
+        '<span class="ui-system-copy"><strong>' + esc(sys.name) + '<em>' + esc(sys.tag) + '</em></strong>' +
+        '<span>' + esc(sys.desc) + '</span></span>' +
+      '</button>').join('') + '</div>' +
+    fieldRow('动效性格', '平滑（默认，少回弹、形状优先）/ 主题原生（保留 Expressive 弹性）/ 减少动态',
+      '<select id="set-motion" style="width:170px">' +
+        '<option value="smooth"' + (motion === 'smooth' ? ' selected' : '') + '>平滑（推荐）</option>' +
+        '<option value="expressive"' + (motion === 'expressive' ? ' selected' : '') + '>主题原生弹性</option>' +
+        '<option value="reduced"' + (motion === 'reduced' ? ' selected' : '') + '>减少动态</option>' +
+      '</select>') +
+    fieldRow('主题切换过渡', '切换主题 / 明暗时播放快照过渡（关闭则 150ms 淡化）',
+      '<label class="switch"><input type="checkbox" id="set-theme-transition"' +
+        (state.settings.theme_transition !== false ? ' checked' : '') + ' /><span></span></label>') +
+    fieldRow('主页布局', '规整：类似安卓桌面的规整网格；表现力：波浪圆圈封面、斜胶囊按钮等 Material 图形',
+      '<select id="set-home-layout" style="width:170px">' +
+        '<option value="grid"' + (state.settings.home_layout !== 'expressive' ? ' selected' : '') + '>规整网格</option>' +
+        '<option value="expressive"' + (state.settings.home_layout === 'expressive' ? ' selected' : '') + '>表现力图形</option>' +
+      '</select>'));
+}
+
+function navVisibilityCard(host) {
+  const hidden = new Set((Array.isArray(state.settings.nav_hidden) ? state.settings.nav_hidden : []).filter((id) => id !== 'settings'));
+  return card('侧边栏按钮', '可以整体折叠成图标栏；除「设置」固定显示外，每个导航按钮都能隐藏——隐藏后仍可在「更多 → 全部功能」里进入。',
+    fieldRow('折叠为图标栏', '只留图标；悬停或展开查看名称，展开 / 收起带 Miuix 式形变动效',
+      '<label class="switch"><input type="checkbox" id="set-rail"' + (state.settings.sidebar_collapsed ? ' checked' : '') + ' /><span></span></label>') +
+    '<div class="nav-vis-head">导航按钮</div>' +
+    '<div class="nav-vis-list" id="nav-vis-list">' + coreNavRowsHtml(hidden) + '<div id="nav-plugin-rows"></div></div>' +
+    '<div class="nav-vis-actions">' +
+      '<button class="btn small" id="nav-show-all" type="button">全部显示</button>' +
+      '<button class="btn small ghost" id="nav-reset" type="button">恢复默认</button>' +
+    '</div>');
+}
+
 function renderAppearance(host) {
   apDraft = normalizeAppearance(state.settings.appearance);
   apPaletteScheme = null;
@@ -1118,19 +1268,16 @@ function renderAppearance(host) {
     ? '自定义外观已开启：明暗基调由「背景色」的亮度自动决定（深底配浅字、浅底配深字），此项暂时失效，关闭自定义外观后恢复。'
     : '深色更适合夜间听歌';
   host.innerHTML =
+    uiSystemCard() +
     card('主题', '切换应用配色，立即生效并保存到服务器设置。「炫彩」会按光谱循环变色，「自定义」配合下面的外观编辑使用。' +
       '皮肤卡点一下即切换，右上角垃圾桶删除；改名 / 导出 / 应用在下面的「皮肤与分享」里管理。',
       themeSwatches() + skinGallery() + (state.settings.theme === 'rainbow' ? rainbowSpeedRow() : '')) +
     card('明暗模式', '',
-      fieldRow('配色方案', schemeNote, '<select id="set-scheme" style="width:150px"' + (apOn ? ' disabled' : '') + '>' +
-        '<option value="dark"' + (state.settings.color_scheme !== 'light' ? ' selected' : '') + '>深色</option>' +
-        '<option value="light"' + (state.settings.color_scheme === 'light' ? ' selected' : '') + '>浅色</option></select>')) +
-    card('侧边栏', '可以整体折叠成图标栏，也可以把不常用的功能收进「更多」分组。',
-      fieldRow('折叠为图标栏', '只留图标，鼠标悬停看名称；点「更多」会临时撑开',
-        '<label class="switch"><input type="checkbox" id="set-rail"' + (state.settings.sidebar_collapsed ? ' checked' : '') + ' /><span></span></label>') +
-      navLayoutRows()) +
+      fieldRow('配色方案', schemeNote + (apOn ? ' 自定义外观开启期间此开关禁用。' : ''),
+        '<div class="dnt-slot" id="set-scheme-toggle"></div>')) +
+    navVisibilityCard(host) +
     card('自定义外观', appearanceOpen
-      ? '逐个部分调整颜色、透明度与圆角；壁纸支持静态图 / GIF / MP4，控件会自动变成颜色遮罩。<br>它和主题是两条路：切换主题会先暂停自定义外观（配置保留），想叠加（自定义背景 + 炫彩强调色）就选好主题后再把这里打开。'
+      ? '逐个部分调整颜色、透明度与圆角；壁纸支持静态图 / GIF / MP4，控件会自动变成颜色遮罩。<br>严格组件主题下建议只用主题自带颜色；自定义外观属于「自由皮肤」，开启后会覆盖组件主题的部分配色。'
       : '想自己调颜色、圆角和壁纸（含 GIF / 视频），就点开自定义外观。',
       appearanceOpen
         ? appearanceEditor()
@@ -1173,10 +1320,43 @@ function renderAppearance(host) {
         patch.appearance = Object.assign({}, ap, {enabled: false});
         toast('已暂停「自定义外观」，让主题配色生效（配置已保留）', 'ok');
       }
-      await saveSettings(patch);
-      renderAppearance(host);
+      await withThemeTransition(async () => {
+        await saveSettings(patch);
+        renderNav();
+        renderAppearance(host);
+      });
+      if (document.documentElement.dataset.theme === 'rainbow' || state.settings.theme === 'rainbow') renderAppearance(host);
     });
   });
+  $$('[data-ui-system]', host).forEach((button) => {
+    button.addEventListener('click', async () => {
+      const next = button.dataset.uiSystem;
+      if (!['md3', 'miuix', 'fluent'].includes(next) || next === (state.settings.ui_system || 'md3')) return;
+      await withThemeTransition(async () => {
+        await saveSettings({ ui_system: next });
+        renderNav();
+        renderAppearance(host);
+      });
+      const label = UI_SYSTEMS.find((entry) => entry.id === next);
+      if (label) toast('已切换到「' + label.name + '」组件主题', 'ok');
+    });
+  });
+  const motionSelect = $('#set-motion', host);
+  if (motionSelect) motionSelect.addEventListener('change', async (event) => {
+    await saveSettings({ motion_character: event.target.value });
+    toast('动效性格：' + (event.target.value === 'smooth' ? '平滑' : event.target.value === 'expressive' ? '主题原生弹性' : '减少动态'), 'ok');
+  });
+  const themeTransitionSwitch = $('#set-theme-transition', host);
+  if (themeTransitionSwitch) themeTransitionSwitch.addEventListener('change', async (event) => {
+    await saveSettings({ theme_transition: event.target.checked });
+  });
+  const homeLayoutSelect = $('#set-home-layout', host);
+  if (homeLayoutSelect) homeLayoutSelect.addEventListener('change', async (event) => {
+    await saveSettings({ home_layout: event.target.value === 'expressive' ? 'expressive' : 'grid' });
+    toast(event.target.value === 'expressive' ? '主页已切换为表现力布局' : '主页已切换为规整网格布局', 'ok');
+  });
+  hydrateNavHiddenRows(host);
+  bindNavVisibility(host, () => renderAppearance(host));
   $$('[data-skin]', host).forEach((card) => {
     card.addEventListener('click', (event) => {
       // 卡片上的删除按钮自己有 handler，别让点它顺带触发「应用」
@@ -1219,10 +1399,22 @@ function renderAppearance(host) {
       await saveSettings({appearance: Object.assign({}, apDraft)});
     });
   });
-  $('#set-scheme', host).addEventListener('change', async (event) => {
-    await saveSettings({color_scheme: event.target.value});
-    renderAppearance(host);
-  });
+  const schemeSlot = $('#set-scheme-toggle', host);
+  if (schemeSlot) {
+    mountDayNightToggle(schemeSlot, {
+      dark: state.settings.color_scheme !== 'light',
+      disabled: apOn,
+      onChange: async (nextDark) => {
+        if (apOn) return;
+        // 不立刻重画设置页：saveSettings 会即时改 dataset.scheme / 触发 View Transition 过渡，
+        // 保留开关本体才能让它把太阳 / 月亮 / 云朵的 0.7–1s 变形动画播完。
+        await withThemeTransition(async () => {
+          await saveSettings({color_scheme: nextDark ? 'dark' : 'light'});
+        });
+        toast(nextDark ? '已切换到深色模式' : '已切换到浅色模式', 'ok');
+      },
+    });
+  }
 
   // ---- 侧边栏
   const railSwitch = $('#set-rail', host);
@@ -2067,6 +2259,7 @@ async function renderPlugins(host) {
       const response = await api('POST', '/music/plugins/' + encodeURIComponent(id) + '/enabled', {enabled: input.checked});
       if (response.code === 0) {
         toast(input.checked ? '插件已启用' : '插件已禁用', 'ok');
+        refreshNavPlugins();
       } else {
         input.checked = !input.checked;
         toast(errText(response), 'error');

@@ -337,6 +337,15 @@ ApiResponse ApiDispatcher::h_load(const ApiRequest& request) {
 
     engine_.meta_cache();   // 缓存已在 engine 内写入
     if (auto path = meta_.find_by_sha(loaded.value().base.sha); path.has_value()) {
+        // 同槽位被新版本覆写后，旧 sha 的索引条目已失效（如另一在线版本的占位记录）
+        for (const auto& entry : index_.all()) {
+            const std::string entry_sha = entry.get_string("sha");
+            if (entry_sha.empty() || entry_sha == loaded.value().base.sha) continue;
+            if (entry.get_string("song_key") == path->song_key &&
+                entry.get_string("quality_key") == path->quality_key) {
+                index_.remove_by_sha(entry_sha);
+            }
+        }
         index_.upsert(loaded.value().base, *path);
         index_.save();
     }
@@ -1755,6 +1764,8 @@ std::string mime_for_icon(const std::string& name) {
     if (lower.size() >= 4 && lower.compare(lower.size() - 4, 4, ".jpg") == 0) return "image/jpeg";
     if (lower.size() >= 5 && lower.compare(lower.size() - 5, 5, ".jpeg") == 0) return "image/jpeg";
     if (lower.size() >= 4 && lower.compare(lower.size() - 4, 4, ".ico") == 0) return "image/x-icon";
+    if (lower.size() >= 4 && lower.compare(lower.size() - 4, 4, ".svg") == 0) return "image/svg+xml";
+    if (lower.size() >= 5 && lower.compare(lower.size() - 5, 5, ".webp") == 0) return "image/webp";
     return "application/octet-stream";
 }
 
@@ -1810,6 +1821,50 @@ Result<std::string> ApiDispatcher::plugin_icon_content(const std::string& id, st
     if (!in) return Result<std::string>::failure(ErrorCode::FileNotFound, "图标文件不存在: " + icon);
     std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     if (data.empty()) return Result<std::string>::failure(ErrorCode::FileNotFound, "图标文件为空: " + icon);
+    if (mime) *mime = mime_for_icon(icon);
+    return Result<std::string>::success(std::move(data));
+}
+
+Result<std::string> ApiDispatcher::plugin_sidebar_icon_content(const std::string& id, std::string* mime) const {
+    const PluginManifest* manifest = plugins_.manifest_of(id);
+    if (!manifest) return Result<std::string>::failure(ErrorCode::PluginNotFound, "插件不存在: " + id);
+    std::string icon = manifest->sidebar.icon;
+    if (icon.empty()) {
+        return Result<std::string>::failure(ErrorCode::FileNotFound, "该插件未声明 sidebar.icon");
+    }
+    if (!safe_relative_file(icon)) {
+        return Result<std::string>::failure(ErrorCode::InvalidMetadata, "sidebar.icon 路径非法: " + icon);
+    }
+    const std::string lower = [&] {
+        std::string s = icon;
+        for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return s;
+    }();
+    static const char* const kAllowed[] = {".svg", ".png", ".webp", ".jpg", ".jpeg"};
+    bool allowed = false;
+    for (const char* ext : kAllowed) {
+        const std::string e(ext);
+        if (lower.size() > e.size() && lower.compare(lower.size() - e.size(), e.size(), e) == 0) {
+            allowed = true;
+            break;
+        }
+    }
+    if (!allowed) {
+        return Result<std::string>::failure(ErrorCode::InvalidMetadata, "sidebar.icon 仅支持 svg/png/webp/jpg");
+    }
+    std::vector<std::filesystem::path> dirs = {paths_.plugins()};
+    for (const auto& d : plugin_dirs_) dirs.push_back(d);
+    const std::filesystem::path dir = find_plugin_dir(dirs, id, nullptr);
+    if (dir.empty()) return Result<std::string>::failure(ErrorCode::PluginNotFound, "找不到插件目录: " + id);
+    const std::filesystem::path file = dir / icon;
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(file, ec);
+    if (ec || size == 0) return Result<std::string>::failure(ErrorCode::FileNotFound, "sidebar.icon 文件不存在: " + icon);
+    if (size > 256 * 1024) return Result<std::string>::failure(ErrorCode::InvalidMetadata, "sidebar.icon 文件超过 256KB 上限");
+    std::ifstream in(file, std::ios::binary);
+    if (!in) return Result<std::string>::failure(ErrorCode::FileNotFound, "sidebar.icon 文件不存在: " + icon);
+    std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (data.empty()) return Result<std::string>::failure(ErrorCode::FileNotFound, "sidebar.icon 文件为空: " + icon);
     if (mime) *mime = mime_for_icon(icon);
     return Result<std::string>::success(std::move(data));
 }

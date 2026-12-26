@@ -17,6 +17,9 @@ import {
 } from './share.js';
 // 「打开所在文件夹」：打不开时统一弹窗说明（见 reveal.js）
 import { revealInFolder } from './reveal.js';
+import { renderHome, renderMore, renderPluginPage } from './home.js';
+import { renderRecent } from './recent.js';
+import { renderStats } from './stats.js';
 
 // ---------------------------------------------------------------- 小工具
 // 封面可能是在线 URL、data: URL，或曲库相对路径 covers/<hash>.<ext>；
@@ -4516,6 +4519,11 @@ export async function renderConvert(root) {
 
 // ---------------------------------------------------------------- 视图注册
 export const VIEWS = {
+  home: renderHome,
+  recent: renderRecent,
+  stats: renderStats,
+  more: renderMore,
+  plugin: renderPluginPage,
   library: renderLibrary,
   search: renderSearch,
   artists: renderArtists,

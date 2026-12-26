@@ -22,9 +22,10 @@ BUILD     = build
 VERSION  ?= 0.20.2
 DEFINES   = -DRADMUSIC_VERSION="\"$(VERSION)\""
 
-# HTTP 传输层在 Windows 上需要 Winsock2；下载走 WinHTTP；shell32 供 ShellExecuteW（打开所在文件夹）
+# HTTP 传输层在 Windows 上需要 Winsock2；下载走 WinHTTP；shell32 供 ShellExecuteW（打开所在文件夹）；
+# advapi32 供 SetNamedSecurityInfoW（把下载的安装包 / 安装目录抬到 Medium 完整性级别）
 ifeq ($(OS),Windows_NT)
-LDLIBS := -lws2_32 -lwinhttp -lshell32
+LDLIBS := -lws2_32 -lwinhttp -lshell32 -ladvapi32
 else
 LDLIBS :=
 endif
