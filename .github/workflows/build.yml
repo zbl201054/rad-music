@@ -2,6 +2,9 @@ name: build
 
 # 打 tag（v*）自动构建各平台产物并发布到 Release；也可在 Actions 页面手动触发
 #
+# 发布说明策略（.github/scripts/release_notes.sh）：
+#   新功能与更新放最前（取自 annotated tag 说明），随后是关联 PR 引用，下载与选包提示放最后
+#
 # 产物：
 #   - win64 / linux-x86_64 / macos-arm64 / macos-x86_64  web 版（服务端 + web + 插件，浏览器访问）
 #   - win64-desktop                                      桌面端（原生窗口壳 + 服务端，免安装 zip）
@@ -257,6 +260,21 @@ jobs:
     if: ${{ always() && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     steps:
+      # Release 说明由 .github/scripts/release_notes.sh 生成：新功能更新在前、PR 引用在后、
+      # 选包提示放最后。需要完整历史与 tag 说明（fetch-depth: 0），否则拿不到 annotated tag 正文。
+      - name: 检出源码（含完整 tag 历史）
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # actions/checkout 在 tag 触发时会把 refs/tags/<tag> 重新抓成指向 commit 的轻量 ref，
+      # 导致读不到 annotated tag 说明（Release 正文退化成提交标题）。这里强制按 tag 对象重抓一次。
+      - name: 恢复 annotated tag 对象
+        run: |
+          set -euo pipefail
+          git fetch --force origin "+refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
+          echo "tag 对象类型: $(git cat-file -t "refs/tags/${GITHUB_REF_NAME}")"
+
       - name: 汇总各平台产物
         uses: actions/download-artifact@v4
         with:
@@ -286,36 +304,16 @@ jobs:
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           CHANNEL="${CHANNEL:-release}"
-          cat > notes.md <<'EOF'
-          频道：`__CHANNEL__`（客户端「设置 → 版本」可按频道检查更新）
-
-          多平台发布：
-
-          | 形态 | 文件 | 说明 |
-          | --- | --- | --- |
-          | Windows 桌面端（安装包） | `*-win64-desktop-setup.exe` | **推荐**。双击安装（中英双语向导，安装位置可改，默认 `%LOCALAPPDATA%\Programs\RadMusic`），客户端「检查更新」也走这个包 |
-          | Windows 桌面端（免安装） | `*-win64-desktop.zip` | 解压后双击 `radmusic_desktop.exe`，自带窗口，不需要浏览器 |
-          | Android | `*-android-arm64.apk` | 手机上安装，WebView 壳 + arm64 服务端 |
-          | Windows web 版 | `*-win64.zip` | 运行 `radmusic_server.exe`，浏览器访问 http://127.0.0.1:8765/ |
-          | Linux web 版 | `*-linux-x86_64.tar.gz` | 运行 `radmusic_server` 后浏览器访问 |
-          | macOS web 版 | `*-macos-arm64.tar.gz` / `*-macos-x86_64.tar.gz` | 同上，按芯片选包 |
-
-          说明：桌面端从这一版起用**安装包**自更新（静默安装 + 自动重启）；老的免安装版可以
-          手动下载上面的 setup.exe 原地升级（安装目录选成它所在的位置即可）。
-          退出程序时会连同它拉起的插件进程一起关掉。
-          发布包不含用户曲库数据，也不含 cookie；网页 UI 与插件目录会在同级自动探测，无需额外参数。
-          在线音源插件需自行按 plugins/*/README.md 生成 cookie.txt（安卓本机模式没有在线音源，插件是 Python 进程）。
-          桌面端与安卓端都是未签名程序，部分安全软件会拦截，把目录加入信任列表即可。
-          EOF
-          # 说明正文用单引号 heredoc：反引号包住的产物名不能被当命令执行（以前会把表格里的文件名吃空）。
-          sed -i "s/__CHANNEL__/${CHANNEL}/" notes.md
+          # 发布说明顺序固定：新功能与更新 → 关联 PR → 下载与选包提示
+          bash .github/scripts/release_notes.sh "${TAG}" "${CHANNEL}" notes.md
           ls -lh dist
           if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "${TAG}" dist/* --clobber --repo "${GITHUB_REPOSITORY}"
+            # 重跑 / 补发时也刷新说明，保证新功能在前、PR 引用与选包提示齐全
             if [ "$CHANNEL" = "release" ]; then
-              gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --latest
+              gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --notes-file notes.md --latest
             else
-              gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --prerelease
+              gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --notes-file notes.md --prerelease
             fi
           elif [ "$CHANNEL" = "release" ]; then
             gh release create "${TAG}" dist/* \

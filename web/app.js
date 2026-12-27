@@ -14,7 +14,7 @@ import { buildNavModel, CORE_NAV_ITEMS, SETTINGS_NAV_ID } from './core/nav-model
 import { pluginIconMarkup, hydratePluginIcons } from './ui/plugin-icon.js';
 import { noteTrackStart, notePlayStarted, noteListenDelta } from './core/play-stats.js';
 import { noteReportStarted, noteReportProgress, finishPlayReport } from './core/play-report.js';
-import { configureUpdateWatch } from './core/update-watch.js';
+import { configureUpdateWatch, releaseNotesSummary } from './core/update-watch.js';
 
 export const $ = (selector, root = document) => root.querySelector(selector);
 export const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
@@ -4571,12 +4571,16 @@ window.RadMusicBack = {
 // 安卓返回（API<33 / 旧壳）：由原生在 onBackPressed 时评估调用；返回 false 时原生走退出逻辑
 window.RadMusicBackFallback = function () { return invokeBack(); };
 
-// ---------------------------------------------------------------- 更新提醒（自动检测到新版本时推送）
+// ---------------------------------------------------------------- 更新提醒（打开应用自动检测，有新版本时弹窗）
 const UPDATE_DISMISS_KEY = 'radmusic.updateDismissed';
-let updateBanner = null;
+let updateDialog = null;
+let updateDialogVersion = '';
 
 function hideUpdateBanner() {
-  if (updateBanner) updateBanner.hidden = true;
+  const layer = updateDialog;
+  updateDialog = null;
+  updateDialogVersion = '';
+  if (layer) layer.close('disabled');
 }
 
 function showUpdateBanner(data) {
@@ -4586,32 +4590,60 @@ function showUpdateBanner(data) {
   try {
     if ((localStorage.getItem(UPDATE_DISMISS_KEY) || '') === version) return;
   } catch (error) { /* 隐私模式忽略 */ }
-  if (!updateBanner) {
-    updateBanner = document.createElement('div');
-    updateBanner.id = 'update-banner';
-    updateBanner.className = 'update-banner';
-    updateBanner.setAttribute('role', 'status');
-    document.body.appendChild(updateBanner);
-  }
+  if (updateDialog && updateDialogVersion === version) return;
+  if (updateDialog) hideUpdateBanner();
   const names = {release: '正式稳定版', dev: '开发版', canary: '金丝雀版'};
   const channelName = names[data.channel] || '新版本';
-  updateBanner.innerHTML =
-    '<span class="update-banner-ico">' + icon('sparkles', 18) + '</span>' +
-    '<div class="update-banner-text"><strong>发现新版本 v' + esc(version) + '</strong>' +
-      '<span>' + esc(channelName) + ' · 点击查看更新详情</span></div>' +
-    '<button class="btn small primary" type="button" data-update-open>查看更新</button>' +
-    '<button class="icon-btn sm" type="button" data-update-close title="忽略此版本">' + icon('close', 16) + '</button>';
-  updateBanner.hidden = false;
-  const open = $('[data-update-open]', updateBanner);
-  if (open) open.addEventListener('click', () => {
-    hideUpdateBanner();
-    navigate('settings', {id: 'version'});
+  const current = String(data.current || state.version || '');
+  const notes = releaseNotesSummary(data.notes, 700);
+  const published = String(data.published_at || '').slice(0, 10);
+  const body =
+    '<div class="update-dialog">' +
+      '<div class="update-dialog-head">' +
+        '<span class="update-dialog-ico">' + icon('sparkles', 22) + '</span>' +
+        '<div class="update-dialog-title">' +
+          '<strong>Rad Music v' + esc(version) + '</strong>' +
+          '<span>' + esc(channelName) + (published ? ' · ' + esc(published) : '') + ' 发布</span>' +
+        '</div>' +
+      '</div>' +
+      '<div class="update-dialog-versions">' +
+        '<span class="update-dialog-chip">当前 v' + esc(current || '—') + '</span>' +
+        '<span class="update-dialog-arrow">' + icon('chevronRight', 16) + '</span>' +
+        '<span class="update-dialog-chip primary">最新 v' + esc(version) + '</span>' +
+      '</div>' +
+      (notes ? '<div class="update-dialog-notes">' + esc(notes) + '</div>' : '') +
+    '</div>';
+  const footer =
+    '<button class="btn ghost update-dialog-dismiss" data-update-dismiss type="button">忽略此版本</button>' +
+    '<button class="btn ghost" data-update-later type="button">稍后提醒</button>' +
+    '<button class="btn primary" data-update-open type="button">' + icon('download', 16) + '查看更新</button>';
+  updateDialogVersion = version;
+  const layer = openDialogLayer({
+    title: '发现新版本',
+    body,
+    footer,
+    onMount(box, currentLayer) {
+      const open = $('[data-update-open]', box);
+      if (open) open.addEventListener('click', () => {
+        currentLayer.close('open');
+        navigate('settings', {id: 'version'});
+      });
+      const later = $('[data-update-later]', box);
+      if (later) later.addEventListener('click', () => currentLayer.close('later'));
+      const dismiss = $('[data-update-dismiss]', box);
+      if (dismiss) dismiss.addEventListener('click', () => {
+        try { localStorage.setItem(UPDATE_DISMISS_KEY, version); } catch (error) { /* 忽略 */ }
+        currentLayer.close('dismiss');
+      });
+    },
+    onClose() {
+      if (updateDialog === layer) {
+        updateDialog = null;
+        updateDialogVersion = '';
+      }
+    },
   });
-  const close = $('[data-update-close]', updateBanner);
-  if (close) close.addEventListener('click', () => {
-    try { localStorage.setItem(UPDATE_DISMISS_KEY, version); } catch (error) { /* 忽略 */ }
-    hideUpdateBanner();
-  });
+  updateDialog = layer;
 }
 
 // ---------------------------------------------------------------- 启动
@@ -4661,6 +4693,7 @@ async function init() {
     configureUpdateWatch({
       enabled: state.settings.update_auto_check !== false,
       onAvailable: showUpdateBanner,
+      onClear: hideUpdateBanner,
       onDisabled: hideUpdateBanner
     });
   });

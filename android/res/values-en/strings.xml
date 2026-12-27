@@ -44,4 +44,9 @@
     <string name="update_go_settings">Open settings</string>
     <string name="update_install_not_ready">The package is not downloaded yet. Please wait.</string>
     <string name="update_open_settings_failed">Could not open settings. Please allow it manually under Settings → Apps → Special access.</string>
+    <string name="update_found_title">New version v%1$s available</string>
+    <string name="update_startup_versions">Current: v%1$s\nLatest: v%2$s (%3$s)</string>
+    <string name="update_view">View update</string>
+    <string name="update_later">Remind me later</string>
+    <string name="update_ignore_version">Ignore this version</string>
 </resources>
