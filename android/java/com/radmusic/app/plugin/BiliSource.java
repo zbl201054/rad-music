@@ -432,6 +432,7 @@ final class BiliSource implements Source {
             case "login_qr_start": return loginQrStart();
             case "login_qr_check": return loginQrCheck(params);
             case "export_cookie": return exportCookie();
+            case "report_play": return reportPlay(params);
             case "logout": return logout();
             case "settings": return settings();
             case "get_playlist": return getPlaylist(params);
@@ -802,6 +803,90 @@ final class BiliSource implements Source {
         out.put("id", video.optString("item_id"));
         out.put("pic", video.optString("pic"));
         out.put("url", video.optString("pic"));
+        return out;
+    }
+
+    // ------------------------------------------------------------ 播放记录上报（B 站历史记录）
+
+    private static Map<String, String> cookiePairs(String raw) {
+        Map<String, String> pairs = new java.util.LinkedHashMap<>();
+        if (raw == null) return pairs;
+        for (String chunk : raw.replace('\n', ';').split(";")) {
+            int eq = chunk.indexOf('=');
+            if (eq <= 0) continue;
+            String name = chunk.substring(0, eq).trim();
+            String value = chunk.substring(eq + 1).trim();
+            if (!name.isEmpty() && !pairs.containsKey(name)) pairs.put(name, value);
+        }
+        return pairs;
+    }
+
+    /** 向 bilibili 历史记录上报播放进度（/x/v2/history/report，需 SESSDATA + bili_jct） */
+    private JSONObject reportPlay(JSONObject params) throws PluginError, JSONException {
+        String raw = params.optString("id", params.optString("item_id", "")).trim();
+        if (raw.isEmpty()) throw new PluginError(1007, "缺少曲目 id");
+        JSONObject video = video(raw);
+        String phase = params.optString("phase", "full").trim().toLowerCase();
+        if (phase.isEmpty()) phase = "full";
+        JSONObject out = new JSONObject();
+        out.put("platform", "bilibili");
+        out.put("id", video.optString("item_id", ""));
+        out.put("phase", phase);
+
+        Map<String, String> pairs = cookiePairs(cookie());
+        String session = pairs.get("SESSDATA");
+        if (session == null || session.isEmpty()) {
+            out.put("uploaded", false);
+            out.put("reason", "未登录哔哩哔哩");
+            return out;
+        }
+        String csrf = pairs.get("bili_jct");
+        if (csrf == null || csrf.isEmpty()) {
+            out.put("uploaded", false);
+            out.put("reason", "登录 Cookie 缺少 bili_jct（csrf）");
+            return out;
+        }
+        double value = 0;
+        if (params.has("seconds")) value = params.optDouble("seconds", 0);
+        else if (params.has("time")) value = params.optDouble("time", 0);
+        else if (params.has("progress")) value = params.optDouble("progress", 0);
+        else value = params.optDouble("duration", 0);
+        if (Double.isNaN(value) || Double.isInfinite(value)) value = 0;
+        int progress = Math.max(1, (int) Math.round(value));
+
+        {
+            ensureBuvid();
+            Map<String, String> form = new HashMap<>();
+            form.put("aid", String.valueOf(video.optLong("aid", 0)));
+            form.put("cid", String.valueOf(video.optLong("cid", 0)));
+            form.put("progress", String.valueOf(progress));
+            form.put("platform", "android");
+            form.put("csrf", csrf);
+            JSONObject reply = new JSONObject();
+            try {
+                String body = Http.postForm(API + "/x/v2/history/report", form, headers());
+                if (body != null && !body.trim().isEmpty()) reply = new JSONObject(body);
+            } catch (Http.HttpError e) {
+                try {
+                    if (e.body != null && !e.body.trim().isEmpty()) reply = new JSONObject(e.body);
+                } catch (Exception ignored) { /* 解析失败按 HTTP 错误返回 */ }
+                if (!reply.has("code")) { reply.put("code", -1); reply.put("message", "HTTP " + e.code); }
+            } catch (Exception e) {
+                reply.put("code", -1);
+                reply.put("message", e.getMessage() == null ? e.toString() : e.getMessage());
+            }
+            int code = reply.optInt("code", -1);
+            boolean uploaded = code == 0;
+            out.put("uploaded", uploaded);
+            out.put("code", code);
+            out.put("progress", progress);
+            if (!uploaded) {
+                out.put("reason", reply.optString("message", "code=" + code));
+            }
+            Http.log((uploaded ? "听歌记录上报成功 id=" : "听歌记录上报失败 id=")
+                    + out.optString("id", "") + " progress=" + progress
+                    + (uploaded ? "" : " code=" + code + " " + out.optString("reason", "")));
+        }
         return out;
     }
 

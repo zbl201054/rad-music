@@ -56,7 +56,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.15.0"
+VERSION = "0.15.1"
 
 BASE = "https://music.163.com"
 USER_AGENT = (
@@ -65,6 +65,114 @@ USER_AGENT = (
 )
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG_FILE = os.path.join(HERE, "plugin.log")
+
+# ---------------------------------------------------------------- eapi 加密（听歌记录上报用，标准库实现 AES-128-ECB）
+REPORT_EAPI_KEY = "e82ckenh8dichen8"
+CLIENTLOG_BASE = "https://clientlog.music.163.com"
+WEBLOG_PATH = "/api/feedback/weblog"
+
+
+def _report_gmul(a, b):
+    product = 0
+    for _ in range(8):
+        if b & 1:
+            product ^= a
+        high = a & 0x80
+        a = (a << 1) & 0xFF
+        if high:
+            a ^= 0x1B
+        b >>= 1
+    return product
+
+
+def _report_rotl8(value, count):
+    return ((value << count) | (value >> (8 - count))) & 0xFF
+
+
+_REPORT_SBOX = [0] * 256
+for _x in range(256):
+    _inv = 0
+    if _x:
+        _inv = 1
+        _base, _exp = _x, 254
+        while _exp:
+            if _exp & 1:
+                _inv = _report_gmul(_inv, _base)
+            _base = _report_gmul(_base, _base)
+            _exp >>= 1
+    _y = _inv
+    for _n in (1, 2, 3, 4):
+        _y ^= _report_rotl8(_inv, _n)
+    _REPORT_SBOX[_x] = _y ^ 0x63
+_REPORT_RCON = (0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36)
+
+
+def _report_aes_round_keys(key):
+    words = [list(key[i:i + 4]) for i in range(0, 16, 4)]
+    for i in range(4, 44):
+        temp = list(words[i - 1])
+        if i % 4 == 0:
+            temp = temp[1:] + temp[:1]
+            temp = [_REPORT_SBOX[b] for b in temp]
+            temp[0] ^= _REPORT_RCON[i // 4 - 1]
+        words.append([words[i - 4][j] ^ temp[j] for j in range(4)])
+    return [sum(words[r * 4:(r + 1) * 4], []) for r in range(11)]
+
+
+def _report_aes_block(block, round_keys):
+    state = list(block)
+
+    def add_round_key(round_key):
+        for idx in range(16):
+            state[idx] ^= round_key[idx]
+
+    def sub_bytes():
+        for idx in range(16):
+            state[idx] = _REPORT_SBOX[state[idx]]
+
+    def shift_rows():
+        rows = [state[r + 4 * ((c + r) % 4)] for c in range(4) for r in range(4)]
+        state[:] = rows
+
+    def mix_columns():
+        mixed = [0] * 16
+        for col in range(4):
+            pos = col * 4
+            a0, a1, a2, a3 = state[pos:pos + 4]
+            mixed[pos] = _report_gmul(a0, 2) ^ _report_gmul(a1, 3) ^ a2 ^ a3
+            mixed[pos + 1] = a0 ^ _report_gmul(a1, 2) ^ _report_gmul(a2, 3) ^ a3
+            mixed[pos + 2] = a0 ^ a1 ^ _report_gmul(a2, 2) ^ _report_gmul(a3, 3)
+            mixed[pos + 3] = _report_gmul(a0, 3) ^ a1 ^ a2 ^ _report_gmul(a3, 2)
+        state[:] = mixed
+
+    add_round_key(round_keys[0])
+    for round_index in range(1, 10):
+        sub_bytes()
+        shift_rows()
+        mix_columns()
+        add_round_key(round_keys[round_index])
+    sub_bytes()
+    shift_rows()
+    add_round_key(round_keys[10])
+    return bytes(state)
+
+
+def report_eapi_encrypt(data_text, key=REPORT_EAPI_KEY):
+    """AES-128-ECB + PKCS7，返回大写十六进制串（与网易云 eapi params 一致）"""
+    raw = data_text.encode("utf-8") if isinstance(data_text, str) else bytes(data_text)
+    round_keys = _report_aes_round_keys(key.encode("utf-8"))
+    pad = 16 - (len(raw) % 16)
+    raw += bytes([pad]) * pad
+    return b"".join(_report_aes_block(raw[i:i + 16], round_keys)
+                    for i in range(0, len(raw), 16)).hex().upper()
+
+
+def report_eapi_params(url_path, payload):
+    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    message = "nobody%suse%smd5forencrypt" % (url_path, text)
+    digest = hashlib.md5(message.encode("utf-8")).hexdigest()
+    data = "%s-36cd479b6b5-%s-36cd479b6b5-%s" % (url_path, text, digest)
+    return report_eapi_encrypt(data)
 
 # 音质定义：id 与宿主清单 plugin.json 的 quality_levels 一一对应（Readme 5.4）
 QUALITY_SPECS = {
@@ -149,6 +257,9 @@ OP_ALIASES = {
     "dump_cookie": "export_cookie",
     # 暴露给宿主设置面板（仅读，附带登录态 / 版本）
     "settings": "settings_get",
+    "scrobble": "report_play",
+    "play_record": "report_play",
+    "report": "report_play",
 }
 
 LOG_LOCK = threading.Lock()
@@ -950,6 +1061,141 @@ class NeteaseClient(object):
             "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "filename": "netease-cookie-%s.txt" % time.strftime("%Y%m%d-%H%M"),
         }
+
+    # ------------------------------------------------------------ 听歌记录上报（网易云「最近播放」+「听歌排行」）
+    @staticmethod
+    def _report_cookie_map(raw):
+        pairs = {}
+        for chunk in str(raw or "").replace("\n", ";").split(";"):
+            chunk = chunk.strip()
+            if not chunk or "=" not in chunk:
+                continue
+            name, value = chunk.split("=", 1)
+            name = name.strip()
+            if name and name not in pairs:
+                pairs[name] = value.strip()
+        return pairs
+
+    def _weblog(self, action, json_body):
+        """向 clientlog 域名发送 eapi 加密的 weblog 日志（单次尝试，失败不影响播放）"""
+        cookie_pairs = self._report_cookie_map(self.cookies.to_string())
+        music_u = cookie_pairs.get("MUSIC_U", "")
+        if not music_u:
+            return {"code": -1, "message": "未登录网易云（缺少 MUSIC_U）"}
+        now_ms = int(time.time() * 1000)
+        header = {
+            "osver": "15.5",
+            "deviceId": hashlib.md5(music_u.encode("utf-8")).hexdigest(),
+            "os": "osx",
+            "appver": "3.1.10.5100",
+            "versioncode": "140",
+            "mobilename": "",
+            "buildver": str(now_ms)[:10],
+            "resolution": "1920x1080",
+            "__csrf": cookie_pairs.get("__csrf", ""),
+            "channel": "netease",
+            "requestId": "%d_%04d" % (now_ms, int(time.time() * 1000) % 10000),
+            "MUSIC_U": music_u,
+        }
+        cookie_header = "; ".join(
+            "%s=%s" % (urllib.parse.quote(str(key), safe=""), urllib.parse.quote(str(value), safe=""))
+            for key, value in header.items())
+        data = {
+            "logs": json.dumps([{"action": action, "json": json_body}],
+                               ensure_ascii=False, separators=(",", ":")),
+            "e_r": False,
+            "header": header,
+        }
+        params = report_eapi_params(WEBLOG_PATH, data)
+        body = urllib.parse.urlencode({"params": params}).encode("utf-8")
+        url = CLIENTLOG_BASE + "/eapi" + WEBLOG_PATH[4:]
+        request = urllib.request.Request(url, data=body, headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Cookie": cookie_header,
+            "User-Agent": USER_AGENT,
+            "Referer": "https://music.163.com/",
+            "Accept": "application/json, text/plain, */*",
+        })
+        try:
+            with urllib.request.urlopen(request, timeout=8) as response:
+                raw = response.read()
+        except urllib.error.HTTPError as error:
+            raw = b""
+            try:
+                raw = error.read() or b""
+            except Exception:  # noqa: BLE001 - 读错误体失败忽略
+                raw = b""
+            payload = parse_payload(raw) or {}
+            if not payload:
+                return {"code": -1, "message": "HTTP %d" % error.code}
+            return payload
+        except (urllib.error.URLError, socket.timeout, OSError) as error:
+            return {"code": -1, "message": str(error)}
+        payload = parse_payload(raw)
+        if payload is None:
+            return {"code": -1, "message": "返回不是合法 JSON"}
+        return payload
+
+    def report_play(self, item_id, source_id="0", seconds=0, phase="full"):
+        """上报一次播放：start 写入「最近播放」(startplay)，finish 累计听歌排行 (play)"""
+        key = str(item_id or "").strip()
+        if not key.isdigit():
+            raise PluginError(1007, "曲目 id 不合法: %s" % (key or "(空)"))
+        if not self.cookies.get("MUSIC_U"):
+            return {"platform": "netease", "id": key, "phase": phase,
+                    "uploaded": False, "reason": "未登录网易云"}
+        src = str(source_id or "0").strip()
+        if not src.isdigit():
+            src = "0"
+        try:
+            duration = max(0, int(round(float(seconds or 0))))
+        except (TypeError, ValueError):
+            duration = 0
+        base = {
+            "id": key,
+            "type": "song",
+            "mainsite": "1",
+            "mainsiteWeb": "1",
+            "content": "id=%s" % src,
+        }
+        results = {}
+        reasons = []
+        if phase in ("start", "full"):
+            reply = self._weblog("startplay", base)
+            code = as_int(reply.get("code"), -1)
+            results["startplay"] = code
+            if code != 200:
+                reasons.append("startplay: %s" % (reply.get("message") or code))
+        if phase in ("finish", "full"):
+            play_body = dict(base)
+            play_body.update({
+                "download": 0,
+                "end": "playend",
+                "sourceId": src,
+                "time": duration,
+                "wifi": 0,
+                "source": "list",
+            })
+            reply = self._weblog("play", play_body)
+            code = as_int(reply.get("code"), -1)
+            results["play"] = code
+            if code != 200:
+                reasons.append("play: %s" % (reply.get("message") or code))
+        uploaded = bool(results) and all(code == 200 for code in results.values())
+        if uploaded:
+            log("听歌记录上报成功 id=%s phase=%s time=%s" % (key, phase, duration))
+        else:
+            log("听歌记录上报失败 id=%s phase=%s：%s" % (key, phase, "；".join(reasons) or "无响应"))
+        data = {
+            "platform": "netease",
+            "id": key,
+            "phase": phase,
+            "uploaded": uploaded,
+            "codes": results,
+        }
+        if reasons:
+            data["reason"] = "；".join(reasons)
+        return data
 
     def _after_login(self):
         self.invalidate_account_dependent()
@@ -2003,6 +2249,15 @@ def handle_request(payload):
             page = max(1, as_int(params.get("page"), 1))
             page_size = min(50, max(1, as_int(params.get("page_size"), 20)))
             return ok(CLIENT.search_playlists(keyword, page, page_size))
+
+        if op == "report_play":
+            return ok(CLIENT.report_play(
+                require_id(item_id),
+                params.get("sourceid") or params.get("source_id") or params.get("sourceId") or "0",
+                params.get("seconds") if params.get("seconds") is not None else
+                (params.get("time") if params.get("time") is not None else params.get("duration", 0)),
+                str(params.get("phase") or "full").strip().lower(),
+            ))
 
         if op == "settings":
             # alias → settings_get；handle_request 收到的是 alias 之前的 op（原值）

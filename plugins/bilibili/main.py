@@ -67,7 +67,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 
 API = "https://api.bilibili.com"
 PASSPORT = "https://passport.bilibili.com"   # 扫码登录（passport-login 二维码接口只在 passport 域）
@@ -165,6 +165,7 @@ OP_ALIASES = {
     "qr_check": "login_qr_check", "login_qr": "login_qr_check",
     "export_cookies": "export_cookie", "cookie_export": "export_cookie", "dump_cookie": "export_cookie",
     "settings": "settings_get",
+    "scrobble": "report_play", "play_record": "report_play", "report": "report_play",
 }
 
 
@@ -485,6 +486,10 @@ class CookieStore:
 
     def sessdata(self):
         match = re.search(r"SESSDATA=([^;]+)", self.text or "")
+        return match.group(1) if match else ""
+
+    def csrf(self):
+        match = re.search(r"bili_jct=([^;]+)", self.text or "")
         return match.group(1) if match else ""
 
 
@@ -908,6 +913,76 @@ class BiliClient:
         }
         self.cache.set(cache_key, video, 600)
         return video
+
+    def post_form(self, path, form, action="请求", timeout=8):
+        """POST application/x-www-form-urlencoded；返回解析后的 JSON（不做重试，上报类用）"""
+        url = path if re.match(r"^https?://", path) else API + path
+        body = urllib.parse.urlencode(form).encode("utf-8")
+        headers = self._headers(extra={"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"})
+        request = urllib.request.Request(url, data=body, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                raw = response.read()
+        except urllib.error.HTTPError as error:
+            raw = b""
+            try:
+                raw = error.read() or b""
+            except Exception:  # noqa: BLE001 - 读不到错误体不影响返回
+                raw = b""
+            payload = None
+            try:
+                payload = json.loads(raw.decode("utf-8", "replace") or "{}")
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict):
+                return payload
+            return {"code": -1, "message": "HTTP %d" % error.code}
+        except (urllib.error.URLError, OSError, ValueError) as error:
+            return {"code": -1, "message": str(error)}
+        try:
+            payload = json.loads(raw.decode("utf-8", "replace") or "{}")
+        except ValueError:
+            return {"code": -1, "message": "返回不是合法 JSON"}
+        return payload if isinstance(payload, dict) else {"code": -1, "message": "返回格式异常"}
+
+    def report_play(self, video, progress=0):
+        """向 bilibili 历史记录上报观看进度（/x/v2/history/report，需 SESSDATA + csrf）"""
+        if not self.cookies.has_sessdata():
+            return {"platform": "bilibili", "id": video.get("item_id", ""),
+                    "uploaded": False, "reason": "未登录哔哩哔哩"}
+        csrf = self.cookies.csrf()
+        if not csrf:
+            return {"platform": "bilibili", "id": video.get("item_id", ""),
+                    "uploaded": False, "reason": "登录 Cookie 缺少 bili_jct（csrf）"}
+        try:
+            seconds = max(0, int(round(float(progress or 0))))
+        except (TypeError, ValueError):
+            seconds = 0
+        form = {
+            "aid": str(video.get("aid") or ""),
+            "cid": str(video.get("cid") or ""),
+            "progress": str(seconds),
+            "platform": "android",
+            "csrf": csrf,
+        }
+        reply = self.post_form("/x/v2/history/report", form, action="上报播放记录")
+        code = as_int(reply.get("code"), -1)
+        uploaded = code == 0
+        if uploaded:
+            log("听歌记录上报成功 id=%s progress=%s" % (video.get("item_id", ""), seconds))
+        else:
+            log("听歌记录上报失败 id=%s code=%s %s" % (
+                video.get("item_id", ""), code, reply.get("message") or ""))
+        data = {
+            "platform": "bilibili",
+            "id": video.get("item_id", ""),
+            "uploaded": uploaded,
+            "code": code,
+            "progress": seconds,
+        }
+        if not uploaded:
+            data["reason"] = str(reply.get("message") or ("code=%s" % code))
+        return data
 
     def playurl(self, video, fnval=4048, qn=0):
         """取播放地址；优先 WBI 端点，失败退回旧端点"""
@@ -1953,6 +2028,27 @@ def op_settings_get(params):
     }
 
 
+def op_report_play(params):
+    raw = str(params.get("id") or params.get("item_id") or "").strip()
+    if not raw:
+        raise PluginError(1007, "缺少曲目 id")
+    video = CLIENT.video(raw)
+    seconds = params.get("seconds")
+    if seconds is None:
+        seconds = params.get("time")
+    if seconds is None:
+        seconds = params.get("progress", params.get("duration", 0))
+    phase = str(params.get("phase") or "full").strip().lower()
+    try:
+        value = float(seconds or 0)
+    except (TypeError, ValueError):
+        value = 0.0
+    progress = max(1, int(round(value))) if phase in ("start", "full") else max(1, int(round(value)))
+    result = CLIENT.report_play(video, progress)
+    result["phase"] = phase
+    return result
+
+
 HANDLERS = {
     "search": op_search,
     "get_song": op_get_song,
@@ -1974,6 +2070,7 @@ HANDLERS = {
     "logout": op_logout,
     "export_cookie": op_export_cookie,
     "settings_get": op_settings_get,
+    "report_play": op_report_play,
 }
 
 

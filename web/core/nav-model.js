@@ -17,6 +17,7 @@ export const CORE_NAV_ITEMS = Object.freeze([
   Object.freeze({ id: 'library', route: 'library', group: 'primary', icon: 'library', order: 20, hideable: true, fixed: false }),
   Object.freeze({ id: 'search', route: 'search', group: 'primary', icon: 'search', order: 30, hideable: true, fixed: false }),
   Object.freeze({ id: 'discover', route: 'discover', group: 'primary', icon: 'globe', order: 40, hideable: true, fixed: false }),
+  Object.freeze({ id: 'fm', route: 'fm', group: 'secondary', icon: 'sparkles', order: 44, hideable: true, fixed: false }),
   Object.freeze({ id: 'recent', route: 'recent', group: 'secondary', icon: 'clock', order: 45, hideable: true, fixed: false }),
   Object.freeze({ id: 'stats', route: 'stats', group: 'secondary', icon: 'equalizer', order: 46, hideable: true, fixed: false }),
   Object.freeze({ id: 'playlists', route: 'playlists', group: 'secondary', icon: 'playlist', order: 50, hideable: true, fixed: false }),

@@ -20,6 +20,8 @@ import { revealInFolder } from './reveal.js';
 import { renderHome, renderMore, renderPluginPage } from './home.js';
 import { renderRecent } from './recent.js';
 import { renderStats } from './stats.js';
+import { renderFm } from './fm.js';
+import { buildTasteProfile, tasteSummary } from './core/taste.js';
 
 // ---------------------------------------------------------------- 小工具
 // 封面可能是在线 URL、data: URL，或曲库相对路径 covers/<hash>.<ext>；
@@ -2466,7 +2468,7 @@ function playlistTrackToItem(track) {
     qualities: [],
     groupKey: track.group_key || '',
     songKey: '',
-    sourceLabel: track.platform === 'local' ? '本地' : track.platform
+    sourceLabel: platformLabel(track.platform || 'local')
   };
 }
 
@@ -4162,52 +4164,54 @@ function unwrapPlugin(res) {
 
 export async function renderDiscover(root) {
   const PLUGIN = 'recommend';
+  const readTaste = () => {
+    try { return buildTasteProfile({ favoriteArtists: (state.settings && state.settings.favorite_artists) || [] }); }
+    catch (error) { return {}; }
+  };
   const ui = {
     mode: 'recommend_daily',
     keyword: '', artist: '', mood: '', seed: '', sources: '',
     loading: false, items: [], prefs: null,
-    modes: [], moods: [], platforms: [], error: '', meta: null,
+    modes: [], moods: [], platforms: [], error: '', meta: null, profile: readTaste(),
     feedbackGiven: {}
   };
+  // 先用内置元信息把页面画出来（不再等 modes / prefs 两个串行请求）
+  ui.modes = [
+    {id: 'recommend_daily', label: '每日推荐', icon: 'calendar', desc: '自动读取听歌报告里的常听歌手与曲风，叠加当天轮换的探索词。', needs_input: 'none'},
+    {id: 'roam', label: '漫游', icon: 'globe', desc: '以新颖度优先的随机游走，越听越陌生又不全是噪音。', needs_input: 'none'},
+    {id: 'explore', label: '探索', icon: 'compass', desc: '输入关键词 / 曲风 / 心情，跨音源聚合排序。', needs_input: 'keyword'},
+    {id: 'similar', label: '相似推荐', icon: 'link', desc: '输入歌手或歌曲，找风格相近的曲目。', needs_input: 'artist'},
+    {id: 'mood', label: '心情电台', icon: 'heart', desc: '选一种心情，自动编排契合情绪的音乐。', needs_input: 'mood'}
+  ];
   const modeDef = (id) => ui.modes.find((m) => m.id === id) || {};
   const needsInput = (m) => !!(m && m.needs_input && m.needs_input !== 'none');
 
-  root.innerHTML = spinnerRow('连接推荐插件…');
-  let metaRes;
-  try {
-    metaRes = await api('POST', '/music/request', {source: PLUGIN, op: 'modes'});
-  } catch (error) {
-    root.innerHTML = emptyState('推荐插件未连接',
-      '请确保 radmusic_server 已加载 recommend 插件（plugins/recommend/main.py）并正在运行。',
-      'plugin');
-    return;
-  }
-  const m = unwrapPlugin(metaRes);
-  if (!m.ok) {
-    root.innerHTML = emptyState('推荐插件返回异常', m.message || '无法获取模式列表', 'warning');
-    return;
-  }
-  ui.modes = m.data.modes || [];
-  ui.moods = m.data.moods || [];
-  ui.platforms = m.data.platforms || [];
-  if (!ui.modes.length) {
-    ui.modes = [
-      {id: 'recommend_daily', label: '每日推荐', icon: 'calendar', desc: '根据你的收藏歌手与曲风，叠加当天轮换的探索词。', needs_input: 'none'},
-      {id: 'roam', label: '漫游', icon: 'globe', desc: '以新颖度优先的随机游走，越听越陌生又不全是噪音。', needs_input: 'none'},
-      {id: 'explore', label: '探索', icon: 'compass', desc: '输入关键词 / 曲风 / 心情，跨音源聚合排序。', needs_input: 'keyword'},
-      {id: 'similar', label: '相似推荐', icon: 'link', desc: '输入歌手或歌曲，找风格相近的曲目。', needs_input: 'artist'},
-      {id: 'mood', label: '心情电台', icon: 'heart', desc: '选一种心情，自动编排契合情绪的音乐。', needs_input: 'mood'}
-    ];
-  }
-
-  try {
-    const pg = await api('POST', '/music/request', {source: PLUGIN, op: 'preferences_get'});
-    const pu = unwrapPlugin(pg);
-    if (pu.ok) ui.prefs = pu.data;
-  } catch (e) { /* 偏好可选 */ }
-
   paint();
+  // 默认模式无需输入：立刻发起推荐，和后台的 modes / prefs 并行
   if (!needsInput(modeDef(ui.mode))) run();
+
+  // 元信息 / 手动偏好后台补齐：不挡首屏、不挡推荐结果
+  (async () => {
+    try {
+      const metaRes = await api('POST', '/music/request', {source: PLUGIN, op: 'modes'});
+      const m = unwrapPlugin(metaRes);
+      if (m.ok) {
+        const nextModes = Array.isArray(m.data.modes) && m.data.modes.length ? m.data.modes : ui.modes;
+        ui.moods = m.data.moods || [];
+        ui.platforms = m.data.platforms || [];
+        const changed = JSON.stringify(nextModes.map((x) => [x.id, x.desc])) !== JSON.stringify(ui.modes.map((x) => [x.id, x.desc]));
+        ui.modes = nextModes;
+        const activeTag = document.activeElement && document.activeElement.tagName;
+        const typing = /INPUT|TEXTAREA/.test(activeTag || '') && root.contains(document.activeElement);
+        if (changed && !typing) paint();
+      }
+    } catch (error) { /* 插件未连接时保留默认模式，run() 会给出错误提示 */ }
+    try {
+      const pg = await api('POST', '/music/request', {source: PLUGIN, op: 'preferences_get'});
+      const pu = unwrapPlugin(pg);
+      if (pu.ok) ui.prefs = pu.data;
+    } catch (e) { /* 偏好可选 */ }
+  })();
 
   function paint() {
     const tabs = ui.modes.map((m) =>
@@ -4217,10 +4221,16 @@ export async function renderDiscover(root) {
     const controls = needsInput(md) ? controlPanel() :
       '<div class="discover-hint">' + icon('sparkles', 16) +
       '<span>' + esc(md.desc || '点击「生成推荐」开始') + '</span></div>';
+    const summary = tasteSummary(ui.profile);
+    const autoTaste = '<div class="discover-auto-taste">' + icon('sparkles', 14) +
+      (summary.hasHistory
+        ? '<span>已按听歌报告自动校准偏好：' + esc(summary.topArtists.slice(0, 4).join(' / ') || '你的曲库口味') +
+          (summary.recentCount ? ' · 最近 ' + summary.recentCount + ' 首' : '') + '</span>'
+        : '<span>还没有听歌记录，先按热门探索；多听几首后会自动从听歌报告校准偏好</span>') + '</div>';
     root.innerHTML =
       '<div class="discover">' +
         '<div class="discover-modes">' + tabs + '</div>' +
-        '<div class="discover-controls">' + controls +
+        '<div class="discover-controls">' + controls + autoTaste +
           '<div class="discover-actions">' +
             '<button class="btn primary" id="disc-run">' + icon('refresh', 16) +
               (ui.mode === 'recommend_daily' ? '生成今日推荐' : '生成推荐') + '</button>' +
@@ -4306,6 +4316,9 @@ export async function renderDiscover(root) {
     paintResults();
     const op = ui.mode;
     const params = {};
+    // 自动从听歌报告推导偏好随请求带上（无需用户填写；插件会与手动偏好合并）
+    ui.profile = readTaste();
+    params.profile = ui.profile;
     if (ui.sources) params.sources = ui.sources.split(',').map((s) => s.trim()).filter(Boolean);
     if (op === 'explore') { params.keyword = ui.keyword.trim(); if (ui.mood) params.mood = ui.mood; }
     else if (op === 'similar') { params.artist = ui.artist.trim(); }
@@ -4451,18 +4464,26 @@ export async function renderDiscover(root) {
     const genres = (p.genres || []).join(', ');
     const excluded = new Set(p.excluded_platforms || []);
     const cfg = p.config || {};
+    const taste = tasteSummary(ui.profile || readTaste());
+    const autoSummary = taste.hasHistory
+      ? (taste.topArtists.length ? taste.topArtists.join('、') : '已根据听歌记录生成') : '还没有听歌记录，先按热门探索';
     const srcChecks = ui.platforms.map((pl) =>
       '<label class="check"><input type="checkbox" data-excl="' + esc(pl) + '"' + (excluded.has(pl) ? ' checked' : '') + '/> ' + esc(platformLabel(pl)) + '</label>').join('');
     const body =
-      '<div class="field"><div class="field-info"><strong>收藏歌手</strong><span>逗号分隔，用于每日推荐与相似推荐的种子</span></div>' +
-        '<div class="field-control wide"><input class="text-input" id="pref-fav" value="' + esc(fav) + '" placeholder="周杰伦, Taylor Swift" /></div></div>' +
-      '<div class="field"><div class="field-info"><strong>偏好曲风</strong><span>逗号分隔，影响每日推荐的探索方向</span></div>' +
-        '<div class="field-control wide"><input class="text-input" id="pref-genres" value="' + esc(genres) + '" placeholder="流行, 摇滚, 民谣" /></div></div>' +
+      '<div class="field"><div class="field-info"><strong>自动偏好（来自听歌报告）</strong><span>无需填写：常听歌手、最近播放与音源习惯会自动参与推荐</span></div>' +
+        '<div class="field-control wide"><div class="discover-auto-chips">' +
+          (taste.topArtists.length
+            ? taste.topArtists.map((name) => '<span class="tag">' + esc(name) + '</span>').join('')
+            : '<span class="tag">' + esc(autoSummary) + '</span>') + '</div></div></div>' +
+      '<div class="field"><div class="field-info"><strong>补充收藏歌手（可选）</strong><span>仅作补充，不填也会自动从听歌报告学习</span></div>' +
+        '<div class="field-control wide"><input class="text-input" id="pref-fav" value="' + esc(fav) + '" placeholder="留空即可，例：周杰伦, Taylor Swift" /></div></div>' +
+      '<div class="field"><div class="field-info"><strong>补充偏好曲风（可选）</strong><span>可选，影响每日推荐的探索方向</span></div>' +
+        '<div class="field-control wide"><input class="text-input" id="pref-genres" value="' + esc(genres) + '" placeholder="留空即可，例：流行, 摇滚, 民谣" /></div></div>' +
       '<div class="field"><div class="field-info"><strong>排除音源</strong><span>勾选的音源不会出现在推荐里</span></div>' +
         '<div class="field-control wide"><div class="field-grid">' + (srcChecks || '<span class="muted">暂无可用音源</span>') + '</div></div></div>' +
       '<div class="field"><div class="field-info"><strong>每日推荐条数</strong><span>10 - 60</span></div>' +
         '<div class="field-control"><input class="text-input" id="pref-limit" type="number" min="10" max="60" value="' + esc(String(cfg.daily_limit || 30)) + '" style="width:90px" /></div></div>' +
-      '<div class="field"><div class="field-info"><strong>漫游新颖度</strong><span>0 最熟悉 ~ 1 最新颖</span></div>' +
+      '<div class="field"><div class="field-info"><strong>漫游 / 私人 FM 新颖度</strong><span>0 最熟悉 ~ 1 最新颖</span></div>' +
         '<div class="field-control"><input class="text-input" id="pref-disco" type="number" min="0" max="1" step="0.05" value="' + esc(String(cfg.discovery_ratio != null ? cfg.discovery_ratio : 0.5)) + '" style="width:90px" /></div></div>';
     const footer = '<button class="btn ghost" data-modal-close>取消</button><button class="btn primary" id="pref-save">保存</button>';
     openModal({title: '推荐偏好', body: body, footer: footer, wide: true, onMount: (box, close) => {
@@ -4522,6 +4543,7 @@ export const VIEWS = {
   home: renderHome,
   recent: renderRecent,
   stats: renderStats,
+  fm: renderFm,
   more: renderMore,
   plugin: renderPluginPage,
   library: renderLibrary,

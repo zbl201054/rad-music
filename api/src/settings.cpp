@@ -192,6 +192,8 @@ json::Value AppSettings::to_json() const {
     v.set("update_gitee_repo", update_gitee_repo);
     v.set("update_channel", update_channel);
     v.set("update_auto_apply", update_auto_apply);
+    v.set("update_auto_check", update_auto_check);
+    v.set("play_record_upload", play_record_upload);
     v.set("favorite_artists", favorite_artists);
     v.set("plugin_enabled", plugin_enabled);
     if (!plugin_settings.empty()) v.set("plugin_settings", plugin_settings);
@@ -319,6 +321,12 @@ void AppSettings::merge_json(const json::Value& v) {
     }
     if (v.contains("update_auto_apply")) {
         update_auto_apply = v.get_bool("update_auto_apply", update_auto_apply);
+    }
+    if (v.contains("update_auto_check")) {
+        update_auto_check = v.get_bool("update_auto_check", update_auto_check);
+    }
+    if (v.contains("play_record_upload")) {
+        play_record_upload = v.get_bool("play_record_upload", play_record_upload);
     }
     if (const json::Value* enabled = v.find("plugin_enabled"); enabled && enabled->is_object()) {
         for (const auto& kv : enabled->as_object()) {

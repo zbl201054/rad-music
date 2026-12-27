@@ -45,7 +45,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGINS_DIR = os.path.dirname(HERE)          # plugins/
 LOG_FILE = os.path.join(HERE, "plugin.log")
@@ -103,6 +103,142 @@ def as_float(value, default=0.0):
 
 def norm_text(value):
     return re.sub(r"\s+", " ", str(value or "")).strip()
+
+
+def norm_lower(value):
+    return norm_text(value).lower()
+
+
+def norm_profile(raw):
+    """归一化前端从听歌报告推导出的自动偏好（profile）。字段缺失都按空处理。"""
+    if not isinstance(raw, dict):
+        return {}
+    def names(key, limit):
+        out = []
+        seen = set()
+        values = raw.get(key)
+        if not isinstance(values, list):
+            return out
+        for value in values:
+            if isinstance(value, dict):
+                value = value.get("name") or value.get("title") or ""
+            name = norm_text(value)
+            key2 = name.lower()
+            if not name or key2 in seen:
+                continue
+            seen.add(key2)
+            out.append(name)
+            if len(out) >= limit:
+                break
+        return out
+    tracks = []
+    for key in ("tracks", "recent_tracks"):
+        values = raw.get(key)
+        if not isinstance(values, list):
+            continue
+        for item in values:
+            if not isinstance(item, dict):
+                continue
+            title = norm_text(item.get("title") or item.get("name"))
+            artist = norm_text(item.get("artist"))
+            if title:
+                tracks.append({"title": title, "artist": artist})
+    heard = []
+    heard_seen = set()
+    def push_heard(title, artist):
+        t, a = norm_lower(title), norm_lower(artist)
+        if not t or (t, a) in heard_seen:
+            return
+        heard_seen.add((t, a))
+        if len(heard) < 160:
+            heard.append((t, a))
+    values = raw.get("heard")
+    if isinstance(values, list):
+        for item in values:
+            if isinstance(item, dict):
+                push_heard(item.get("title") or item.get("name"), item.get("artist"))
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                push_heard(item[0], item[1])
+    for track in tracks:
+        push_heard(track["title"], track["artist"])
+    weights = {}
+    source_weights = raw.get("source_weights")
+    if isinstance(source_weights, dict):
+        for platform, value in source_weights.items():
+            platform = norm_text(platform)
+            weight = as_float(value, 0.0)
+            if platform and 0.1 <= weight <= 5.0:
+                weights[platform.lower()] = weight
+    recent_tracks = []
+    values = raw.get("recent_tracks")
+    if isinstance(values, list):
+        for item in values:
+            if isinstance(item, dict) and norm_text(item.get("title") or item.get("name")):
+                recent_tracks.append({
+                    "title": norm_text(item.get("title") or item.get("name")),
+                    "artist": norm_text(item.get("artist")),
+                    "platform": norm_text(item.get("platform")),
+                })
+    return {
+        "artists": names("artists", 12),
+        "recent_artists": names("recent_artists", 10),
+        "tracks": tracks[:20],
+        "recent_tracks": recent_tracks[:20],
+        "heard": heard,
+        "source_weights": weights,
+        "plays": as_int(raw.get("plays"), 0),
+        "seconds": as_int(raw.get("seconds"), 0),
+        "has_history": bool(raw.get("has_history")) or bool(names("artists", 12)) or bool(heard),
+    }
+
+
+def profile_fingerprint(profile):
+    if not profile:
+        return "none"
+    payload = {
+        "a": profile.get("artists"),
+        "ra": profile.get("recent_artists"),
+        "t": profile.get("tracks"),
+        "rt": profile.get("recent_tracks"),
+        "sw": profile.get("source_weights"),
+        "h": profile.get("heard"),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def parse_exclusions(raw):
+    """把前端传来的排除项解析成 platform:id 集合与 (title, artist) 集合。
+
+    兼容三种写法：
+      - {"platform": "netease", "id": "123", "title": "...", "artist": "..."}
+      - "platform:id"
+      - "title|artist"
+    """
+    ids = set()
+    tracks = set()
+    if not isinstance(raw, list):
+        return ids, tracks
+    for item in raw:
+        if isinstance(item, dict):
+            platform = norm_lower(item.get("platform"))
+            item_id = norm_lower(item.get("id") or item.get("item_id"))
+            title = norm_lower(item.get("title") or item.get("name"))
+            artist = norm_lower(item.get("artist"))
+            if platform and item_id:
+                ids.add(platform + ":" + item_id)
+            if title:
+                tracks.add((title, artist))
+            continue
+        text = norm_text(item)
+        if not text:
+            continue
+        if "|" in text:
+            title, _, artist = text.partition("|")
+            tracks.add((title.strip().lower(), artist.strip().lower()))
+        elif ":" in text:
+            ids.add(text.lower())
+    return ids, tracks
 
 
 def seeds_for_day(seed_key=""):
@@ -235,9 +371,13 @@ DEFAULT_PREFS = {
 class Preferences:
     def __init__(self):
         self._lock = threading.RLock()
+        self.version = 1
         self.data = dict(DEFAULT_PREFS)
         self.data["config"] = dict(DEFAULT_PREFS["config"])
         self.data["mood_weights"] = dict(DEFAULT_PREFS["mood_weights"])
+        for key in ("favorite_artists", "genres", "excluded_platforms", "liked", "disliked"):
+            self.data[key] = list(DEFAULT_PREFS[key])
+        self.data["source_weights"] = {}
         self.load()
 
     def load(self):
@@ -299,8 +439,18 @@ class Preferences:
                 self.data["config"].update(patch["config"])
                 changed = True
         if changed:
+            with self._lock:
+                self.version += 1
             self.save()
         return self.get()
+
+    def extra(self):
+        """喜欢 / 最近播放的原始条目（用于合并自动偏好时补歌手权重）。"""
+        with self._lock:
+            return {
+                "liked": [dict(e) for e in self.data.get("liked", [])[:60]],
+                "recent_plays": [dict(e) for e in self.data.get("recent_plays", [])[:40]],
+            }
 
     def record_feedback(self, action, track):
         if not isinstance(track, dict):
@@ -338,6 +488,7 @@ class Preferences:
                 self.data["recent_plays"] = self.data["recent_plays"][:200]
             else:
                 return
+            self.version += 1
             self.save()
 
     def disliked_set(self):
@@ -426,7 +577,7 @@ MOOD_LABELS = {
 # 模式元信息（前端 modes 用）
 MODES = [
     {"id": "recommend_daily", "label": "每日推荐", "icon": "calendar",
-     "desc": "根据你的收藏歌手与曲风，叠加当天轮换的探索词，每天不一样。", "needs_input": "none"},
+     "desc": "自动读取听歌报告里的常听歌手与曲风，叠加当天轮换的探索词，无需手动填写偏好。", "needs_input": "none"},
     {"id": "roam", "label": "漫游", "icon": "globe",
      "desc": "以新颖度优先的随机游走，越听越陌生又不全是噪音。", "needs_input": "none"},
     {"id": "explore", "label": "探索", "icon": "compass",
@@ -439,12 +590,36 @@ MODES = [
 
 
 class Recommender:
+    # 单次搜索请求上限：某个音源慢/卡住时不至于把整次推荐拖到 12 秒
+    SEARCH_TIMEOUT_CAP = 6
+    CACHE_TTL_DAILY = 12 * 3600
+
     def __init__(self, registry, prefs):
         self.registry = registry
         self.prefs = prefs
-        self._daily_cache = {"date": "", "data": None}
-        self._daily_lock = threading.Lock()
-        self._source_limiter = RateLimiter(4)
+        self._cache = {}
+        self._cache_lock = threading.Lock()
+        # 之前 4 qps 会把 16 个并发搜索串成 4 秒起步；各音源插件自己有 QPS 保护，
+        # 这里放宽到 12 qps，把「发现 / 每日推荐」的等待从 8~12 秒压到 1~2 秒
+        self._source_limiter = RateLimiter(12)
+
+    # ---------------------------------------------------------- 结果缓存
+    def _cache_get(self, key, ttl):
+        now = time.time()
+        with self._cache_lock:
+            entry = self._cache.get(key)
+            if entry and now - entry[0] < ttl:
+                return entry[1]
+        return None
+
+    def _cache_put(self, key, value):
+        with self._cache_lock:
+            if len(self._cache) >= 96:
+                # 简单淘汰最旧的一批，避免常驻进程无限增长
+                oldest = sorted(self._cache.items(), key=lambda pair: pair[1][0])[:32]
+                for old_key, _ in oldest:
+                    self._cache.pop(old_key, None)
+            self._cache[key] = (time.time(), value)
 
     # ---------------------------------------------------------- 调音源
     def call_source(self, platform, op, params, timeout):
@@ -476,8 +651,12 @@ class Recommender:
     def active_platforms(self, includes=None):
         all_platforms = self.registry.platforms()
         excluded = set(self.prefs.data["excluded_platforms"])
-        if includes:
+        wanted = []
+        if isinstance(includes, (list, tuple)):
+            wanted = [norm_text(p) for p in includes if norm_text(p)]
+        elif isinstance(includes, str):
             wanted = [p.strip() for p in includes.split(",") if p.strip()]
+        if wanted:
             chosen = [p for p in wanted if p in all_platforms]
             if chosen:
                 return [p for p in chosen if p not in excluded]
@@ -489,30 +668,41 @@ class Recommender:
                 return [p for p in chosen if p not in excluded]
         return [p for p in all_platforms if p not in excluded]
 
-    def source_weight(self, platform):
-        weights = self.prefs.data["source_weights"]
-        if platform in weights:
-            return as_float(weights[platform], 1.0)
-        return 1.0
+    def source_weight(self, platform, profile=None):
+        weight = as_float(self.prefs.data["source_weights"].get(platform), 1.0)
+        if profile:
+            auto = profile.get("source_weights") or {}
+            weight *= as_float(auto.get(norm_lower(platform)), 1.0)
+        return max(0.3, min(2.5, weight))
 
     # ---------------------------------------------------------- 取候选
     def gather(self, keywords_with_weights, platforms, per_source, timeout):
         """keywords_with_weights: [(keyword, weight), ...]；并发请求各音源。"""
         tasks = []
+        seen_tasks = set()
         for platform in platforms:
             source = self.registry.get(platform)
             if not source:
                 continue
             for keyword, weight in keywords_with_weights:
+                keyword = norm_text(keyword)
+                if not keyword:
+                    continue
+                key = (platform, keyword.lower())
+                if key in seen_tasks:
+                    continue
+                seen_tasks.add(key)
                 tasks.append((platform, source["name"], keyword, weight))
         results = []
         if not tasks:
             return results
 
+        request_timeout = max(3, min(as_int(timeout, self._timeout()), self.SEARCH_TIMEOUT_CAP))
+
         def run(task):
             platform, name, keyword, weight = task
             data = self.call_source(platform, "search", {
-                "keyword": keyword, "page": 1, "page_size": per_source, "type": "song"}, timeout)
+                "keyword": keyword, "page": 1, "page_size": per_source, "type": "song"}, request_timeout)
             if not data:
                 return []
             items = data.get("items")
@@ -525,7 +715,7 @@ class Recommender:
                     out.append(item)
             return out
 
-        with ThreadPoolExecutor(max_workers=min(8, len(tasks))) as pool:
+        with ThreadPoolExecutor(max_workers=max(1, min(16, len(tasks)))) as pool:
             for chunk in pool.map(run, tasks):
                 results.extend(chunk)
         return results
@@ -571,35 +761,162 @@ class Recommender:
                 return len(order) - order.index(level)
         return 0
 
+    # ---------------------------------------------------------- 自动偏好（听歌报告）+ 过滤
+    @staticmethod
+    def _profile(params):
+        if not isinstance(params, dict):
+            return {}
+        return norm_profile(params.get("profile"))
+
+    def _taste_artists(self, profile, limit=8):
+        """合并手动收藏歌手 + 听歌报告推导的常听歌手 + 最近播放 / 喜欢，按亲密度排序。"""
+        prefs = self.prefs.get()
+        extra = self.prefs.extra()
+        out = []
+        seen = set()
+
+        def add(raw):
+            name = norm_text(raw)
+            if not name:
+                return False
+            for part in re.split(r"\s*(?:/|、|,|，|&|＆|;|；|\bfeat\.?|\bft\.?)\s*", name, flags=re.I):
+                part = norm_text(part)
+                if not part or part in ("未知艺术家", "未知歌手", "佚名"):
+                    continue
+                key = part.lower()
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append(part)
+                if len(out) >= limit:
+                    return True
+            return False
+
+        for artist in prefs.get("favorite_artists") or []:
+            if add(artist):
+                return out[:limit]
+        for artist in profile.get("artists") or []:
+            if add(artist):
+                return out[:limit]
+        for artist in profile.get("recent_artists") or []:
+            if add(artist):
+                return out[:limit]
+        for entry in extra.get("liked") or []:
+            if add(entry.get("artist")):
+                return out[:limit]
+        for entry in extra.get("recent_plays") or []:
+            if add(entry.get("artist")):
+                return out[:limit]
+        return out[:limit]
+
+    @staticmethod
+    def _heard_keys(profile):
+        heard = profile.get("heard") if isinstance(profile, dict) else None
+        if not isinstance(heard, list):
+            return set()
+        return {(norm_lower(item[0]), norm_lower(item[1])) for item in heard
+                if isinstance(item, (list, tuple)) and len(item) >= 2}
+
+    @staticmethod
+    def _track_key(item):
+        return (norm_lower(item.get("title")), norm_lower(item.get("artist")))
+
+    def _blocked(self, item, disliked, heard, exclude_ids, exclude_tracks):
+        key = self._track_key(item)
+        if key in disliked or key in heard or key in exclude_tracks:
+            return True
+        platform = norm_lower(item.get("platform"))
+        item_id = norm_lower(item.get("item_id") or item.get("id"))
+        if platform and item_id and (platform + ":" + item_id) in exclude_ids:
+            return True
+        return False
+
+    @staticmethod
+    def _diversify(items, limit, max_per_artist=2):
+        """限制同一歌手的入选数量，避免整页推荐被一个歌手刷屏；不足时再按分数补回。"""
+        picked = []
+        overflow = []
+        counts = {}
+        for item in items:
+            key = norm_lower(item.get("artist"))
+            count = counts.get(key, 0)
+            if count >= max_per_artist:
+                overflow.append(item)
+                continue
+            counts[key] = count + 1
+            picked.append(item)
+            if len(picked) >= limit:
+                return picked
+        for item in overflow:
+            picked.append(item)
+            if len(picked) >= limit:
+                break
+        return picked
+
+    def _cache_key(self, mode, params, profile, platforms, limit):
+        sources = params.get("sources") if isinstance(params, dict) else None
+        if isinstance(sources, (list, tuple)):
+            sources = tuple(sources)
+        return (
+            mode,
+            datetime.date.today().isoformat(),
+            profile_fingerprint(profile),
+            self.prefs.version,
+            tuple(platforms),
+            limit,
+            norm_text(sources) if isinstance(sources, str) else sources,
+            norm_text(params.get("seed") if isinstance(params, dict) else ""),
+        )
+
     # ---------------------------------------------------------- 各模式
     def daily(self, params, limit):
-        prefs = self.prefs.get()
-        fav_artists = self.prefs.liked_artists()
-        genres = [norm_text(g) for g in prefs["genres"] if norm_text(g)]
+        profile = self._profile(params)
         platforms = self.active_platforms(params.get("sources"))
         if not platforms:
             raise PluginError(1009, "没有可用的音源插件（请先启动 netease / bilibili 等）")
 
-        rng = random.Random(seeds_for_day("daily"))
+        # 每日推荐的缓存键只看「长期口味」（常听歌手 / 常听曲目 / 音源权重），
+        # 不因刚听了一首歌（recent/heard 变化）就整天重算，保证当天结果稳定且命中缓存够快
+        stable_profile = {
+            "artists": profile.get("artists"),
+            "tracks": (profile.get("tracks") or [])[:5],
+            "source_weights": profile.get("source_weights"),
+            "has_history": bool(profile.get("artists")),
+        }
+        cache_key = self._cache_key("recommend_daily", params, stable_profile, platforms, limit)
+        cached = self._cache_get(cache_key, self.CACHE_TTL_DAILY)
+        if cached is not None:
+            return cached
+
+        prefs = self.prefs.get()
+        artists = self._taste_artists(profile, 5)
+        genres = [norm_text(g) for g in prefs.get("genres") or [] if norm_text(g)][:2]
+        rng = random.Random(seeds_for_day("daily|" + profile_fingerprint(stable_profile)))
+
         seeds = []
-        for artist in fav_artists[:8]:
-            seeds.append((artist, 2.0))
-        for genre in genres[:6]:
-            seeds.append((genre, 1.2))
-        # 当日轮换的探索词（2~3 个）
-        disc = rng.sample(DISCOVERY_POOL, min(3, len(DISCOVERY_POOL)))
+        for index, artist in enumerate(artists):
+            seeds.append((artist, max(0.8, 1.9 - index * 0.14)))
+        for genre in genres:
+            seeds.append((genre, 1.1))
+        # 当日轮换的探索词（2 个就够，少两个关键词 = 少 4 个搜索请求，明显更快）
+        disc = rng.sample(DISCOVERY_POOL, min(2, len(DISCOVERY_POOL)))
         for kw in disc:
-            seeds.append((kw, 0.6))
+            seeds.append((kw, 0.55))
+        if not seeds:
+            for kw in rng.sample(DISCOVERY_POOL, min(3, len(DISCOVERY_POOL))):
+                seeds.append((kw, 0.8))
 
         items = self.gather(seeds, platforms, 20, self._timeout())
         disliked = self.prefs.disliked_set()
-        items = [it for it in items if (it["title"], it["artist"]) not in disliked]
+        heard = self._heard_keys(profile)
+        exclude_ids, exclude_tracks = parse_exclusions(params.get("exclude"))
+        items = [it for it in items if not self._blocked(it, disliked, heard, exclude_ids, exclude_tracks)]
 
         for it in items:
             score = it["seed_weight"] * 1.0
-            score += self._artist_hit(it["artists"], it["title"], it["album"], fav_artists)
+            score += self._artist_hit(it["artists"], it["title"], it["album"], artists[:5]) * 0.95
             score += 0.3 * self._keyword_hits(it, genres)
-            score += 0.3 * self.source_weight(it["platform"])
+            score += 0.35 * self.source_weight(it["platform"], profile)
             if not it["available"]:
                 score -= 2.0
             score += rng.uniform(0, 0.6)        # 当日稳定抖动
@@ -608,42 +925,56 @@ class Recommender:
         items.sort(key=lambda x: x["score"], reverse=True)
         items = self.dedupe(items)
         items.sort(key=lambda x: x["score"], reverse=True)
-        return self._package(items[:limit], "recommend_daily", [s[0] for s in seeds],
-                             {"artists": fav_artists, "genres": genres})
+        items = self._diversify(items, limit, max_per_artist=3)
+        result = self._package(items, "recommend_daily", [s[0] for s in seeds], {
+            "artists": artists,
+            "genres": genres,
+            "auto_profile": bool(profile.get("has_history")),
+        })
+        self._cache_put(cache_key, result)
+        return result
 
     def roam(self, params, limit):
-        prefs = self.prefs.get()
-        fav_artists = self.prefs.liked_artists()
+        if isinstance(params, dict) and (params.get("fm") is True or norm_lower(params.get("mode")) == "fm"):
+            return self.fm(params, limit)
+        profile = self._profile(params)
         platforms = self.active_platforms(params.get("sources"))
         if not platforms:
             raise PluginError(1009, "没有可用的音源插件（请先启动 netease / bilibili 等）")
         discovery = as_float(self.prefs.data["config"].get("discovery_ratio", 0.5), 0.5)
+        seed_key = norm_text(params.get("seed")) or str(int(time.time() // 600))
+        cache_key = self._cache_key("roam", params, profile, platforms, limit)
+        cached = self._cache_get(cache_key, 600)
+        if cached is not None:
+            return cached
 
-        seed_key = params.get("seed") or str(int(time.time() // 600))
-        rng = random.Random(seeds_for_day(seed_key))
-        # 漫游：以陌生曲风为主，穿插少量熟悉的歌手
-        disc = rng.sample(DISCOVERY_POOL, min(10, len(DISCOVERY_POOL)))
+        pref = self.prefs.get()
+        genres = [norm_text(g) for g in pref.get("genres") or [] if norm_text(g)]
+        rng = random.Random(seeds_for_day(seed_key + "|" + profile_fingerprint(profile)))
+        artists = self._taste_artists(profile, 4)
+        # 漫游：以陌生曲风为主，穿插少量熟悉的歌手；探索词 4 个足够撑起候选池
+        disc = rng.sample(DISCOVERY_POOL, min(4, len(DISCOVERY_POOL)))
         seeds = [(kw, 0.5) for kw in disc]
-        for artist in fav_artists[:3]:
+        for artist in artists[:3]:
             seeds.append((artist, 0.4))
 
-        items = self.gather(seeds, platforms, 18, self._timeout())
+        items = self.gather(seeds, platforms, 20, self._timeout())
         disliked = self.prefs.disliked_set()
-        items = [it for it in items if (it["title"], it["artist"]) not in disliked]
+        heard = self._heard_keys(profile)
+        exclude_ids, exclude_tracks = parse_exclusions(params.get("exclude")) if isinstance(params, dict) else (set(), set())
+        items = [it for it in items if not self._blocked(it, disliked, heard, exclude_ids, exclude_tracks)]
 
         seen_artists = {}
         for it in items:
-            familiarity = self._artist_hit(it["artists"], it["title"], it["album"], fav_artists)
-            keyword_novelty = 1.0 if self._keyword_hits(it, fav_artists + prefs["genres"]) == 0 else 0.0
-            # 漫游核心：新颖度越高越好；太熟悉的降权
-            score = 1.0 + discovery * 3.0 * keyword_novelty
+            familiarity = self._artist_hit(it["artists"], it["title"], it["album"], artists)
+            keyword_novelty = 1.0 if self._keyword_hits(it, artists + genres) == 0 else 0.0
+            score = 1.0 + discovery * 2.4 * keyword_novelty
             score += (1.0 - discovery) * familiarity * 0.5
-            # 同歌手重复惩罚（越往后越狠）
-            artist_key = it["artist"].lower()
+            artist_key = norm_lower(it["artist"])
             repeat = seen_artists.get(artist_key, 0)
             score -= repeat * 1.2
             seen_artists[artist_key] = repeat + 1
-            score += 0.3 * self.source_weight(it["platform"])
+            score += 0.3 * self.source_weight(it["platform"], profile)
             if not it["available"]:
                 score -= 1.5
             score += rng.uniform(0, 0.8)
@@ -652,10 +983,75 @@ class Recommender:
         items.sort(key=lambda x: x["score"], reverse=True)
         items = self.dedupe(items)
         items.sort(key=lambda x: x["score"], reverse=True)
-        return self._package(items[:limit], "roam", disc,
-                             {"discovery_ratio": discovery, "seed": seed_key})
+        items = self._diversify(items, limit, max_per_artist=2)
+        result = self._package(items, "roam", disc, {
+            "discovery_ratio": discovery,
+            "seed": seed_key,
+            "artists": artists,
+            "auto_profile": bool(profile.get("has_history")),
+        })
+        self._cache_put(cache_key, result)
+        return result
+
+    def fm(self, params, limit):
+        """私人 FM 单批：按听歌报告自动口味持续出歌，前端播到队列尾前自动续批。"""
+        profile = self._profile(params)
+        platforms = self.active_platforms(params.get("sources"))
+        if not platforms:
+            raise PluginError(1009, "没有可用的音源插件（请先启动 netease / bilibili 等）")
+        discovery = as_float(self.prefs.data["config"].get("discovery_ratio", 0.5), 0.5)
+        batch = as_int(params.get("batch"), 0) if isinstance(params, dict) else 0
+        nonce = norm_text(params.get("nonce"))[:40] if isinstance(params, dict) else ""
+        artists = self._taste_artists(profile, 8)
+        fp = profile_fingerprint(profile)
+        rng = random.Random("%s|fm|%s|%s|%s|%s" % (
+            datetime.date.today().isoformat(), fp, batch, nonce, int(time.time() // 1800)))
+
+        # 每批轮换熟悉歌手的子集 + 随机探索词：既跟着口味走，又不会每批都长一样
+        pool = artists[:7]
+        if pool:
+            shift = batch % len(pool)
+            pool = pool[shift:] + pool[:shift]
+        chosen = pool[:4]
+        seeds = [(artist, max(0.75, 1.85 - index * 0.12)) for index, artist in enumerate(chosen)]
+        disc = rng.sample(DISCOVERY_POOL, min(3, len(DISCOVERY_POOL)))
+        for kw in disc:
+            seeds.append((kw, 0.45 + 0.45 * discovery))
+        if not seeds:
+            for kw in rng.sample(DISCOVERY_POOL, min(4, len(DISCOVERY_POOL))):
+                seeds.append((kw, 0.8))
+
+        items = self.gather(seeds, platforms, 20, self._timeout())
+        disliked = self.prefs.disliked_set()
+        heard = self._heard_keys(profile)
+        exclude_ids, exclude_tracks = parse_exclusions(params.get("exclude"))
+        items = [it for it in items if not self._blocked(it, disliked, heard, exclude_ids, exclude_tracks)]
+
+        familiarity_artists = chosen or artists
+        for it in items:
+            familiarity = self._artist_hit(it["artists"], it["title"], it["album"], familiarity_artists)
+            novelty = 0.0 if self._keyword_hits(it, familiarity_artists) > 0 else 1.0
+            score = 1.0 + discovery * 2.0 * novelty
+            score += familiarity * 0.55 * (1.0 - discovery * 0.5)
+            score += 0.35 * self.source_weight(it["platform"], profile)
+            if not it["available"]:
+                score -= 2.0
+            score += rng.uniform(0, 0.9)
+            it["score"] = score
+
+        items.sort(key=lambda x: x["score"], reverse=True)
+        items = self.dedupe(items)
+        items.sort(key=lambda x: x["score"], reverse=True)
+        items = self._diversify(items, limit, max_per_artist=2)
+        return self._package(items, "fm", [s[0] for s in seeds], {
+            "batch": batch,
+            "artists": chosen,
+            "auto_profile": bool(profile.get("has_history")),
+            "discovery_ratio": discovery,
+        })
 
     def explore(self, params, limit):
+        profile = self._profile(params)
         keyword = norm_text(params.get("keyword") or params.get("q") or "")
         mood = norm_text(params.get("mood") or "")
         if not keyword and mood and mood in MOOD_SEEDS:
@@ -667,7 +1063,16 @@ class Recommender:
                 keyword = genres[0]
                 seeds = [(keyword, 1.0)]
             else:
-                seeds = [("华语金曲", 1.0)]
+                # 没填偏好曲风也能探索：用听歌报告算出的最常听歌手当种子
+                taste = self._taste_artists(profile, 2)
+                if taste:
+                    keyword = taste[0]
+                    seeds = [(keyword, 1.0)]
+                    if len(taste) > 1:
+                        seeds.append((taste[1], 0.6))
+                else:
+                    keyword = "华语金曲"
+                    seeds = [("华语金曲", 1.0)]
         else:
             seeds = [(keyword, 1.0)]
             if mood and mood in MOOD_SEEDS:
@@ -684,7 +1089,7 @@ class Recommender:
 
         for it in items:
             score = 2.0 * self._keyword_hits(it, [keyword])
-            score += 0.5 * self.source_weight(it["platform"])
+            score += 0.5 * self.source_weight(it["platform"], profile)
             score += 0.2 * self._quality_rank(it)
             if not it["available"]:
                 score -= 2.0
@@ -695,6 +1100,7 @@ class Recommender:
         return self._package(items[:limit], "explore", [keyword], {"keyword": keyword, "mood": mood})
 
     def similar(self, params, limit):
+        profile = self._profile(params)
         artist = norm_text(params.get("artist") or params.get("name") or "")
         title = norm_text(params.get("title") or params.get("track") or "")
         if not artist and not title:
@@ -732,7 +1138,7 @@ class Recommender:
             score = 0.0
             if artist.lower() in it["artist"].lower():
                 score += 3.0
-            score += 0.4 * self.source_weight(it["platform"])
+            score += 0.4 * self.source_weight(it["platform"], profile)
             if not it["available"]:
                 score -= 2.0
             it["score"] = score
@@ -743,6 +1149,7 @@ class Recommender:
         return self._package(items[:limit], "similar", [artist], {"artist": artist})
 
     def mood(self, params, limit):
+        profile = self._profile(params)
         mood = norm_text(params.get("mood") or "")
         if mood not in MOOD_SEEDS:
             raise PluginError(1007, "未知心情：%s（可选 %s）" % (mood, "/".join(MOOD_SEEDS.keys())))
@@ -755,7 +1162,7 @@ class Recommender:
         items = [it for it in items if (it["title"], it["artist"]) not in disliked]
         for it in items:
             score = 1.0 * self._keyword_hits(it, MOOD_SEEDS[mood])
-            score += 0.4 * self.source_weight(it["platform"])
+            score += 0.4 * self.source_weight(it["platform"], profile)
             score += 0.15 * self._quality_rank(it)
             if not it["available"]:
                 score -= 2.0
@@ -766,14 +1173,7 @@ class Recommender:
                              {"mood": mood, "mood_label": MOOD_LABELS.get(mood, mood)})
 
     def feed(self, params, limit):
-        today = datetime.date.today().isoformat()
-        with self._daily_lock:
-            if self._daily_cache["date"] == today and self._daily_cache["data"]:
-                return self._daily_cache["data"]
-        data = self.daily(params, limit)
-        with self._daily_lock:
-            self._daily_cache = {"date": today, "data": data}
-        return data
+        return self.daily(params, limit)
 
     def _timeout(self):
         return max(3, as_int(self.prefs.data["config"].get("timeout_seconds"), DEFAULT_TIMEOUT))
@@ -888,7 +1288,12 @@ class Handler(BaseHTTPRequestHandler):
         if op == "recommend_daily":
             return ok(self.recommender.daily(params, limit))
         if op == "roam":
+            # 兼容运行中的宿主：新 op `fm` 需要宿主重读插件清单；前端用 roam + fm=true 触发
+            if params.get("fm") is True or norm_lower(params.get("mode")) == "fm":
+                return ok(self.recommender.fm(params, limit))
             return ok(self.recommender.roam(params, limit))
+        if op == "fm":
+            return ok(self.recommender.fm(params, limit))
         if op == "explore":
             return ok(self.recommender.explore(params, limit))
         if op == "similar":
@@ -925,7 +1330,7 @@ class Handler(BaseHTTPRequestHandler):
                 "schema": [
                     {"key": "daily_limit", "label": "每日推荐条数", "type": "int",
                      "min": 10, "max": 60, "default": DEFAULT_DAILY_LIMIT},
-                    {"key": "discovery_ratio", "label": "漫游新颖度 (0-1)", "type": "float",
+                    {"key": "discovery_ratio", "label": "漫游 / 私人 FM 新颖度 (0-1)", "type": "float",
                      "min": 0, "max": 1, "default": 0.5},
                     {"key": "timeout_seconds", "label": "单源超时（秒）", "type": "int",
                      "min": 3, "max": 30, "default": DEFAULT_TIMEOUT},

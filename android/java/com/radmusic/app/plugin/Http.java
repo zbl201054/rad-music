@@ -100,6 +100,45 @@ final class Http {
         }
     }
 
+    /**
+     * 同 postForm，但保留响应头：登录接口的登录凭据只在 Set-Cookie 里。
+     */
+    static Raw postFormRaw(String url, java.util.Map<String, String> form, java.util.Map<String, String> headers)
+            throws IOException {
+        StringBuilder body = new StringBuilder();
+        if (form != null) {
+            for (java.util.Map.Entry<String, String> entry : form.entrySet()) {
+                if (body.length() > 0) body.append('&');
+                body.append(encode(entry.getKey())).append('=').append(encode(entry.getValue()));
+            }
+        }
+        final byte[] payload = body.toString().getBytes("UTF-8");
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setConnectTimeout(TIMEOUT);
+            conn.setReadTimeout(TIMEOUT);
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setInstanceFollowRedirects(true);
+            conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=utf-8");
+            if (headers != null) {
+                for (java.util.Map.Entry<String, String> entry : headers.entrySet()) {
+                    conn.setRequestProperty(entry.getKey(), entry.getValue());
+                }
+            }
+            OutputStream out = conn.getOutputStream();
+            out.write(payload);
+            out.close();
+            final int code = conn.getResponseCode();
+            final InputStream stream = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            final String text = stream == null ? "" : readAll(stream);
+            return new Raw(code, text, conn.getHeaderFields());
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
     static JSONObject postJson(String url, java.util.Map<String, String> form,
                                java.util.Map<String, String> headers) throws IOException {
         final String body = postForm(url, form, headers);

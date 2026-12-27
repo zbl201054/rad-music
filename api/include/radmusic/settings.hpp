@@ -79,6 +79,11 @@ struct AppSettings {
     std::string update_channel = "release";
     // 检查更新：下载完成后自动安装并重启（10 秒倒计时，期间可取消）
     bool update_auto_apply = true;
+    // 检查更新：启动与后台自动检测新版本，发现后在界面推送提醒
+    bool update_auto_check = true;
+
+    // 外链音乐（网易云 / 哔哩哔哩）：播放时自动向对应平台上报听歌记录
+    bool play_record_upload = true;
 
     // 收藏的歌手：[{platform, id, name, pic, avatar, alias[]}]
     // 前端「歌手」页收藏按钮写这里，重启 / 换设备（导入备份）后仍能还原。

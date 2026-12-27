@@ -4,7 +4,7 @@
   "type": "source",
   "platforms": ["recommend"],
   "api_version": "1",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "version_range": ">=1.0.0",
   "entry": "main.py",
   "transport": "http",
@@ -13,6 +13,7 @@
   "capabilities": [
     "recommend_daily",
     "roam",
+    "fm",
     "explore",
     "similar",
     "mood",

@@ -2,7 +2,7 @@
   "name": "哔哩哔哩",
   "pakagename": "com.radmusic.bilibili",
   "api_version": "1",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "developer": "Rad Music",
   "description": "哔哩哔哩播放源：搜索 / 收藏夹 / UP 主 / MV",
   "op": [
@@ -25,7 +25,8 @@
     "login_qr_start",
     "login_qr_check",
     "logout",
-    "export_cookie"
+    "export_cookie",
+    "report_play"
   ],
   "platform": [
     "bilibili"

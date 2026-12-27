@@ -79,6 +79,10 @@ const char* update_channel_label(std::string_view id);
 std::string classify_update_channel(const std::string_view tag, bool prerelease);
 // 版本串（"0.12.0-canary.3" / "0.11.0-dev"）→ 频道 id；用于识别当前构建属于哪个频道
 std::string channel_of_version(std::string_view version);
+// 更新订阅档位（channel 设置语义）：release = 只检测正式版；
+// dev = 检测正式版 + 开发版；canary = 三个频道都检测。
+// channel 是某条发布所属频道，tier 是用户订阅档位（release / dev / canary）。
+bool update_channel_allowed(std::string_view tier, std::string_view channel);
 
 // ---------------------------------------------------------------- 下载源
 //

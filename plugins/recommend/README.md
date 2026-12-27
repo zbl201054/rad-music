@@ -58,8 +58,9 @@ python plugins/recommend/main.py --selftest
 
 | op | 参数 | 说明 |
 | --- | --- | --- |
-| `recommend_daily` | `limit`、`sources`（逗号分隔音源，可选） | **每日推荐**：基于收藏歌手 / 曲风 + 当日轮换探索词；当天稳定、每天不同 |
-| `roam` | `limit`、`seed`（可选，可复现）、`sources` | **漫游**：以新颖度优先的随机游走式发现；`discovery_ratio` 越高越偏向冷门与跨风格 |
+| `recommend_daily` | `limit`、`sources`、`profile`（可选，自动偏好） | **每日推荐**：自动读取听歌报告推导的常听歌手/曲目 + 手动补充 + 当日轮换探索词；当天稳定、结果带内存缓存 |
+| `roam` | `limit`、`seed`、`sources`、`profile`；`fm: true` 走私人 FM | **漫游**：以新颖度优先的随机游走式发现；`discovery_ratio` 越高越偏向冷门与跨风格 |
+| `fm`（兼容别名：`roam` + `fm:true`） | `limit`、`batch`、`nonce`、`exclude`、`sources`、`profile` | **私人 FM**：按听歌报告自动口味分批出歌，排除队列/最近播放/不喜欢，前端播到队尾前自动续批 |
 | `explore` | `keyword`（关键词/曲风）、`mood`（可选）、`limit`、`sources` | **探索**：跨音源聚合并按相关度排序；不给关键词则用收藏曲风之一 |
 | `similar` | `artist` 或 `title`、`limit`、`sources` | **相似推荐**：给歌手直接取其作品 + 曲风延伸；给歌名先解析歌手再做相似 |
 | `mood` | `mood`（chill/focus/energetic/nostalgia/fresh/happy/sad/sleep）、`limit`、`sources` | **心情电台**：自动编排契合该情绪的音乐 |
@@ -72,6 +73,10 @@ python plugins/recommend/main.py --selftest
 | `search` | — | 占位：返回空结果，避免污染宿主全局搜索 |
 
 ## 偏好怎么用
+
+`profile` 由前端 `web/core/taste.js` 从本机「听歌报告」（`radmusic.listenStats` 常听歌手/曲目/音源占比 + `radmusic.recentPlayed` 最近播放 + 收藏歌手）自动推导，
+随每次推荐请求带上，**用户不需要手动填写**；插件把它与 `preferences.json` 里的手动补充合并，并用 `heard`/`exclude` 排除已经听过或队列里的歌。
+`daily` 的内存缓存键只看长期口味（常听歌手 / 常听曲目 / 偏好音源）与手动偏好版本，因此当天重复打开发现页/主页会直接命中缓存（毫秒级）。
 
 偏好保存在 `plugins/recommend/preferences.json`（首次运行生成默认值）：
 

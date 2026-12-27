@@ -403,6 +403,24 @@ TEST_CASE(update_version_full_compare) {
     CHECK_EQ(compare_version_full("1.0", "1.0.0"), 0);
 }
 
+TEST_CASE(update_channel_subscription_tiers) {
+    // 第一档 正式稳定版：只检测 release
+    CHECK(update_channel_allowed("release", "release"));
+    CHECK_FALSE(update_channel_allowed("release", "dev"));
+    CHECK_FALSE(update_channel_allowed("release", "canary"));
+    // 第二档 开发版：release + dev
+    CHECK(update_channel_allowed("dev", "release"));
+    CHECK(update_channel_allowed("dev", "dev"));
+    CHECK_FALSE(update_channel_allowed("dev", "canary"));
+    // 第三档 金丝雀版：三个频道都检查
+    CHECK(update_channel_allowed("canary", "release"));
+    CHECK(update_channel_allowed("canary", "dev"));
+    CHECK(update_channel_allowed("canary", "canary"));
+    // 未知档位按正式版处理
+    CHECK(update_channel_allowed("nonsense", "release"));
+    CHECK_FALSE(update_channel_allowed("nonsense", "dev"));
+}
+
 TEST_CASE(update_channel_switch) {
     UpdateService service(std::filesystem::path("build") / "tmp_update" / "channel", "0.11.0-dev",
                           "zbl201054/rad-music", UpdateService::detect_platform_slug());

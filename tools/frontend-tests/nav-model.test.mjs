@@ -30,7 +30,7 @@ const plugins = () => ([
 
 test('nav-model: 核心列表不含任何插件按钮（包括内置 convert / equalizer）', () => {
   const ids = CORE_NAV_ITEMS.map((item) => item.id);
-  assert.deepEqual(ids, ['home', 'library', 'search', 'discover', 'recent', 'stats', 'playlists', 'albums', 'artists', 'mv', 'downloads', 'import', 'settings']);
+  assert.deepEqual(ids, ['home', 'library', 'search', 'discover', 'fm', 'recent', 'stats', 'playlists', 'albums', 'artists', 'mv', 'downloads', 'import', 'settings']);
   for (const pluginId of ['convert', 'equalizer', 'recommend', 'plugin:com.radmusic.equalizer']) {
     assert.equal(ids.includes(pluginId), false, pluginId);
   }
