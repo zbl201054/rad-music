@@ -267,6 +267,14 @@ jobs:
         with:
           fetch-depth: 0
 
+      # actions/checkout 在 tag 触发时会把 refs/tags/<tag> 重新抓成指向 commit 的轻量 ref，
+      # 导致读不到 annotated tag 说明（Release 正文退化成提交标题）。这里强制按 tag 对象重抓一次。
+      - name: 恢复 annotated tag 对象
+        run: |
+          set -euo pipefail
+          git fetch --force origin "+refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
+          echo "tag 对象类型: $(git cat-file -t "refs/tags/${GITHUB_REF_NAME}")"
+
       - name: 汇总各平台产物
         uses: actions/download-artifact@v4
         with:
