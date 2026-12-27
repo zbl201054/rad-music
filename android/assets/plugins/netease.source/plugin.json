@@ -6,7 +6,7 @@
     "netease"
   ],
   "api_version": "1",
-  "version": "1.4.1-java",
+  "version": "1.5.0-java",
   "version_range": ">=1.0.0",
   "transport": "http",
   "endpoint": "http://127.0.0.1:8848",
@@ -30,7 +30,9 @@
     "login_cookie",
     "login_qr_check",
     "login_qr_start",
+    "login_phone",
     "export_cookie",
+    "report_play",
     "logout"
   ],
   "permissions": [

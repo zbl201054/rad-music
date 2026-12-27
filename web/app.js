@@ -13,6 +13,8 @@ import { initMediaBridge } from './media.js';
 import { buildNavModel, CORE_NAV_ITEMS, SETTINGS_NAV_ID } from './core/nav-model.js';
 import { pluginIconMarkup, hydratePluginIcons } from './ui/plugin-icon.js';
 import { noteTrackStart, notePlayStarted, noteListenDelta } from './core/play-stats.js';
+import { noteReportStarted, noteReportProgress, finishPlayReport } from './core/play-report.js';
+import { configureUpdateWatch } from './core/update-watch.js';
 
 export const $ = (selector, root = document) => root.querySelector(selector);
 export const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
@@ -57,7 +59,8 @@ export const state = {
     fade_enabled: false, fade_duration: 0.8,
     // 专辑无缝播放：提前解析并缓冲下一首，在上一首结尾前接力
     gapless_enabled: true, gapless_lead: 0.3,
-    update_threads: 4, update_channel: 'release', update_auto_apply: true,
+    update_threads: 4, update_channel: 'release', update_auto_check: true, update_auto_apply: true,
+    play_record_upload: true,
     // 侧边栏：折叠为图标栏 + 「更多」分组里放哪些功能
     sidebar_collapsed: false, nav_more: [],
     // v0.21 三套组件主题 / 动效性格 / 主题切换过渡 / 每个导航按钮可隐藏（设置除外）
@@ -845,7 +848,9 @@ export function itemFromResult(result, source, quality) {
     groupKey: result.group_key || '',
     songKey: '',
     artistId: base.artist_id || '',
-    sourceLabel: source.platform,
+    // 统一用平台显示名（未加载到元信息时 platformLabel 会退回 platform），
+    // 否则搜索 / 歌单构造的条目会记成 "netease"，和曲库条目的「网易云音乐」分成两条音源统计
+    sourceLabel: platformLabel(source.platform),
     hidden: !!(source && source.available === false)
   };
 }
@@ -1146,6 +1151,7 @@ export const ROUTE_META = {
   home: {title: '主页', subtitle: '今日推荐 · 曲库 · 歌手 · 搜索', icon: 'home'},
   recent: {title: '最近播放', subtitle: '按最近播放时间排列', icon: 'clock'},
   stats: {title: '听歌统计', subtitle: '听歌时长、趋势与常听排行', icon: 'equalizer'},
+  fm: {title: '私人 FM', subtitle: '根据听歌报告无限推荐', icon: 'sparkles'},
   more: {title: '全部功能', subtitle: '所有页面与插件入口', icon: 'more'},
   plugin: {title: '插件功能', subtitle: '插件独立页面', icon: 'plugin'},
   library: {title: '曲库', subtitle: '本地音乐与在线曲目', icon: 'library'},
@@ -1291,6 +1297,9 @@ function markNavActive() {
 export function renderNav() {
   const nav = $('#nav');
   if (!nav) return;
+  // 拖动中重建 innerHTML 会摘掉手指下的节点并把指示器打回起点：等松手后再补渲染
+  if (nav._dockGestureActive) { nav._pendingRender = true; return; }
+  nav._pendingRender = false;
   nav._indicatorTarget = null;
   if (!navPluginsAt) loadNavPlugins();
   else if (Date.now() - navPluginsAt > 15000) loadNavPlugins(true);
@@ -1368,31 +1377,87 @@ function bindDockGestures() {
   nav._dockGesturesBound = true;
   let gesture = null;
 
+  // 取消指示器上仍在播放的 WAAPI 动画与延迟同步：拖动/切换时旧动画若还在跑，
+  // 会盖住 inline transform（Android WebView 上表现为胶囊抽搐/重播旧动画）。
+  const cancelIndicatorMotion = () => {
+    if (nav._indicatorRaf) { cancelAnimationFrame(nav._indicatorRaf); nav._indicatorRaf = 0; }
+    if (nav._indicatorTimer) { clearTimeout(nav._indicatorTimer); nav._indicatorTimer = 0; }
+    const ind = nav.querySelector(':scope > .nav-indicator');
+    if (ind && typeof ind.getAnimations === 'function') {
+      ind.getAnimations().forEach((anim) => { try { anim.cancel(); } catch (error) { /* 忽略 */ } });
+    }
+  };
+
   const dockEl = () => nav.closest('.sidebar');
 
-  const previewAt = (x) => {
+  // 按下时量一次所有 slot 的中心与胶囊尺寸：拖动过程中只读写缓存的数字，
+  // 不再每个 pointermove 都 getBoundingClientRect() 强制重排
+  function measure() {
+    const active = nav.querySelector('.nav-item[data-route].active') || nav.querySelector('.nav-item[data-route]');
+    if (!active) return null;
     const navRect = nav.getBoundingClientRect();
-    if (x < navRect.left - 20 || x > navRect.right + 20) return null;
-    const items = $$('.nav-item[data-route]', nav);
+    const target = indicatorTargetRect(nav, active);
+    const items = $$('.nav-item[data-route]', nav).map((el) => {
+      const r = el.getBoundingClientRect();
+      return { el, center: r.left - navRect.left + r.width / 2 };
+    });
+    if (!items.length) return null;
+    return {
+      navRect, target, items,
+      minX: navRect.left + target.width / 2,
+      maxX: navRect.right - target.width / 2,
+    };
+  }
+
+  const previewAt = (g, x) => {
+    const m = g.metrics;
+    if (!m || x < m.navRect.left - 24 || x > m.navRect.right + 24) return null;
+    const rel = x - m.navRect.left;
     let best = null;
     let bestDist = Infinity;
-    for (const item of items) {
-      const r = item.getBoundingClientRect();
-      const dist = Math.abs(x - (r.left + r.width / 2));
-      if (dist < bestDist) { bestDist = dist; best = item; }
+    for (const item of m.items) {
+      const dist = Math.abs(rel - item.center);
+      if (dist < bestDist) { bestDist = dist; best = item.el; }
     }
     return best;
   };
 
-  const setPreview = (item) => {
-    if (!gesture || gesture.preview === item) return;
-    if (gesture.preview) gesture.preview.classList.remove('dock-preview');
-    gesture.preview = item;
+  // 拖动中胶囊直接跟手指：只改 transform（尺寸/圆角/transition 在起拖时设好一次），
+  // 不反复写 width/height —— 否则每帧触发样式重算，Android 上会带着磨砂背景一起抖。
+  function paintIndicator(g, x) {
+    const m = g.metrics;
+    if (!m) return;
+    const ind = ensureNavIndicator(nav);
+    const left = Math.min(Math.max(x, m.minX), m.maxX) - m.navRect.left - m.target.width / 2;
+    ind.style.opacity = '1';
+    ind.style.transform = 'translate3d(' + left.toFixed(2) + 'px,' + m.target.top + 'px,0)';
+    // 把拖动中的实时位置同步给指示器状态：松手切页后 renderNav / syncNavIndicator
+    // 会用 _indicatorRect 作为动画起点，不更新的话会从「拖动前那个页签」重播一遍。
+    nav._indicatorRect = {
+      left, top: m.target.top, width: m.target.width, height: m.target.height, horizontal: true,
+    };
+  }
+
+  function beginDragPaint(g, x) {
+    const m = g.metrics;
+    if (!m) return;
+    const ind = ensureNavIndicator(nav);
+    cancelIndicatorMotion();
+    ind.style.transition = 'none';
+    ind.style.borderRadius = '999px';
+    ind.style.width = m.target.width + 'px';
+    ind.style.height = m.target.height + 'px';
+    ind.style.willChange = 'transform';
+    paintIndicator(g, x);
+  }
+
+  const setPreview = (g, item) => {
+    if (g.preview === item) return;
+    if (g.preview) g.preview.classList.remove('dock-preview');
+    g.preview = item;
     if (item) item.classList.add('dock-preview');
-    nav._indicatorTarget = item || null;
-    syncNavIndicator(nav, { animate: true });
-    if (item && gesture.lastVibrated !== item) {
-      gesture.lastVibrated = item;
+    if (item && g.lastVibrated !== item) {
+      g.lastVibrated = item;
       try { if (typeof navigator.vibrate === 'function') navigator.vibrate(6); } catch (error) { /* 不支持震动 */ }
     }
   };
@@ -1408,41 +1473,67 @@ function bindDockGestures() {
     const g = gesture;
     gesture = null;
     detach();
+    if (g.raf) { cancelAnimationFrame(g.raf); g.raf = 0; }
     const dock = dockEl();
-    if (dock) dock.classList.remove('dock-pressing');
+    if (dock) dock.classList.remove('dock-pressing', 'dock-dragging');
     nav.classList.remove('dock-dragging');
+    nav._dockGestureActive = false;
     if (g.preview) g.preview.classList.remove('dock-preview');
-    nav._indicatorTarget = null;
+    let navigated = false;
     if (g.dragging) {
-      // 拖动松手后浏览器可能还补发一次 click：短暂屏蔽，避免二次跳转
-      nav._suppressClickUntil = performance.now() + 380;
-      if (!cancelled && g.preview && g.preview.dataset.route) {
+      // 拖动松手后浏览器可能还补发一次 click（Android 上会晚一点）：屏蔽窗口放宽，
+      // 否则合成 click 会把刚切过去的页面再 navigate 一遍、动画重播成抽搐
+      nav._suppressClickUntil = performance.now() + 400;
+      const route = g.preview && g.preview.dataset.route;
+      if (!cancelled && route && route !== state.route) {
         const app = $('#app');
         if (app) app.classList.remove('more-open');
-        navigate(g.preview.dataset.route);
-        return;
+        navigated = true;
+        navigate(route);
       }
-      syncNavIndicator(nav, { animate: true });
-      return;
     }
-    syncNavIndicator(nav, { animate: true });
+    if (!navigated) {
+      if (nav._pendingRender) { nav._pendingRender = false; renderNav(); return; }
+      // 原地松手 / 取消 / 普通点击：把跟手样式收回到当前页签的槽位
+      const ind = ensureNavIndicator(nav);
+      cancelIndicatorMotion();
+      ind.style.transition = 'none';
+      syncNavIndicator(nav, { animate: !!g.dragging });
+    }
   };
 
   function onMove(event) {
     if (!gesture || event.pointerId !== gesture.id) return;
-    const dx = event.clientX - gesture.startX;
-    const dy = event.clientY - gesture.startY;
-    if (!gesture.dragging) {
-      if (Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(dy) * 1.15) {
-        gesture.dragging = true;
-        nav.classList.add('dock-dragging');
-        try { if (nav.setPointerCapture) nav.setPointerCapture(event.pointerId); } catch (error) { /* 忽略 */ }
-      } else {
-        return;
-      }
+    const g = gesture;
+    const dx = event.clientX - g.startX;
+    const dy = event.clientY - g.startY;
+    if (!g.dragging) {
+      // 4px 就起拖（原来 8px 会先“吃掉”一小段位移，手感发黏）；横向明显占优才接管
+      if (Math.abs(dx) < 4 || Math.abs(dx) < Math.abs(dy) * 1.05) return;
+      g.metrics = measure();
+      if (!g.metrics) { finish(true); return; }
+      g.dragging = true;
+      nav.classList.add('dock-dragging');
+      // CSS 的拖动样式挂在 .sidebar 上（.sidebar.dock-dragging ...）：两个元素都要带类，
+      // 否则拖动预览时图标回弹过渡不会被禁用，划过多个 tab 会反复播放动画像抽搐
+      const dock = dockEl();
+      if (dock) dock.classList.add('dock-dragging');
+      try { if (nav.setPointerCapture) nav.setPointerCapture(event.pointerId); } catch (error) { /* 忽略 */ }
+      beginDragPaint(g, event.clientX);
     }
     if (event.cancelable) event.preventDefault();
-    setPreview(previewAt(event.clientX));
+    g.pendingX = event.clientX;
+    if (g.raf) return;
+    // 合并到每一帧只画一次：多个 pointermove 合并事件只在 rAF 里更新一次样式
+    const run = () => {
+      g.raf = 0;
+      if (gesture !== g) return;
+      const x = g.pendingX;
+      setPreview(g, previewAt(g, x));
+      paintIndicator(g, x);
+    };
+    if (typeof requestAnimationFrame === 'function') g.raf = requestAnimationFrame(run);
+    else run();
   }
 
   function onUp(event) {
@@ -1461,6 +1552,8 @@ function bindDockGestures() {
     const item = event.target && event.target.closest ? event.target.closest('.nav-item[data-route]') : null;
     if (!item) return;
     if (gesture) finish(true);
+    nav._dockGestureActive = true;
+    cancelIndicatorMotion();
     gesture = {
       id: event.pointerId,
       startX: event.clientX,
@@ -1469,6 +1562,9 @@ function bindDockGestures() {
       preview: null,
       dragging: false,
       lastVibrated: null,
+      metrics: null,
+      pendingX: event.clientX,
+      raf: 0,
     };
     const dock = dockEl();
     if (dock) dock.classList.add('dock-pressing');
@@ -1500,10 +1596,12 @@ function indicatorTargetRect(nav, active) {
   const horizontal = style.flexDirection === 'row' || nav.classList.contains('nav-horizontal');
   const theme = document.documentElement.dataset.ui || 'md3';
   if (horizontal && isHandheld()) {
-    // FlClash 风格悬浮 Dock：选中胶囊宽于图标+文字内容、并严格居中于该项 slot
-    // （72–88px 宽、44–52px 高；不再比 slot 宽太多，避免视觉上盖住隔壁页签）
-    const width = Math.min(88, Math.max(72, rect.width - 4));
-    const height = Math.min(52, Math.max(44, rect.height - 4));
+    // FlClash 风格悬浮 Dock：选中胶囊与当前 tab slot 同心（4 边各缩进 2px）。
+    // Dock 外壳四边统一 padding 5px + 1px 描边 → 胶囊距外壳正好 8px，
+    // 外壳半径 33px = 胶囊半径 25px + 8px，左右两端的圆弧与 dock 圆角严格对齐；
+    // 不再设 72px 下限：窄屏（360px）slot 只有 ~63px，旧下限会让胶囊溢出 slot 顶到外壳边。
+    const width = Math.max(8, rect.width - 4);
+    const height = Math.max(8, rect.height - 4);
     return {
       left: left + (rect.width - width) / 2,
       top: top + (rect.height - height) / 2,
@@ -1532,6 +1630,8 @@ function applyIndicatorRect(ind, r) {
 
 function syncNavIndicator(nav, { animate = true } = {}) {
   if (!nav || !nav.isConnected) return;
+  // 拖动中由 paintIndicator 独占胶囊位置；迟到的定时器/异步刷新不能把胶囊拽回旧页签
+  if (nav.classList.contains('dock-dragging')) return;
   const active = (nav._indicatorTarget && nav._indicatorTarget.isConnected)
     ? nav._indicatorTarget
     : nav.querySelector('.nav-item.active');
@@ -1614,6 +1714,8 @@ function syncNavIndicator(nav, { animate = true } = {}) {
 
 function scheduleNavIndicator(nav, animate = true) {
   if (!nav) return;
+  // 手指正压在 Dock 上：任何延迟同步 / 重排都不该打断跟手拖动，松手时 finish 会补一次
+  if (nav._dockGestureActive) return;
   // 同一帧内可能被 renderNav / navigate / resize 连续调度多次：合并成一次，
   // 否则第二次 sync 看到 rect 相同会把第一次刚起播的滑动动画立刻 cancel 掉。
   if (nav._indicatorRaf) cancelAnimationFrame(nav._indicatorRaf);
@@ -1880,6 +1982,7 @@ function trackListenProgress(audio) {
   if (delta <= 0 || delta > 1.6) return;
   if (!listenPendingItem && player.current) listenPendingItem = player.current;
   listenPending += delta;
+  try { noteReportProgress(delta); } catch (error) { /* 忽略 */ }
   if (listenPending >= 5) flushListenPending();
 }
 
@@ -1901,6 +2004,7 @@ function onAudioEnded(event) {
   if (event && event.currentTarget && event.currentTarget !== player.audio) return;
   if (Date.now() - lastEndedAt < 400) return;
   lastEndedAt = Date.now();
+  try { finishPlayReport(); } catch (error) { /* 忽略 */ }
   player.playing = false;
   renderPlayer();
   if (player.loop === 'one') {
@@ -1910,6 +2014,8 @@ function onAudioEnded(event) {
   }
   if (state.settings.autoplay_next === false) return;
   if (player.loop === 'off' && !player.shuffle && player.index >= player.queue.length - 1) {
+    // 无限队列（私人 FM）正在续批：别在这里当成「最后一首」停掉
+    if (requestQueueExtend('ended')) return;
     player.position = player.duration;
     renderProgress();
     return;
@@ -2020,6 +2126,8 @@ async function normalizePlayableUrl(url) {
 
 export async function playItem(item, {quality = undefined, autoplay = true} = {}) {
   if (!item) return false;
+  // 切歌前先结算上一首的外链听歌记录（播放结束/中断）
+  try { finishPlayReport(); } catch (error) { /* 上报失败不影响播放 */ }
   // 手动切歌（播放全部 / 上一首 / 点列表…）：之前预取的下一首已经作废
   gaplessCancel();
   const token = ++player.token;
@@ -2106,6 +2214,7 @@ export async function playItem(item, {quality = undefined, autoplay = true} = {}
       try {
         await audio.play();
         player.playing = true;
+        try { noteReportStarted(item, state.settings.play_record_upload !== false); } catch (error) { /* 忽略 */ }
         if (fadeIn) {
           // 后台不做淡入：定时器 / rAF 都可能被节流，音量会卡在 0（听不到声音）。
           // 直接给目标音量，保证后台切歌一开声就是正常响度。
@@ -2133,6 +2242,7 @@ export async function playItem(item, {quality = undefined, autoplay = true} = {}
   renderQualityRow();
   loadLyric(item);
   gaplessSync();   // 队列里还有下一首就盯住结尾：进入预取窗口时解析并缓冲
+  requestQueueExtend('play');   // 私人 FM：快播到队尾时提前续下一批
   return true;
 }
 
@@ -3742,6 +3852,7 @@ async function gaplessAdvance() {
   gapless.audio = null;   // 交接出去，别在 cancel 里被销毁
   gaplessCancel();
   const token = ++player.token;
+  try { finishPlayReport(); } catch (error) { /* 忽略 */ }
   player.index = index;
   player.current = item;
   try { noteTrackStart(item); notePlayStarted(item); } catch (error) { /* 统计失败不影响播放 */ }
@@ -3775,6 +3886,7 @@ async function gaplessAdvance() {
   if (token !== player.token) return false;
   player.playing = true;
   player.loading = false;
+  try { noteReportStarted(item, state.settings.play_record_upload !== false); } catch (error) { /* 忽略 */ }
   renderPlayer();
   if (item.platform !== 'local') syncControl('start');
   loadLyric(item);
@@ -3852,7 +3964,10 @@ async function restartCurrent() {
 }
 
 export function next() {
-  if (!player.queue.length) return;
+  if (!player.queue.length) {
+    requestQueueExtend('next');
+    return;
+  }
   // 单曲循环：手动切下一首也只是重播当前这首，不换曲目、不改队列
   if (player.loop === 'one') { restartCurrent(); return; }
   let index;
@@ -3861,8 +3976,11 @@ export function next() {
   } else {
     index = player.index + 1;
     if (index >= player.queue.length) {
-      if (player.loop === 'all') index = 0;
-      else {
+      if (player.loop === 'all') {
+        // 私人 FM 等无限队列：交给扩展器续批，别回绕重播第一首
+        if (requestQueueExtend('next')) return;
+        index = 0;
+      } else {
         // 顺序播放到了最后一首：真正暂停音频（此前只改了状态标记，声音还在放、图标却变了）
         pause();
         renderProgress();
@@ -3872,6 +3990,7 @@ export function next() {
     }
   }
   player.index = index;
+  requestQueueExtend('play');
   // 这首本来就预取好了（顺序播放下就是下一首）：直接接力，点「下一首」同样没有曲间停顿
   if (gapless.audio && gapless.index === index) { gaplessAdvance(); return; }
   playItem(player.queue[index]);
@@ -3946,6 +4065,26 @@ export function toggleLoop() {
 export function toggleShuffle() {
   player.shuffle = !player.shuffle;
   toast(player.shuffle ? '随机播放已开启' : '随机播放已关闭');
+}
+
+// ---------------------------------------------------------------- 队列自动续播扩展
+// 私人 FM 等「无限队列」在这里登记：每当切歌 / 前进到接近队尾时回调，
+// 返回 true 表示这个队列由扩展器接管（例如 FM 正在续批，不要回绕到第 0 首）。
+const queueExtenders = new Set();
+export function registerQueueExtender(fn) {
+  queueExtenders.add(fn);
+  return () => queueExtenders.delete(fn);
+}
+export function requestQueueExtend(reason = 'play') {
+  if (!queueExtenders.size) return false;
+  const info = { reason, index: player.index, length: player.queue.length };
+  let handled = false;
+  for (const fn of Array.from(queueExtenders)) {
+    try {
+      if (fn(info) === true) handled = true;
+    } catch (error) { console.error('[queue-extend]', error); }
+  }
+  return handled;
 }
 
 export function playQueue(items, index = 0) {
@@ -4273,7 +4412,10 @@ export async function addToPlaylistFlow(items) {
 }
 
 if (typeof window !== 'undefined') {
-  window.addEventListener('pagehide', flushListenPending);
+  window.addEventListener('pagehide', () => {
+    flushListenPending();
+    try { finishPlayReport(); } catch (error) { /* 忽略 */ }
+  });
   document.addEventListener('visibilitychange', () => { if (document.hidden) flushListenPending(); });
 }
 
@@ -4429,6 +4571,49 @@ window.RadMusicBack = {
 // 安卓返回（API<33 / 旧壳）：由原生在 onBackPressed 时评估调用；返回 false 时原生走退出逻辑
 window.RadMusicBackFallback = function () { return invokeBack(); };
 
+// ---------------------------------------------------------------- 更新提醒（自动检测到新版本时推送）
+const UPDATE_DISMISS_KEY = 'radmusic.updateDismissed';
+let updateBanner = null;
+
+function hideUpdateBanner() {
+  if (updateBanner) updateBanner.hidden = true;
+}
+
+function showUpdateBanner(data) {
+  if (!data || !(data.latest || data.tag)) return;
+  if (state.settings && state.settings.update_auto_check === false) return;
+  const version = String(data.latest || data.tag);
+  try {
+    if ((localStorage.getItem(UPDATE_DISMISS_KEY) || '') === version) return;
+  } catch (error) { /* 隐私模式忽略 */ }
+  if (!updateBanner) {
+    updateBanner = document.createElement('div');
+    updateBanner.id = 'update-banner';
+    updateBanner.className = 'update-banner';
+    updateBanner.setAttribute('role', 'status');
+    document.body.appendChild(updateBanner);
+  }
+  const names = {release: '正式稳定版', dev: '开发版', canary: '金丝雀版'};
+  const channelName = names[data.channel] || '新版本';
+  updateBanner.innerHTML =
+    '<span class="update-banner-ico">' + icon('sparkles', 18) + '</span>' +
+    '<div class="update-banner-text"><strong>发现新版本 v' + esc(version) + '</strong>' +
+      '<span>' + esc(channelName) + ' · 点击查看更新详情</span></div>' +
+    '<button class="btn small primary" type="button" data-update-open>查看更新</button>' +
+    '<button class="icon-btn sm" type="button" data-update-close title="忽略此版本">' + icon('close', 16) + '</button>';
+  updateBanner.hidden = false;
+  const open = $('[data-update-open]', updateBanner);
+  if (open) open.addEventListener('click', () => {
+    hideUpdateBanner();
+    navigate('settings', {id: 'version'});
+  });
+  const close = $('[data-update-close]', updateBanner);
+  if (close) close.addEventListener('click', () => {
+    try { localStorage.setItem(UPDATE_DISMISS_KEY, version); } catch (error) { /* 忽略 */ }
+    hideUpdateBanner();
+  });
+}
+
 // ---------------------------------------------------------------- 启动
 async function init() {
   // 多语言：先把语言装好（本地缓存能同步命中），再渲染任何界面，避免先闪一帧中文
@@ -4473,6 +4658,11 @@ async function init() {
       navigate(state.route, state.routeParams);
     }
     adoptSystemLanguage();
+    configureUpdateWatch({
+      enabled: state.settings.update_auto_check !== false,
+      onAvailable: showUpdateBanner,
+      onDisabled: hideUpdateBanner
+    });
   });
   refreshConnection();
   setInterval(refreshConnection, 15000);

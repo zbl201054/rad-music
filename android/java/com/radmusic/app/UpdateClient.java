@@ -86,9 +86,8 @@ final class UpdateClient {
                 if (item.optBoolean("draft", false)) continue;
                 String tag = item.optString("tag_name", item.optString("tag", ""));
                 if (tag.isEmpty()) continue;
-                if (!normalizedChannel.equals(classifyChannel(tag, item.optBoolean("prerelease", false)))) {
-                    continue;
-                }
+                String releaseChannel = classifyChannel(tag, item.optBoolean("prerelease", false));
+                if (!channelAllowed(normalizedChannel, releaseChannel)) continue;
                 Release release = new Release();
                 release.tag = tag;
                 release.version = stripV(tag);
@@ -344,10 +343,16 @@ final class UpdateClient {
         return "release";
     }
 
+    static boolean channelAllowed(String tier, String releaseChannel) {
+        if ("release".equals(releaseChannel)) return true;
+        if ("dev".equals(releaseChannel)) return "dev".equals(tier) || "canary".equals(tier);
+        return "canary".equals(tier);
+    }
+
     static String channelLabel(String channel) {
         if ("dev".equals(channel)) return "开发版";
-        if ("canary".equals(channel)) return "金丝雀";
-        return "正式版";
+        if ("canary".equals(channel)) return "金丝雀版";
+        return "正式稳定版";
     }
 
     // ---------------------------------------------------------------- 内部数据结构

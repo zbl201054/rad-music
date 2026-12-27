@@ -139,9 +139,9 @@ final class NeteaseSource implements Source {
             case "get_mv": return getMv(params);
             case "login_qr_start": return loginQrStart();
             case "login_qr_check": return loginQrCheck(params);
+            case "login_phone": return loginPhone(params);
+            case "report_play": return reportPlay(params);
             case "export_cookie": return exportCookie();
-            case "login_phone":
-                throw new PluginError(1012, "Android 版暂不支持手机号登录，请扫码或粘贴 Cookie");
             default: throw new PluginError(1012, "该插件不支持 " + op);
         }
         } catch (PluginError e) {
@@ -161,12 +161,9 @@ final class NeteaseSource implements Source {
         int page = Math.max(1, params.optInt("page", 1));
         int pageSize = Math.min(50, Math.max(1, params.optInt("page_size", 20)));
 
-        Map<String, String> query = new HashMap<>();
-        query.put("s", keyword);
-        query.put("type", "1");
-        query.put("limit", String.valueOf(pageSize));
-        query.put("offset", String.valueOf((page - 1) * pageSize));
-        JSONObject payload = get("/api/search/get/web", query);
+        // 用 cloudsearch 而不是旧的 /api/search/get/web：旧接口返回的 album 对象没有 picUrl
+        //（只有 picId），搜索 / 推荐 / 播放入库都拿不到封面；cloudsearch 的 al 里带完整 picUrl。
+        JSONObject payload = cloudSearch(keyword, 1, page, pageSize);
 
         JSONObject result = payload.optJSONObject("result");
         JSONArray songs = result == null ? null : result.optJSONArray("songs");
@@ -198,10 +195,11 @@ final class NeteaseSource implements Source {
             String id = song.optString("id", "");
             String name = song.optString("name", "");
             String artist = artistOf(song);
-            JSONObject album = song.optJSONObject("album");
+            JSONObject album = albumOf(song);
             String albumName = album == null ? "" : album.optString("name", "");
-            String pic = album == null ? "" : album.optString("picUrl", "");
-            int duration = Math.round(song.optLong("duration", 0) / 1000f);
+            String pic = normalizeCover(album == null ? "" : album.optString("picUrl", ""));
+            long durationMs = song.optLong("dt", song.optLong("duration", 0));
+            int duration = Math.round(durationMs / 1000f);
 
             item.put("platform", "netease");
             item.put("id", id);
@@ -263,10 +261,10 @@ final class NeteaseSource implements Source {
         JSONObject song = detail(id);
         String name = song.optString("name", "");
         String artist = artistOf(song);
-        JSONObject album = song.optJSONObject("al");
+        JSONObject album = albumOf(song);
         String albumName = album == null ? "" : album.optString("name", "");
-        String pic = album == null ? "" : album.optString("picUrl", "");
-        int duration = Math.round(song.optLong("dt", 0) / 1000f);
+        String pic = normalizeCover(album == null ? "" : album.optString("picUrl", ""));
+        int duration = Math.round(song.optLong("dt", song.optLong("duration", 0)) / 1000f);
 
         JSONObject out = new JSONObject();
         try {
@@ -536,8 +534,8 @@ final class NeteaseSource implements Source {
 
     private JSONObject getPic(JSONObject params) throws PluginError, JSONException {
         JSONObject song = detail(idOf(params));
-        JSONObject album = song.optJSONObject("al");
-        String pic = album == null ? "" : album.optString("picUrl", "");
+        JSONObject album = albumOf(song);
+        String pic = normalizeCover(album == null ? "" : album.optString("picUrl", ""));
         JSONObject out = new JSONObject();
         try {
             out.put("platform", "netease");
@@ -593,21 +591,62 @@ final class NeteaseSource implements Source {
         return "MUSIC_U=" + value.substring(0, Math.min(6, value.length())) + "…";
     }
 
+    /**
+     * 扫码专用请求头：不带已保存的 MUSIC_U。
+     * 过期的旧 Cookie 会让 unikey 接口直接回 -462 风控（body 里没有 unikey，
+     * 表现就是「未返回二维码 key」）；扫码本来就是要换一个新会话，用干净 Cookie 即可。
+     */
+    private Map<String, String> qrHeaders() {
+        return Http.headers(
+                "User-Agent", UA,
+                "Referer", "https://music.163.com/",
+                "Accept", "application/json, text/plain, */*",
+                "Accept-Language", "zh-CN,zh;q=0.9",
+                "Cache-Control", "no-cache",
+                "Pragma", "no-cache",
+                "Cookie", "os=pc; appver=2.9.7");
+    }
+
     /** 扫码登录：生成 unikey + 登录页地址（二维码由前端本地绘制） */
     private JSONObject loginQrStart() throws JSONException, PluginError {
-        JSONObject payload;
+        JSONObject payload = null;
+        String lastError = "";
+        Map<String, String> form = new HashMap<>();
+        form.put("type", "1");
         try {
-            Map<String, String> form = new HashMap<>();
-            form.put("type", "1");
-            String body = Http.postForm(API + "/api/login/qrcode/unikey", form, headers());
-            payload = new JSONObject(body);
+            // POST 表单是网易云文档里的方式；失败时再退到 GET，两条路都带时间戳避免网关缓存
+            String body = Http.postForm(API + "/api/login/qrcode/unikey?type=1&timestamp="
+                    + System.currentTimeMillis(), form, qrHeaders());
+            if (body != null && !body.trim().isEmpty()) payload = new JSONObject(body);
         } catch (Http.HttpError e) {
-            throw new PluginError(1011, "生成登录二维码失败：HTTP " + e.code);
+            lastError = "HTTP " + e.code;
         } catch (Exception e) {
-            throw new PluginError(1011, "生成登录二维码失败：" + e.getMessage());
+            lastError = e.getMessage() == null ? e.toString() : e.getMessage();
         }
-        String key = payload.optString("unikey", "").trim();
-        if (key.isEmpty()) throw new PluginError(1011, "网易云未返回二维码 key，请稍后重试");
+        String key = payload == null ? "" : payload.optString("unikey", "").trim();
+        if (key.isEmpty()) {
+            try {
+                String body = Http.get(API + "/api/login/qrcode/unikey?type=1&timestamp="
+                        + System.currentTimeMillis(), qrHeaders());
+                if (body != null && !body.trim().isEmpty()) payload = new JSONObject(body);
+            } catch (Exception e) {
+                if (lastError.isEmpty()) lastError = e.getMessage() == null ? e.toString() : e.getMessage();
+            }
+            key = payload == null ? "" : payload.optString("unikey", "").trim();
+        }
+        if (key.isEmpty()) {
+            int code = payload == null ? -1 : payload.optInt("code", -1);
+            String message = payload == null ? "" : payload.optString("message", payload.optString("msg", ""));
+            JSONObject data = payload == null ? null : payload.optJSONObject("data");
+            String block = data == null ? "" : data.optString("blockText", "");
+            String detail = block.isEmpty() ? message : block;
+            if (detail.isEmpty() && lastError != null && !lastError.isEmpty()) detail = lastError;
+            Http.log("生成网易云二维码失败：code=" + code + " body="
+                    + (payload == null ? "(empty)" : payload.toString()));
+            throw new PluginError(1011, "网易云未返回二维码 key" +
+                    (code != -1 || !detail.isEmpty() ? "（code=" + code + (detail.isEmpty() ? "" : "，" + detail) + "）" : "") +
+                    "，请稍后重试或改用 Cookie 登录");
+        }
         qrKey = key;
         JSONObject out = new JSONObject();
         out.put("platform", "netease");
@@ -618,17 +657,20 @@ final class NeteaseSource implements Source {
         out.put("status", "waiting");
         out.put("hint", "打开网易云音乐 App 扫码，并在手机上确认登录");
         out.put("expires_in", 300);
+        out.put("poll_interval_ms", 2000);
         return out;
     }
 
-    /** 轮询扫码状态：800 过期 / 801 待扫码 / 802 待确认 / 803 成功 */
+    /** 轮询扫码状态：800 过期 / 801 待扫码 / 802 待确认 / 803 成功 / 8821 风控 */
     private JSONObject loginQrCheck(JSONObject params) throws JSONException, PluginError {
         String key = params.optString("key", qrKey).trim();
         if (key.isEmpty()) throw new PluginError(1007, "缺少二维码 key，请重新生成二维码");
         Http.Raw raw;
         try {
+            // timestamp 是关键：轮询是 GET + 固定查询串，CDN / 网关会缓存第一次的 801，
+            // 手机上确认完也一直拿不到 802/803（现象是「一直卡在等待扫码」）。
             raw = Http.getRaw(API + "/api/login/qrcode/client/login?key="
-                    + BiliSource.encode(key) + "&type=1", headers());
+                    + BiliSource.encode(key) + "&type=1&timestamp=" + System.currentTimeMillis(), qrHeaders());
         } catch (IOException e) {
             throw new PluginError(1011, "查询扫码状态失败：" + e.getMessage());
         }
@@ -662,6 +704,13 @@ final class NeteaseSource implements Source {
             out.put("hint", "已扫码，请在手机上确认登录");
             return out;
         }
+        if (code == 8821) {
+            // 账号级风控：扫码链路是通的，但服务端拒绝签发 MUSIC_U，继续轮询没有意义
+            qrKey = "";
+            out.put("status", "blocked");
+            out.put("hint", "网易云风控要求行为验证（8821），扫码登录被拒绝：请改用 Cookie 登录");
+            return out;
+        }
 
         // 803 = 成功；部分版本把登录凭据只放在 Set-Cookie 里
         String cookies = cookiesFromHeaders(raw.headers);
@@ -680,6 +729,258 @@ final class NeteaseSource implements Source {
         out.put("hint", login.optBoolean("logged_in", false)
                 ? "登录成功" : "Cookie 已保存，但账号校验未通过（可能被风控，稍后再试）");
         Http.log("网易云扫码登录成功：" + login.optString("nickname", ""));
+        return out;
+    }
+
+    /** 手机号登录（与桌面 Python 插件同一套明文接口；网易云对服务端 IP 常返回 -460 风控） */
+    private JSONObject loginPhone(JSONObject params) throws PluginError, JSONException {
+        String phone = params.optString("phone", "").trim();
+        String password = params.optString("password", "");
+        String captcha = params.optString("captcha", "").trim();
+        String country = params.optString("country_code", params.optString("countrycode", "86")).trim();
+        if (country.isEmpty()) country = "86";
+        if (phone.isEmpty()) throw new PluginError(1007, "缺少 phone 参数");
+        Map<String, String> form = new HashMap<>();
+        form.put("phone", phone);
+        form.put("countrycode", country);
+        form.put("rememberLogin", "true");
+        if (!password.isEmpty()) form.put("password", BiliSource.md5(password));
+        else if (!captcha.isEmpty()) form.put("captcha", captcha);
+        else throw new PluginError(1007, "手机号登录需要 password 或 captcha");
+
+        Http.Raw raw;
+        JSONObject payload;
+        try {
+            raw = Http.postFormRaw(API + "/api/login/cellphone", form, qrHeaders());
+            payload = new JSONObject(raw.body == null ? "" : raw.body);
+        } catch (Http.HttpError e) {
+            throw new PluginError(1014, "手机号登录请求失败：HTTP " + e.code);
+        } catch (Exception e) {
+            throw new PluginError(1014, "手机号登录失败：" + e.getMessage());
+        }
+        int code = payload.optInt("code", -1);
+        if (code != 200) {
+            String note = payload.optString("message", payload.optString("msg", ""));
+            if (code == -460 || code == 460) {
+                throw new PluginError(1014, "网易云风控拒绝了密码登录（-460）：请改用扫码登录或导入 Cookie");
+            }
+            if (code == 401) {
+                throw new PluginError(1014, "网易云要求加密登录（401），服务端明文接口已不可用：请改用扫码登录或导入 Cookie");
+            }
+            if (code == 502) {
+                throw new PluginError(1014, "网易云已关闭该方式登录（502）：请改用扫码登录或导入 Cookie");
+            }
+            if (code == 400 || code == 501) {
+                throw new PluginError(1007, "手机号或密码不正确（code=" + code + "）" + (note.isEmpty() ? "" : "：" + note));
+            }
+            if (code == 503) throw new PluginError(1007, "验证码不正确或已过期（503）");
+            throw new PluginError(1007, "手机号登录失败（code=" + code + "）" + (note.isEmpty() ? "" : "：" + note));
+        }
+        String cookies = cookiesFromHeaders(raw.headers);
+        if (!cookies.isEmpty()) saveCookie(cookies);
+        qrKey = "";
+        JSONObject account = checkLogin();
+        account.put("platform", "netease");
+        account.put("logged_in", account.optBoolean("logged_in", false));
+        account.put("cookie_saved", !cookies.isEmpty());
+        return account;
+    }
+
+    // ------------------------------------------------------------ 听歌记录上报（网易云「最近播放」+「听歌排行」）
+
+    private static final String CLIENTLOG_BASE = "https://clientlog.music.163.com";
+    private static final String WEBLOG_PATH = "/api/feedback/weblog";
+    private static final String REPORT_EAPI_KEY = "e82ckenh8dichen8";
+
+    private static String reportEapiEncrypt(String text) throws Exception {
+        javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/ECB/PKCS5Padding");
+        cipher.init(javax.crypto.Cipher.ENCRYPT_MODE,
+                new javax.crypto.spec.SecretKeySpec(REPORT_EAPI_KEY.getBytes("UTF-8"), "AES"));
+        byte[] encrypted = cipher.doFinal(text.getBytes("UTF-8"));
+        StringBuilder hex = new StringBuilder(encrypted.length * 2);
+        for (byte b : encrypted) hex.append(String.format("%02X", b));
+        return hex.toString();
+    }
+
+    private static String reportEapiParams(String urlPath, String payloadText) throws Exception {
+        String message = "nobody" + urlPath + "use" + payloadText + "md5forencrypt";
+        String digest = BiliSource.md5(message);
+        String data = urlPath + "-36cd479b6b5-" + payloadText + "-36cd479b6b5-" + digest;
+        return reportEapiEncrypt(data);
+    }
+
+    private static Map<String, String> cookiePairMap(String raw) {
+        Map<String, String> pairs = new java.util.LinkedHashMap<>();
+        if (raw == null) return pairs;
+        for (String chunk : raw.replace('\n', ';').split(";")) {
+            int eq = chunk.indexOf('=');
+            if (eq <= 0) continue;
+            String name = chunk.substring(0, eq).trim();
+            String value = chunk.substring(eq + 1).trim();
+            if (!name.isEmpty() && !pairs.containsKey(name)) pairs.put(name, value);
+        }
+        return pairs;
+    }
+
+    private static String quoteForCookieHeader(String text) {
+        String encoded = BiliSource.encode(text == null ? "" : text);
+        return encoded.replace("+", "%20").replace("*", "%2A").replace("%7E", "~");
+    }
+
+    /** 向 clientlog 发送 eapi 加密的 weblog 日志（与桌面端 _weblog 一致） */
+    private JSONObject weblog(String action, JSONObject jsonBody) {
+        try {
+            Map<String, String> pairs = cookiePairMap(cookie());
+            String musicU = pairs.get("MUSIC_U");
+            if (musicU == null || musicU.isEmpty()) {
+                JSONObject fail = new JSONObject();
+                fail.put("code", -1);
+                fail.put("message", "未登录网易云（缺少 MUSIC_U）");
+                return fail;
+            }
+            long nowMs = System.currentTimeMillis();
+            JSONObject header = new JSONObject();
+            header.put("osver", "15.5");
+            header.put("deviceId", BiliSource.md5(musicU));
+            header.put("os", "osx");
+            header.put("appver", "3.1.10.5100");
+            header.put("versioncode", "140");
+            header.put("mobilename", "");
+            String nowText = String.valueOf(nowMs);
+            header.put("buildver", nowText.length() > 10 ? nowText.substring(0, 10) : nowText);
+            header.put("resolution", "1920x1080");
+            header.put("__csrf", pairs.containsKey("__csrf") ? pairs.get("__csrf") : "");
+            header.put("channel", "netease");
+            header.put("requestId", nowMs + "_" + String.format(java.util.Locale.ROOT, "%04d", nowMs % 10000));
+            header.put("MUSIC_U", musicU);
+
+            StringBuilder cookieHeader = new StringBuilder();
+            java.util.Iterator<String> keys = header.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                if (cookieHeader.length() > 0) cookieHeader.append("; ");
+                cookieHeader.append(quoteForCookieHeader(key)).append('=')
+                        .append(quoteForCookieHeader(header.optString(key, "")));
+            }
+
+            JSONObject logEntry = new JSONObject();
+            logEntry.put("action", action);
+            logEntry.put("json", jsonBody);
+            JSONArray logs = new JSONArray();
+            logs.put(logEntry);
+            JSONObject payload = new JSONObject();
+            payload.put("logs", logs.toString());
+            payload.put("e_r", false);
+            payload.put("header", header);
+            String params = reportEapiParams(WEBLOG_PATH, payload.toString());
+
+            Map<String, String> form = new HashMap<>();
+            form.put("params", params);
+            Map<String, String> headers = Http.headers(
+                    "User-Agent", UA,
+                    "Referer", "https://music.163.com/",
+                    "Accept", "application/json, text/plain, */*",
+                    "Cookie", cookieHeader.toString());
+            String url = CLIENTLOG_BASE + "/eapi" + WEBLOG_PATH.substring(4);
+            String body = Http.postForm(url, form, headers);
+            if (body == null || body.trim().isEmpty()) {
+                JSONObject fail = new JSONObject();
+                fail.put("code", -1);
+                fail.put("message", "返回为空");
+                return fail;
+            }
+            return new JSONObject(body);
+        } catch (Http.HttpError e) {
+            try {
+                if (e.body != null && !e.body.trim().isEmpty()) return new JSONObject(e.body);
+            } catch (Exception ignored) {
+                // 解析失败按 HTTP 错误返回
+            }
+            JSONObject fail = new JSONObject();
+            try { fail.put("code", -1); fail.put("message", "HTTP " + e.code); } catch (Exception ignored) { /* 忽略 */ }
+            return fail;
+        } catch (Exception e) {
+            JSONObject fail = new JSONObject();
+            try {
+                fail.put("code", -1);
+                fail.put("message", e.getMessage() == null ? e.toString() : e.getMessage());
+            } catch (Exception ignored) { /* 忽略 */ }
+            return fail;
+        }
+    }
+
+    /** 上报一次播放：start 写入「最近播放」(startplay)，finish 累计听歌排行 (play) */
+    private JSONObject reportPlay(JSONObject params) throws JSONException, PluginError {
+        String key = params.optString("id", params.optString("item_id", "")).trim();
+        if (key.isEmpty() || !key.matches("\\d+")) {
+            throw new PluginError(1007, "曲目 id 不合法: " + (key.isEmpty() ? "(空)" : key));
+        }
+        String phase = params.optString("phase", "full").trim().toLowerCase();
+        if (phase.isEmpty()) phase = "full";
+        JSONObject out = new JSONObject();
+        out.put("platform", "netease");
+        out.put("id", key);
+        out.put("phase", phase);
+        String stored = cookie() == null ? "" : cookie();
+        if (!stored.contains("MUSIC_U=")) {
+            out.put("uploaded", false);
+            out.put("reason", "未登录网易云");
+            return out;
+        }
+        String src = params.optString("sourceid",
+                params.optString("source_id", params.optString("sourceId", "0"))).trim();
+        if (!src.matches("\\d+")) src = "0";
+        double value = 0;
+        if (params.has("seconds")) value = params.optDouble("seconds", 0);
+        else if (params.has("time")) value = params.optDouble("time", 0);
+        else value = params.optDouble("duration", 0);
+        if (Double.isNaN(value) || Double.isInfinite(value)) value = 0;
+        long duration = Math.max(0, Math.round(value));
+
+        JSONObject base = new JSONObject();
+        base.put("id", key);
+        base.put("type", "song");
+        base.put("mainsite", "1");
+        base.put("mainsiteWeb", "1");
+        base.put("content", "id=" + src);
+
+        JSONObject codes = new JSONObject();
+        StringBuilder reasons = new StringBuilder();
+        if (phase.equals("start") || phase.equals("full")) {
+            JSONObject reply = weblog("startplay", base);
+            int code = reply.optInt("code", -1);
+            codes.put("startplay", code);
+            if (code != 200) {
+                if (reasons.length() > 0) reasons.append("；");
+                reasons.append("startplay: ").append(reply.optString("message", String.valueOf(code)));
+            }
+        }
+        if (phase.equals("finish") || phase.equals("full")) {
+            JSONObject playBody = new JSONObject(base.toString());
+            playBody.put("download", 0);
+            playBody.put("end", "playend");
+            playBody.put("sourceId", src);
+            playBody.put("time", duration);
+            playBody.put("wifi", 0);
+            playBody.put("source", "list");
+            JSONObject reply = weblog("play", playBody);
+            int code = reply.optInt("code", -1);
+            codes.put("play", code);
+            if (code != 200) {
+                if (reasons.length() > 0) reasons.append("；");
+                reasons.append("play: ").append(reply.optString("message", String.valueOf(code)));
+            }
+        }
+        boolean uploaded = codes.length() > 0;
+        java.util.Iterator<String> it = codes.keys();
+        while (it.hasNext()) {
+            if (codes.optInt(it.next(), -1) != 200) uploaded = false;
+        }
+        out.put("uploaded", uploaded);
+        out.put("codes", codes);
+        if (reasons.length() > 0) out.put("reason", reasons.toString());
+        Http.log((uploaded ? "听歌记录上报成功 id=" : "听歌记录上报失败 id=") + key
+                + " phase=" + phase + " time=" + duration + (uploaded ? "" : "：" + reasons));
         return out;
     }
 
@@ -982,19 +1283,25 @@ final class NeteaseSource implements Source {
 
     // ------------------------------------------------------------ 详情
 
+    /** 歌曲线上的专辑字段：cloudsearch / v1 用 al，旧接口用 album，两套都要认 */
+    private static JSONObject albumOf(JSONObject song) {
+        JSONObject album = song.optJSONObject("al");
+        if (album == null) album = song.optJSONObject("album");
+        return album;
+    }
+
     private JSONObject trackOf(JSONObject song, String platform) throws JSONException {
         JSONObject track = new JSONObject();
         String id = song.optString("id", "");
         String name = song.optString("name", "");
-        JSONObject album = song.optJSONObject("al");
-        if (album == null) album = song.optJSONObject("album");
+        JSONObject album = albumOf(song);
         track.put("platform", platform);
         track.put("item_id", id);
         track.put("sha", BiliSource.sha256Hex("netease:" + id));
         track.put("name", name);
         track.put("author", artistOf(song));
         track.put("album", album == null ? "" : album.optString("name", ""));
-        track.put("pic", album == null ? "" : album.optString("picUrl", ""));
+        track.put("pic", normalizeCover(album == null ? "" : album.optString("picUrl", "")));
         long duration = song.optLong("dt", song.optLong("duration", 0));
         track.put("duration", Math.round(duration / 1000f));
         track.put("group_key", "");

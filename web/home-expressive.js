@@ -5,11 +5,12 @@ import { esc, toast, coverUrl } from './api.js';
 import { icon } from './icons.js';
 import {
   state, player, navigate, playQueue, loadLibrary, itemFromTrack, openPlayerPage, togglePlay,
+  platformLabel,
 } from './app.js';
 import { readListenStats, readRecent, recentToPlayItem, dayIndex } from './core/play-stats.js';
+import { paintHomeLayoutIndicator, slideHomeLayoutToggle, runHomeLayoutTransition, bindHomeLayoutResize } from './ui/home-toggle.js';
 
 const WEEKDAYS = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'];
-let fmBusy = false;
 let dailyQueue = [];
 let shelfQueue = [];
 let recentQueue = [];
@@ -130,17 +131,6 @@ export function updateHeroCta(root) {
 function playbackSig(playing, active) { return (playing ? 'pause' : 'play') + '|' + (active ? '1' : '0'); }
 function playbackIcon(playing) { return playing ? 'pause' : 'play'; }
 
-function updateFm(root) {
-  const card = root && root.querySelector('#exp-fm-play');
-  if (!card) return;
-  card.classList.toggle('is-busy', fmBusy);
-  const desc = card.querySelector('.exp-fm-desc');
-  if (desc && desc.dataset.sig !== (fmBusy ? 'busy' : 'idle')) {
-    desc.dataset.sig = fmBusy ? 'busy' : 'idle';
-    desc.textContent = fmBusy ? '正在调频…' : '按你的口味一直放下去';
-  }
-}
-
 function startTimer(root, env) {
   if (ctaTimer) clearInterval(ctaTimer);
   ctaTimer = setInterval(() => {
@@ -150,7 +140,6 @@ function startTimer(root, env) {
       return;
     }
     updateHeroCta(root);
-    updateFm(root);
   }, 700);
 }
 
@@ -162,49 +151,6 @@ async function playLibrary() {
   const shuffled = items.slice().sort(() => Math.random() - 0.5);
   playQueue(shuffled, 0);
   toast('开始随机播放你的曲库', 'ok');
-}
-
-async function playFm(root) {
-  if (fmBusy) return;
-  fmBusy = true;
-  updateFm(root);
-  try {
-    const res = await api('POST', '/music/request', { source: 'recommend', op: 'roam', params: {} });
-    const top = res || {};
-    const wrap = top.data || {};
-    const result = (wrap && wrap.result !== undefined) ? wrap.result : wrap;
-    const ok = top.code === 0 && result && typeof result === 'object' && !Array.isArray(result);
-    const items = ok ? (Array.isArray(result.items) ? result.items : [])
-      .filter((it) => it && it.title)
-      .map((it) => ({
-        key: 'online:' + it.platform + ':' + it.id,
-        platform: it.platform,
-        itemId: String(it.id),
-        sha: it.sha || '',
-        title: it.title || '(未知标题)',
-        artist: it.artist || (Array.isArray(it.artists) ? it.artists.join(' / ') : '') || '未知艺术家',
-        album: it.album || '',
-        duration: Number(it.duration || it.duration_seconds || 0) || 0,
-        pic: it.pic || '',
-        quality: it.quality || null,
-        qualities: Array.isArray(it.qualities) && it.qualities.length ? it.qualities : (it.quality ? [it.quality] : []),
-        groupKey: '',
-        songKey: '',
-        sourceLabel: it.source_name || '私人 FM',
-        hidden: !it.available,
-      })).filter((it) => !it.hidden) : [];
-    if (!ok || !items.length) {
-      toast((ok ? '私人 FM 暂时没有可用曲目' : (top.message || '私人 FM 暂时不可用')), 'error');
-      return;
-    }
-    playQueue(items, 0);
-    toast('私人 FM 开始播放 · ' + items.length + ' 首', 'ok');
-  } catch (error) {
-    toast('私人 FM 暂时不可用', 'error');
-  } finally {
-    fmBusy = false;
-    updateFm(root);
-  }
 }
 
 // ---------------------------------------------------------------- 子区块绘制
@@ -235,7 +181,7 @@ export function paintShelf(root, env) {
         artist: it.artist || (Array.isArray(it.artists) ? it.artists.join(' / ') : '') || '',
         duration: Number(it.duration || it.duration_seconds || 0) || 0,
         pic: it.pic || '', quality: it.quality || null, qualities,
-        groupKey: '', songKey: '', sourceLabel: it.source_name || '', hidden: !it.available,
+        groupKey: '', songKey: '', sourceLabel: it.source_name || platformLabel(it.platform), hidden: !it.available,
       };
     }).filter((it) => !it.hidden);
     sourceLabel = '每日推荐 · 每天更新';
@@ -285,7 +231,7 @@ function bindHero(root, env) {
         duration: Number(it.duration || it.duration_seconds || 0) || 0,
         pic: it.pic || '', quality: it.quality || null,
         qualities: (Array.isArray(it.qualities) && it.qualities.length) ? it.qualities : (it.quality ? [it.quality] : []),
-        groupKey: '', songKey: '', sourceLabel: it.source_name || '', hidden: !it.available,
+        groupKey: '', songKey: '', sourceLabel: it.source_name || platformLabel(it.platform), hidden: !it.available,
       })).filter((it) => !it.hidden);
       if (!items.length) { toast('今日推荐暂无可用曲目', 'error'); return; }
       dailyQueue = items;
@@ -313,7 +259,6 @@ export function paintExpHero(env) {
   updateHeroCta(root);
   paintDailyCover(root, env);
   paintShelf(root, env);
-  updateFm(root);
   root.dataset.expReady = '1';
 }
 
@@ -367,6 +312,7 @@ export function renderExpressiveHome(root, env) {
           '<kbd class="exp-kbd">搜索</kbd>' +
         '</button>' +
         '<div class="home-layout-toggle" role="group" aria-label="主页布局">' +
+          '<span class="home-layout-indicator" aria-hidden="true"></span>' +
           '<button type="button" data-home-layout-btn="grid" title="规整网格布局">' + icon('list', 15) + '规整</button>' +
           '<button type="button" data-home-layout-btn="expressive" class="active" title="表现力布局">' + icon('sparkles', 15) + '表现力</button>' +
         '</div>' +
@@ -450,12 +396,18 @@ export function renderExpressiveHome(root, env) {
     btn.addEventListener('click', () => goSearch(btn.dataset.homeRecent));
   });
   root.querySelectorAll('[data-home-layout-btn]').forEach((btn) => {
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', async () => {
       const next = btn.dataset.homeLayoutBtn === 'expressive' ? 'expressive' : 'grid';
-      if (!page || page.dataset.homeLayout === next) return;
+      const toggle = root.querySelector('.home-layout-toggle');
+      if (!page || page.dataset.homeLayout === next || !toggle || toggle.dataset.busy) return;
+      toggle.dataset.busy = '1';
       state.settings.home_layout = next;
-      env.saveLayout(next);
-      env.rerender();
+      const slide = slideHomeLayoutToggle(toggle, next);
+      Promise.resolve(env.saveLayout(next)).catch(() => { /* 已本地生效 */ });
+      await slide;
+      delete toggle.dataset.busy;
+      if (env.isStale() || !root.isConnected || !root.querySelector('.home-page')) return;
+      await runHomeLayoutTransition(() => env.rerender({ deferDaily: true }));
     });
   });
   root.querySelectorAll('[data-home-route]').forEach((btn) => {
@@ -470,12 +422,14 @@ export function renderExpressiveHome(root, env) {
   const playLib = root.querySelector('#exp-play-lib');
   if (playLib) playLib.addEventListener('click', playLibrary);
   const fmBtn = root.querySelector('#exp-fm-play');
-  if (fmBtn) fmBtn.addEventListener('click', () => playFm(root));
+  if (fmBtn) fmBtn.addEventListener('click', () => navigate('fm'));
   const roamBtn = root.querySelector('#exp-roam-cover');
-  if (roamBtn) roamBtn.addEventListener('click', () => playFm(root));
+  if (roamBtn) roamBtn.addEventListener('click', () => navigate('fm'));
   const dailyCoverBtn = root.querySelector('#exp-daily-cover');
   if (dailyCoverBtn) dailyCoverBtn.addEventListener('click', () => navigate('discover'));
 
+  paintHomeLayoutIndicator(root.querySelector('.home-layout-toggle'), 'expressive');
+  bindHomeLayoutResize();
   paintExpHero(env);
   startTimer(root, env);
 

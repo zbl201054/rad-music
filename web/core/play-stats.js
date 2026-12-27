@@ -39,6 +39,15 @@ function trimText(value, max) {
   return String(value == null ? '' : value).trim().slice(0, max);
 }
 
+// 音源统计按显示名分桶；但有些播放路径会把平台 id（netease / bilibili）写进 sourceLabel，
+// 不归一会把同一个音源拆成「网易云音乐」和「netease」两条记录。
+const SOURCE_LABELS = {netease: '网易云音乐', bilibili: '哔哩哔哩', local: '本地'};
+function normalizeSourceLabel(label) {
+  const clean = trimText(label, 32);
+  if (!clean) return '';
+  return SOURCE_LABELS[clean.toLowerCase()] || clean;
+}
+
 /** 本地日期键 YYYY-MM-DD */
 export function dayKey(date = new Date()) {
   return date.getFullYear() + '-' + String(date.getMonth() + 1).padStart(2, '0') + '-' + String(date.getDate()).padStart(2, '0');
@@ -137,7 +146,7 @@ function sanitizeState(raw, date) {
         sha: trimText(value.sha, 80),
         duration: Math.max(0, Math.round(clampNum(value.duration))),
         quality: trimText(value.quality, 32) || null,
-        sourceLabel: trimText(value.sourceLabel, 40),
+        sourceLabel: normalizeSourceLabel(value.sourceLabel),
         plays: Math.floor(clampNum(value.plays)),
         seconds: round1(clampNum(value.seconds)),
       };
@@ -152,9 +161,13 @@ function sanitizeState(raw, date) {
   }
   if (raw.sources && typeof raw.sources === 'object') {
     for (const [label, value] of Object.entries(raw.sources)) {
-      const clean = trimText(label, 32);
+      const clean = normalizeSourceLabel(label);
       if (!clean || !value || typeof value !== 'object') continue;
-      base.sources[clean] = { plays: Math.floor(clampNum(value.plays)), seconds: round1(clampNum(value.seconds)) };
+      const plays = Math.floor(clampNum(value.plays));
+      const seconds = round1(clampNum(value.seconds));
+      const merged = base.sources[clean] || (base.sources[clean] = { plays: 0, seconds: 0 });
+      merged.plays += plays;
+      merged.seconds = round1(merged.seconds + seconds);
     }
   }
   return base;
@@ -198,18 +211,19 @@ function ensureDay(state, date) {
 
 function splitArtists(artist) {
   const out = [];
-  String(artist || '').split(/\s*(?:\/|、|,|，|&|＆|;|；|\bfeat\.?\b|\bft\.?\b)\s*/i).forEach((part) => {
+  String(artist || '').split(/\s*(?:\/|、|,|，|&|＆|;|；|\bfeat\.?|\bft\.?)\s*/i).forEach((part) => {
     const name = trimText(part, 60);
-    if (!name || name === '未知艺术家' || name === '未知歌手') return;
+    if (!name || name === '未知艺术家' || name === '未知歌手' || name === '佚名') return;
     if (!out.includes(name)) out.push(name);
   });
   return out.slice(0, 6);
 }
 
 function sourceOf(item) {
-  if (item && item.sourceLabel) return trimText(item.sourceLabel, 32);
+  const explicit = normalizeSourceLabel(item && item.sourceLabel);
+  if (explicit) return explicit;
   if (item && item.platform === 'local') return '本地';
-  return trimText((item && item.platform) || '在线', 32);
+  return normalizeSourceLabel(item && item.platform) || '在线';
 }
 
 function ensureTrack(state, item) {
@@ -225,7 +239,7 @@ function ensureTrack(state, item) {
       sha: trimText(item.sha || '', 80),
       duration: Math.max(0, Math.round(Number(item.duration) || 0)),
       quality: item.quality ? trimText(item.quality, 32) : null,
-      sourceLabel: trimText(item.sourceLabel || '', 40),
+      sourceLabel: normalizeSourceLabel(item.sourceLabel),
       plays: 0,
       seconds: 0,
     };
@@ -240,7 +254,7 @@ function ensureTrack(state, item) {
     if (item.sha) entry.sha = trimText(item.sha, 80);
     if (Number(item.duration) > 0) entry.duration = Math.round(Number(item.duration));
     if (item.quality) entry.quality = trimText(item.quality, 32);
-    if (item.sourceLabel) entry.sourceLabel = trimText(item.sourceLabel, 40);
+    if (item.sourceLabel) entry.sourceLabel = normalizeSourceLabel(item.sourceLabel);
   }
   return entry;
 }

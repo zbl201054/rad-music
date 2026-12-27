@@ -703,6 +703,14 @@ std::string channel_of_version(std::string_view version) {
     return classify_update_channel(version, false);
 }
 
+bool update_channel_allowed(std::string_view tier, std::string_view channel) {
+    const std::string level = normalize_update_channel(tier);
+    const std::string target = normalize_update_channel(channel);
+    if (target == "release") return true;
+    if (target == "dev") return level == "dev" || level == "canary";
+    return level == "canary";
+}
+
 // ---------------------------------------------------------------- 下载源
 
 std::string normalize_update_source(std::string_view id) {
@@ -1047,8 +1055,10 @@ void UpdateService::reset_check_result() {
 }
 
 const ReleaseInfo* UpdateService::channel_head() const {
+    // 订阅档位是累积的：dev 档同时看正式版与开发版，canary 档三个频道都看。
+    // releases_ 已按版本倒序，第一条落入订阅范围的即该档位的最新版本。
     for (const auto& release : releases_) {
-        if (release.channel == channel_) return &release;
+        if (update_channel_allowed(channel_, release.channel)) return &release;
     }
     return nullptr;
 }
@@ -1918,10 +1928,10 @@ json::Value UpdateService::status() const {
     }
     data.set("channels", channels);
 
-    // 当前频道的发布历史（版本页「版本信息」列表，「安装此版本」的可选项）：说明截断，避免状态响应过大
+    // 当前订阅档位范围内的发布历史（版本页「版本信息」列表，「安装此版本」的可选项）：说明截断，避免状态响应过大
     json::Value list = json::Value::array();
     for (const auto& release : releases_) {
-        if (release.channel != channel_) continue;
+        if (!update_channel_allowed(channel_, release.channel)) continue;
         if (list.size() >= 20) break;
         std::string notes = truncate_utf8(release.notes, 800);
         json::Value item = json::Value::object();

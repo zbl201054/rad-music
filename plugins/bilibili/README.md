@@ -78,6 +78,7 @@ bilibili 的音视频 CDN 校验 `Referer`（缺了直接 403），并返回 `Co
 | `get_qualities` | `id` | 可用音频音质 |
 | `get_lyric` | `id` | CC 字幕 → LRC（无字幕返回 1015） |
 | `get_pic` | `id` | 封面 |
+| `report_play` | `id`、`phase`（start/finish/full）、`seconds`/`time` | 外链听歌记录上报：向哔哩哔哩历史记录上报观看进度（`/x/v2/history/report`；需登录 Cookie 含 `SESSDATA` 与 `bili_jct`，未登录返回 `uploaded=false`） |
 | `search_mv` | `keyword, page, page_size` | 搜索 MV |
 | `get_mv` | `id`, `qn?` | MV 播放地址（混流 MP4）；返回 `quality` 与 `resolutions[]`（当前账号可播的档位）。`qn` 指定清晰度（80=1080P / 64=720P / 32=480P / 16=360P…），不可用时回退到最高可用档 |
 | `get_playlist` | `id` | `fav:<id>` / `up:<mid>` / `season:<mid>:<season_id>` |

@@ -10,6 +10,7 @@ import {
 } from './app.js';
 import { CORE_NAV_ITEMS, buildNavModel } from './core/nav-model.js';
 import { pluginIconMarkup, hydratePluginIcons } from './ui/plugin-icon.js';
+import { setUpdateWatchEnabled, requestUpdateCheck } from './core/update-watch.js';
 import { mountDayNightToggle } from './ui/day-night-toggle.js';
 import {
   DEFAULT_APPEARANCE, APPEARANCE_PRESETS, RAINBOW_SPEED_OPTIONS, normalizeAppearance, applyAppearance,
@@ -2035,6 +2036,10 @@ async function renderPlayback(host) {
       fieldRow('衔接提前量', '网络越慢越需要提前；过大时两首会轻微重叠（0.1–1 秒）',
         '<input type="range" id="set-gapless-lead" class="range" min="0.1" max="1" step="0.05" style="width:160px" value="' + (Number(state.settings.gapless_lead) || 0.3) + '" />' +
         '<span class="tag" id="set-gapless-lead-value">' + (Number(state.settings.gapless_lead) || 0.3).toFixed(2) + 's</span>')) +
+    card('外链听歌记录', '播放网易云 / 哔哩哔哩曲目时，自动把收听记录上报到对应平台账号（需先在插件里登录）。' +
+        '开启后可在网易云的「最近播放 / 听歌排行」与哔哩哔哩的「历史记录」里看到；关闭后只保存在本机听歌统计。',
+      fieldRow('自动上传听歌记录', '播放开始时写入最近播放，结束或切歌时结算收听时长',
+        '<label class="switch"><input type="checkbox" id="set-play-report"' + (state.settings.play_record_upload !== false ? ' checked' : '') + ' /><span></span></label>')) +
     card('搜索与折叠', '',
       fieldRow('折叠同一首歌', '跨音源折叠 group_key 相同的曲目',
         '<label class="switch"><input type="checkbox" id="set-fold"' + (state.settings.fold_results !== false ? ' checked' : '') + ' /><span></span></label>') +
@@ -2057,6 +2062,19 @@ async function renderPlayback(host) {
   fadeDur.addEventListener('change', () => saveSettings({fade_duration: Number(fadeDur.value)}));
   fadeDur.style.setProperty('--fill', ((Number(fadeDur.value) - 0.2) / 2.8 * 100) + '%');
   $('#set-gapless', host).addEventListener('change', (event) => saveSettings({gapless_enabled: event.target.checked}));
+  const playReport = $('#set-play-report', host);
+  if (playReport) {
+    playReport.addEventListener('change', async (event) => {
+      const value = event.target.checked;
+      const result = await saveSettings({play_record_upload: value});
+      if (result && result.code === 0) {
+        toast(value ? '已开启：外链听歌记录自动上传到平台' : '已关闭：外链听歌记录不再上传到平台', 'ok');
+      } else {
+        playReport.checked = !value;
+        toast('保存外链听歌记录设置失败', 'error');
+      }
+    });
+  }
   const lead = $('#set-gapless-lead', host);
   const leadValue = $('#set-gapless-lead-value', host);
   if (lead) {
@@ -3098,9 +3116,9 @@ let versionListOpen = false;     // 「发布说明」是否展开（重绘列�
 
 // 频道元信息：id 与后端一致，文案说明各自定位
 const UPDATE_CHANNELS = [
-  {id: 'release', name: '正式版', desc: '稳定可用，推荐日常听歌使用。只有打了正式 tag（如 v0.12.0）的构建会发布到这里。'},
-  {id: 'dev', name: '开发版', desc: '功能最先落到这里：-dev / -beta / -rc 标记的预发布构建，可能有小问题。'},
-  {id: 'canary', name: '金丝雀', desc: '最新提交自动出包，随时可能出故障。适合临时体验新功能，出问题可随时切回正式版。'}
+  {id: 'release', name: '正式稳定版', desc: '第一档：只检测正式稳定版（release）发布，最稳妥，推荐日常使用。'},
+  {id: 'dev', name: '开发版', desc: '第二档：同时检测正式版与开发版（dev）发布，在两者中取最新版本。'},
+  {id: 'canary', name: '金丝雀版', desc: '第三档：正式版、开发版、金丝雀（canary）三个频道都检查，最新但可能不稳定。'}
 ];
 
 // 下载源：两个源发布同一套安装包，GitHub 最新但国内可能连不上，Gitee 直连快但可能滞后
@@ -3188,9 +3206,10 @@ function versionHeroCard() {
 
 // 频道选择：三张卡片，点一下切频道并重新检查
 function channelCard() {
-  return '<div class="set-card"><h4>更新频道</h4>' +
-    '<p class="hint">不同频道各自跟随对应 tag 的最新一条发布。切换频道会重新检查，' +
-      '并从该频道的版本安装（版本号可能比当前构建更旧，这属于正常降级）。</p>' +
+  return '<div class="set-card"><h4>更新订阅偏好</h4>' +
+    '<p class="hint">按档位选择订阅范围：正式稳定版只检测正式版；开发版同时检测正式版与 dev 包；' +
+      '金丝雀版三个频道都检查。每个档位会从订阅范围内的全部发布里取版本号最新的一条，' +
+      '切换档位会重新检查（选到更低版本属于正常降级）。</p>' +
     '<div class="version-channels">' +
       UPDATE_CHANNELS.map((channel) =>
         '<button class="version-channel" data-channel="' + channel.id + '">' +
@@ -3252,6 +3271,18 @@ function releaseListCard() {
     '</div>';
 }
 
+// 自动检测更新：开关 + 推送提醒说明
+function autoCheckCard() {
+  return '<div class="set-card"><h4>自动检测更新</h4>' +
+    '<p class="hint">开启后，应用启动时与后台会按上方「更新订阅偏好」定时检查新版本；' +
+      '发现可更新版本时会在页面右上角自动推送提醒条与提示，可直接点「查看更新」进入本页。' +
+      '关闭后只在手动点击「检查更新」时检测。</p>' +
+    fieldRow('自动检测并推送新版本', '关闭后不自动检查、不推送提醒；仍可随时手动检查',
+      '<label class="switch"><input type="checkbox" id="update-auto-check"' +
+        (state.settings.update_auto_check !== false ? ' checked' : '') + ' /><span></span></label>') +
+    '</div>';
+}
+
 // 下载设置：下载源 + 线程数 + 自动安装 + 目录信息
 function updateSettingsCard() {
   return '<div class="set-card"><h4>下载与安装</h4>' +
@@ -3264,7 +3295,7 @@ function updateSettingsCard() {
       '<select id="update-threads" style="width:96px">' +
         [1, 2, 4, 8, 16].map((n) => '<option value="' + n + '">' + n + '</option>').join('') +
       '</select>') +
-    fieldRow('下载后自动安装', '更新包下载完成的 10 秒后自动覆盖程序并重启；倒计时内可取消，也可随时手动「立即更新并重启」',
+    fieldRow('自动安装更新（下载后）', '开启后更新包下载完成的 10 秒后自动覆盖程序并重启；倒计时内可取消。关闭后只下载不自动安装，可随时手动「立即更新并重启」',
       '<label class="switch"><input type="checkbox" id="update-auto-apply"' +
         (state.settings.update_auto_apply !== false ? ' checked' : '') + ' /><span></span></label>') +
     '<dl class="kv">' +
@@ -3728,7 +3759,24 @@ function bindVersionPage(host) {
 
   check.addEventListener('click', () => triggerCheck(host));
 
-  // 频道切换：先落盘设置，再按新频道检查（避免刷新页面后回到旧频道）
+  // 自动检测更新开关：落盘并立即启停全局后台检测
+  const autoCheck = $('#update-auto-check', host);
+  if (autoCheck) {
+    autoCheck.addEventListener('change', async () => {
+      const value = autoCheck.checked;
+      const result = await saveSettings({update_auto_check: value});
+      if (result && result.code === 0) {
+        toast(value ? '已开启自动检测更新，发现新版本会自动推送提醒' : '已关闭自动检测更新', 'ok');
+        setUpdateWatchEnabled(value, {force: value});
+        if (value) requestUpdateCheck(true);
+      } else {
+        autoCheck.checked = !value;
+        toast('保存自动检测更新设置失败', 'error');
+      }
+    });
+  }
+
+  // 订阅档位切换：先落盘设置，再按新档位检查（避免刷新页面后回到旧档位）
   $$('[data-channel]', host).forEach((button) => {
     button.addEventListener('click', async () => {
       const channel = button.dataset.channel;
@@ -3746,7 +3794,7 @@ function bindVersionPage(host) {
         return;
       }
       paintChannels(updateInfo ? Object.assign({}, updateInfo, {channel}) : {channel, channels: []});
-      toast('已切换到' + channelLabel(channel) + '频道，正在检查…', 'ok');
+      toast('已切换到「' + channelLabel(channel) + '」订阅，正在检查…', 'ok');
       await triggerCheck(host, channel, true);
     });
   });
@@ -4309,7 +4357,7 @@ async function renderVersion(host) {
     bindAndroidVersionPage(host, data || {});
     return;
   }
-  host.innerHTML = versionHeroCard() + sourceCard() + channelCard() + releaseListCard() +
+  host.innerHTML = versionHeroCard() + sourceCard() + channelCard() + autoCheckCard() + releaseListCard() +
     updateSettingsCard() + repoConfigCard();
   bindVersionPage(host);
 }

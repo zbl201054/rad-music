@@ -8,10 +8,12 @@ import {
 import { buildNavModel } from './core/nav-model.js';
 import { pluginIconMarkup, hydratePluginIcons } from './ui/plugin-icon.js';
 import { renderExpressiveHome, paintExpHero } from './home-expressive.js';
+import { buildTasteProfile } from './core/taste.js';
+import { paintHomeLayoutIndicator, slideHomeLayoutToggle, runHomeLayoutTransition, bindHomeLayoutResize } from './ui/home-toggle.js';
 
 const DAILY_TTL_MS = 6 * 60 * 60 * 1000;
 const DAILY_RETRY_MS = 2500;
-let dailyCache = { at: 0, failedAt: 0, items: [], error: '' };
+let dailyCache = { at: 0, failedAt: 0, items: [], error: '', sig: '' };
 let homeSeq = 0;
 let homeRetryTimer = 0;
 
@@ -68,22 +70,37 @@ function recentKeywords() {
   } catch { return []; }
 }
 
+function dailyTasteProfile() {
+  try {
+    return buildTasteProfile({ favoriteArtists: (state.settings && state.settings.favorite_artists) || [] });
+  } catch (error) { return {}; }
+}
+
+function profileSig(profile) {
+  const p = profile || {};
+  const artists = Array.isArray(p.artists) ? p.artists.slice(0, 6).join(',') : '';
+  const tracks = Array.isArray(p.tracks) ? p.tracks.slice(0, 4).map((t) => t.title).join(',') : '';
+  return artists + '#' + tracks;
+}
+
 async function fetchDaily(force = false) {
   const now = Date.now();
-  if (!force && dailyCache.items.length && now - dailyCache.at < DAILY_TTL_MS) return dailyCache;
+  const profile = dailyTasteProfile();
+  const sig = profileSig(profile);
+  if (!force && dailyCache.items.length && dailyCache.sig === sig && now - dailyCache.at < DAILY_TTL_MS) return dailyCache;
   // 失败不缓存 6 小时：插件可能刚启动还没就绪，只短暂退避后自动重试
   if (!force && dailyCache.failedAt && now - dailyCache.failedAt < DAILY_RETRY_MS) return dailyCache;
   try {
-    const res = await api('POST', '/music/request', { source: 'recommend', op: 'recommend_daily', params: {} });
+    const res = await api('POST', '/music/request', { source: 'recommend', op: 'recommend_daily', params: { profile } });
     const r = unwrapPlugin(res);
     if (!r.ok) {
-      dailyCache = { at: 0, failedAt: now, items: [], error: r.message || '' };
+      dailyCache = { at: 0, failedAt: now, items: [], error: r.message || '', sig };
     } else {
       const items = safeArray(r.data.items).filter((it) => it && it.title);
-      dailyCache = { at: now, failedAt: items.length ? 0 : now, items, error: '' };
+      dailyCache = { at: now, failedAt: items.length ? 0 : now, items, error: '', sig };
     }
   } catch (error) {
-    dailyCache = { at: 0, failedAt: now, items: [], error: '' };
+    dailyCache = { at: 0, failedAt: now, items: [], error: '', sig };
   }
   return dailyCache;
 }
@@ -262,15 +279,15 @@ function expEnv(root, seq = homeSeq) {
     fetchDaily: (force) => fetchDaily(force),
     scheduleRetry: () => scheduleRetry(root),
     retryDaily: () => retryDaily(root, true),
-    rerender: () => renderHome(root),
-    saveLayout: (next) => { saveSettings({ home_layout: next }).catch(() => { /* 已本地生效 */ }); },
+    rerender: (options) => renderHome(root, options),
+    saveLayout: (next) => saveSettings({ home_layout: next }).catch(() => { /* 已本地生效 */ }),
     recentKeywords: () => recentKeywords(),
     greeting: () => homeGreeting(),
     isStale: () => seq !== homeSeq,
   };
 }
 
-export async function renderHome(root) {
+export async function renderHome(root, { deferDaily = false } = {}) {
   const seq = ++homeSeq;
   root.dataset.homeRetries = '0';
   if (homeRetryTimer) { clearTimeout(homeRetryTimer); homeRetryTimer = 0; }
@@ -305,6 +322,7 @@ export async function renderHome(root) {
           '<span class="home-search-go">' + icon('chevronRight', 18) + '</span>' +
         '</button>' +
         '<div class="home-layout-toggle" role="group" aria-label="主页布局">' +
+          '<span class="home-layout-indicator" aria-hidden="true"></span>' +
           '<button type="button" data-home-layout-btn="grid"' + (layout === 'grid' ? ' class="active"' : '') + ' title="规整网格布局">' + icon('list', 15) + '规整</button>' +
           '<button type="button" data-home-layout-btn="expressive"' + (layout === 'expressive' ? ' class="active"' : '') + ' title="Material 表现力布局">' + icon('sparkles', 15) + '表现力</button>' +
         '</div>' +
@@ -321,6 +339,7 @@ export async function renderHome(root) {
           '<span class="home-section-meta">' + (libCount ? esc(libCount) + ' 首曲库 · ' : '') +
             (playlistCount ? esc(playlistCount) + ' 个歌单 · ' : '') + esc(albumCount) + ' 张专辑</span></div>' +
         '<div class="home-tiles">' +
+          quickTile('fm', 'sparkles', '私人 FM', '按听歌报告一直放下去') +
           quickTile('library', 'library', '曲库', libCount ? libCount + ' 首曲目' : '本地与在线音乐') +
           quickTile('search', 'search', '搜索', '歌曲 / 歌手 / 专辑') +
           quickTile('artists', 'star', '歌手', artists.length ? artists.length + ' 位收藏' : '收藏与发现') +
@@ -372,6 +391,8 @@ export async function renderHome(root) {
     '</div>';
 
   const page = root.querySelector('.home-page');
+  paintHomeLayoutIndicator(root.querySelector('.home-layout-toggle'), layout);
+  bindHomeLayoutResize();
 
   const goSearch = (keyword) => {
     if (keyword) state.search.keyword = keyword;
@@ -390,10 +411,18 @@ export async function renderHome(root) {
   root.querySelectorAll('[data-home-layout-btn]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const next = btn.dataset.homeLayoutBtn === 'expressive' ? 'expressive' : 'grid';
-      if (!page || page.dataset.homeLayout === next) return;
+      const toggle = root.querySelector('.home-layout-toggle');
+      if (!page || page.dataset.homeLayout === next || !toggle || toggle.dataset.busy) return;
+      toggle.dataset.busy = '1';
       state.settings.home_layout = next;
-      try { await saveSettings({ home_layout: next }); } catch (error) { /* 已本地生效 */ }
-      renderHome(root);
+      // 指示块先滑过去（200ms），服务端保存在后台同时进行，不再等保存返回
+      const slide = slideHomeLayoutToggle(toggle, next);
+      saveSettings({ home_layout: next }).catch(() => { /* 已本地生效 */ });
+      await slide;
+      delete toggle.dataset.busy;
+      if (!root.isConnected || !root.querySelector('.home-page')) return;
+      // 新布局通过 View Transition 淡入上浮，旧布局淡出，整体更连贯
+      await runHomeLayoutTransition(() => renderHome(root, { deferDaily: true }));
     });
   });
 
@@ -425,10 +454,19 @@ export async function renderHome(root) {
 
   bindHero(root);
   paintHero(root);
+  const refreshAfterDaily = (data) => {
+    if (seq !== homeSeq || !root.isConnected || !root.querySelector('.home-page')) return;
+    paintHero(root);
+    if (!data.items.length) scheduleRetry(root);
+  };
+  if (deferDaily) {
+    // 布局切换的 View Transition 只需新 DOM 就绪：每日推荐已在缓存里就直接渲染，
+    // 没有缓存时让它在后台补画，避免转场把整个旧画面冻住等网络
+    fetchDaily(false).then(refreshAfterDaily).catch(() => {});
+    return;
+  }
   const data = await fetchDaily(false);
-  if (seq !== homeSeq || !root.isConnected || !root.querySelector('.home-page')) return;
-  paintHero(root);
-  if (!data.items.length) scheduleRetry(root);
+  refreshAfterDaily(data);
 }
 
 // ---------------------------------------------------------------- 全部功能页面（真实页面，不是弹窗）
@@ -443,12 +481,12 @@ export async function renderMore(root) {
   const core = model.all.filter((entry) => entry.kind === 'core');
   const pluginEntries = model.all.filter((entry) => entry.kind === 'plugin');
   const labels = {
-    home: '主页', recent: '最近播放', stats: '听歌统计', library: '曲库', search: '搜索', discover: '发现', playlists: '歌单', albums: '专辑',
+    home: '主页', recent: '最近播放', stats: '听歌统计', fm: '私人 FM', library: '曲库', search: '搜索', discover: '发现', playlists: '歌单', albums: '专辑',
     artists: '歌手', mv: 'MV', downloads: '下载', import: '导入', settings: '设置',
     convert: '格式转换', more: '全部功能',
   };
   const iconsMeta = {
-    home: 'home', recent: 'clock', stats: 'equalizer', library: 'library', search: 'search', discover: 'globe', playlists: 'playlist',
+    home: 'home', recent: 'clock', stats: 'equalizer', fm: 'sparkles', library: 'library', search: 'search', discover: 'globe', playlists: 'playlist',
     albums: 'album', artists: 'star', mv: 'video', downloads: 'download', import: 'upload', settings: 'settings',
   };
   const coreCards = core.filter((entry) => entry.id !== 'settings').map((entry) =>
