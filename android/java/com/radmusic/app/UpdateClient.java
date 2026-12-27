@@ -38,11 +38,63 @@ final class UpdateClient {
     private static final String PREFS = "radmusic-update";
     private static final String KEY_DOWNLOAD_ID = "download_id";
     private static final String KEY_DOWNLOAD_NAME = "download_name";
+    private static final String KEY_DISMISSED_VERSION = "dismissed_version";
+
+    /** 与 version.hpp 的 RADMUSIC_UPDATE_REPO / RADMUSIC_GITEE_REPO 默认值保持一致。 */
+    static final String DEFAULT_REPO = "zbl201054/rad-music";
+    static final String DEFAULT_GITEE_REPO = "bolin2010/rad-music";
     private static final int CONNECT_TIMEOUT_MS = 12000;
     private static final int READ_TIMEOUT_MS = 15000;
     private static final int MAX_RELEASES = 30;
 
     private UpdateClient() {}
+
+    /** 用户点了「忽略此版本」的新版本号（下次打开不再对同一版本弹窗）。 */
+    static String dismissedVersion(Context context) {
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String value = prefs.getString(KEY_DISMISSED_VERSION, "");
+        return value == null ? "" : value;
+    }
+
+    static void dismissVersion(Context context, String version) {
+        if (isBlank(version)) return;
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putString(KEY_DISMISSED_VERSION, version.trim())
+                .apply();
+    }
+
+    /**
+     * 开发版 / 金丝雀版构建不该被默认的 release 订阅档位卡住：
+     * 配置档位低于当前构建频道时（例如 dev 构建 + release 档位），自动提升到构建频道，
+     * 否则永远看不到同频道的新版本。用户选了更高档位（如 canary）则保持不变。
+     */
+    static String effectiveChannel(String configured, String currentVersion) {
+        String tier = normalizeChannel(configured);
+        String build = classifyChannel(currentVersion == null ? "" : currentVersion, false);
+        int tierRank = "canary".equals(tier) ? 2 : ("dev".equals(tier) ? 1 : 0);
+        int buildRank = "canary".equals(build) ? 2 : ("dev".equals(build) ? 1 : 0);
+        if (buildRank > tierRank) return build;
+        return tier;
+    }
+
+    /**
+     * Release 说明摘要：新版发布说明是「新功能与更新 → 关联 PR → 下载与选包」的结构，
+     * 弹窗只展示前面的功能与 PR 引用，去掉「下载与选包」表格和 Markdown 标记。
+     */
+    static String releaseNotesSummary(String notes, int maxChars) {
+        String text = notes == null ? "" : notes.replace("\r\n", "\n").replace('\r', '\n').trim();
+        if (text.isEmpty()) return "";
+        int cut = text.indexOf("### 下载与选包");
+        if (cut > 0) text = text.substring(0, cut).trim();
+        text = text.replaceAll("(?m)^#{1,6}\\s*", "");
+        text = text.replaceAll("\\[([^\\]]+)\\]\\([^)]+\\)", "$1");
+        text = text.replaceAll("(?m)^\\s*[-*]\\s+", "• ");
+        text = text.replaceAll("\\n{3,}", "\n\n").trim();
+        if (maxChars > 0 && text.length() > maxChars) {
+            text = text.substring(0, maxChars).trim() + "…";
+        }
+        return text;
+    }
 
     // ---------------------------------------------------------------- 检查更新
 

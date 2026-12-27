@@ -55,6 +55,11 @@ import android.widget.Toast;
 
 import org.json.JSONObject;
 
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -98,6 +103,7 @@ public class MainActivity extends Activity {
     private View errorOverlay;              // 「打不开界面」
     private TextView errorMessageView;
     private boolean clearHistoryOnFinish = false;   // 重启/重试后清掉旧历史
+    private static boolean startupUpdateScheduled = false;   // 同一进程只自动检测一次更新
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -250,6 +256,10 @@ public class MainActivity extends Activity {
             public void onPageFinished(WebView view, String url) {
                 booting = false;
                 hideLoadingOverlay();
+                // 每次打开应用自动检测更新，有新版本时弹窗提醒（等首屏渲染稳定后再发请求）
+                if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
+                    scheduleStartupUpdateCheck();
+                }
                 // 每次导航完都推一次：新文档的行内 CSS 变量是空的（首帧会顶到状态栏下面）
                 pushSafeInsets();
                 // 切换服务器 / 重试之后，历史里还留着上一次的页面和失败页。
@@ -1200,6 +1210,177 @@ public class MainActivity extends Activity {
         if (!UpdateClient.installDownloaded(this)) {
             Toast.makeText(this, R.string.update_install_not_ready, Toast.LENGTH_SHORT).show();
         }
+    }
+
+    // ------------------------------------------------------------ 启动自动检测更新
+    // 复刻桌面端策略：打开应用 → 自动检测（受 update_auto_check 开关约束）→ 有新版本弹窗；
+    // 「稍后提醒」下次打开再弹，「忽略此版本」不再对同一版本弹窗。
+
+    private void scheduleStartupUpdateCheck() {
+        if (startupUpdateScheduled) return;
+        startupUpdateScheduled = true;
+        handler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (alive()) checkUpdateOnStartup();
+            }
+        }, 1500);
+    }
+
+    private String serverBase() {
+        String base;
+        if ("remote".equals(prefs.getString(KEY_MODE, "local"))) {
+            base = prefs.getString(KEY_REMOTE_URL, "");
+        } else {
+            base = "http://127.0.0.1:" + LocalServer.PORT + "/";
+        }
+        if (!base.isEmpty() && !base.endsWith("/")) base = base + "/";
+        return base;
+    }
+
+    /** 从当前服务端（本机服务或远程电脑）读取更新相关设置，失败时返回空对象走默认值。 */
+    private JSONObject fetchUpdateSettings() {
+        String base = serverBase();
+        if (base.isEmpty()) return new JSONObject();
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(base + "music/settings");
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(4000);
+            conn.setReadTimeout(4000);
+            if (conn.getResponseCode() != 200) return new JSONObject();
+            InputStream input = conn.getInputStream();
+            StringBuilder body = new StringBuilder();
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(input, "UTF-8"))) {
+                String line;
+                while ((line = reader.readLine()) != null) body.append(line);
+            }
+            JSONObject root = new JSONObject(body.toString());
+            JSONObject data = root.optJSONObject("data");
+            if (data == null) return new JSONObject();
+            JSONObject settings = data.optJSONObject("settings");
+            return settings != null ? settings : data;
+        } catch (Exception e) {
+            return new JSONObject();
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private void checkUpdateOnStartup() {
+        final Context app = getApplicationContext();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    JSONObject settings = fetchUpdateSettings();
+                    if (settings.has("update_auto_check") && !settings.optBoolean("update_auto_check", true)) {
+                        return;
+                    }
+                    String repo = settings.optString("update_repo", "").trim();
+                    if (repo.isEmpty()) repo = UpdateClient.DEFAULT_REPO;
+                    String gitee = settings.optString("update_gitee_repo", "").trim();
+                    if (gitee.isEmpty()) gitee = UpdateClient.DEFAULT_GITEE_REPO;
+                    String configuredChannel = settings.optString("update_channel", "release");
+                    // 开发版 / 金丝雀版构建自动看到同频道更新，并把订阅档位同步回去，
+                    // 避免「装在手机上的 dev 包配默认 release 档位 → 永远查不到更新」
+                    String channel = UpdateClient.effectiveChannel(configuredChannel, UpdateClient.currentVersion());
+                    if (!channel.equals(configuredChannel)) {
+                        persistUpdateChannel(channel);
+                    }
+                    String source = settings.optString("update_source", "github");
+                    JSONObject info = UpdateClient.check(app, repo, gitee, channel, source);
+                    String usedSource = source;
+                    if (info == null || !info.optBoolean("ok", false)) {
+                        // 一个发布源连不上（如 GitHub 在手机网络不可达）时自动换另一个源再试
+                        String fallbackSource = "gitee".equals(source) ? "github" : "gitee";
+                        JSONObject fallback = UpdateClient.check(app, repo, gitee, channel, fallbackSource);
+                        if (fallback != null && fallback.optBoolean("ok", false)) {
+                            info = fallback;
+                            usedSource = fallbackSource;
+                        }
+                    }
+                    if (info == null || !info.optBoolean("ok", false)) {
+                        Log.w(TAG, "启动自动检测更新失败（" + usedSource + "）: "
+                                + (info == null ? "空结果" : info.optString("error", "")));
+                        return;
+                    }
+                    if (!info.optBoolean("has_update", false)) {
+                        // 已是最新：不打扰用户
+                        return;
+                    }
+                    String latest = info.optString("latest", "").trim();
+                    if (latest.isEmpty() || latest.equals(UpdateClient.dismissedVersion(app))) return;
+                    final JSONObject payload = info;
+                    handler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (alive()) showStartupUpdateDialog(payload);
+                        }
+                    });
+                } catch (Exception e) {
+                    Log.w(TAG, "启动自动检测更新失败: " + e.getMessage());
+                }
+            }
+        }, "update-startup-check").start();
+    }
+
+    /** 把自动修正后的订阅频道写回服务端设置，保证版本页与后续检测看到同一个频道。 */
+    private void persistUpdateChannel(String channel) {
+        String base = serverBase();
+        if (base.isEmpty()) return;
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(base + "music/settings");
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(3000);
+            conn.setReadTimeout(3000);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json");
+            byte[] body = ("{\"update_channel\":\"" + channel + "\"}").getBytes("UTF-8");
+            java.io.OutputStream output = conn.getOutputStream();
+            output.write(body);
+            output.flush();
+            conn.getResponseCode();
+        } catch (Exception ignored) {
+            // 写回失败不影响本次检测（本次已用有效频道）
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private void showStartupUpdateDialog(final JSONObject info) {
+        if (!alive()) return;
+        final String latest = info.optString("latest", "");
+        String current = info.optString("current", UpdateClient.currentVersion());
+        String channelLabel = UpdateClient.channelLabel(info.optString("channel", "release"));
+        String summary = UpdateClient.releaseNotesSummary(info.optString("notes", ""), 700);
+        StringBuilder message = new StringBuilder()
+                .append(getString(R.string.update_startup_versions, current, latest, channelLabel));
+        if (!summary.isEmpty()) message.append("\n\n").append(summary);
+        new AlertDialog.Builder(this)
+                .setTitle(getString(R.string.update_found_title, latest))
+                .setMessage(message.toString())
+                .setPositiveButton(R.string.update_view, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        openVersionPage();
+                    }
+                })
+                .setNegativeButton(R.string.update_later, null)
+                .setNeutralButton(R.string.update_ignore_version, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        UpdateClient.dismissVersion(MainActivity.this, latest);
+                    }
+                })
+                .show();
+    }
+
+    private void openVersionPage() {
+        runJs("(function(){try{location.hash='#settings/version';}catch(e){}})()");
     }
 
     /** 在页面里执行一段 JS（必须在主线程）。 */

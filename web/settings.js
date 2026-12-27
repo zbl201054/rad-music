@@ -10,7 +10,7 @@ import {
 } from './app.js';
 import { CORE_NAV_ITEMS, buildNavModel } from './core/nav-model.js';
 import { pluginIconMarkup, hydratePluginIcons } from './ui/plugin-icon.js';
-import { setUpdateWatchEnabled, requestUpdateCheck } from './core/update-watch.js';
+import { setUpdateWatchEnabled, requestUpdateCheck, releaseNotesSummary } from './core/update-watch.js';
 import { mountDayNightToggle } from './ui/day-night-toggle.js';
 import {
   DEFAULT_APPEARANCE, APPEARANCE_PRESETS, RAINBOW_SPEED_OPTIONS, normalizeAppearance, applyAppearance,
@@ -3339,7 +3339,7 @@ function updateStateText(data) {
 
 function releaseItemHtml(item, currentVersion) {
   const isCurrent = item.is_current || (item.version && item.version === currentVersion);
-  const notes = String(item.notes || '').trim();
+  const notes = releaseNotesSummary(item.notes);
   const relation = item.relation || (isCurrent ? 'same' : '');
   const meta = [
     fmtReleaseDate(item.published_at),
@@ -3525,7 +3525,10 @@ function paintUpdate(data) {
     } else {
       bits.push('该频道暂无发布版本，可换个频道或下载源看看');
     }
-    if (data.notes) bits.push(String(data.notes).split('\n')[0].slice(0, 80));
+    if (data.notes) {
+      const firstLine = releaseNotesSummary(data.notes).split('\n').find((line) => line.trim());
+      if (firstLine) bits.push(firstLine.slice(0, 80));
+    }
     sub.textContent = bits.filter(Boolean).join(' · ');
   }
 
@@ -4296,8 +4299,9 @@ function androidUpdateChecked(json) {
   const pageLabel = document.getElementById('android-update-page-label');
   if (pageLabel) pageLabel.textContent = '在 ' + sourceLabel(info.source || 'github', info) + ' 查看';
   if (notes) {
-    notes.style.display = info.notes ? '' : 'none';
-    notes.textContent = info.notes ? String(info.notes).slice(0, 1200) : '';
+    const summary = releaseNotesSummary(info.notes, 1200);
+    notes.style.display = summary ? '' : 'none';
+    notes.textContent = summary;
   }
   if (info.has_update) {
     setAndroidText('android-update-sub', '可更新到 v' + (info.latest || '') +
