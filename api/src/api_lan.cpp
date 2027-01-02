@@ -857,6 +857,8 @@ ApiResponse ApiDispatcher::h_lan(const ApiRequest& request) {
         runtime.set("addresses", addresses);
         runtime.set("urls", urls);
         runtime.set("local_url", "http://127.0.0.1:" + std::to_string(bound != 0 ? bound : config.port));
+        runtime.set("discovery_port", static_cast<long long>(lan_->discovery_port()));
+        runtime.set("discovery_active", lan_->discovery_port() != 0);
         data.set("runtime", runtime);
 
         json::Value stats = json::Value::object();
@@ -974,6 +976,17 @@ ApiResponse ApiDispatcher::h_lan(const ApiRequest& request) {
             lan_->set_client_device_name(request.body.get_string("name"));
             json::Value data = json::Value::object();
             data.set("device_name", lan_->client_device_name());
+            return ApiResponse::success(data);
+        }
+        if (seg3 == "discover" && method == "POST") {
+            // 立即在局域网广播一次探测包；各主机收到后会单播回信标，后续 step() 自动登记/连接
+            lan_->discover_now();
+            json::Value list = json::Value::array();
+            for (const auto& host : lan_->hosts()) list.push_back(lan_->host_json(host));
+            json::Value data = json::Value::object();
+            data.set("sent", true);
+            data.set("discovery_port", static_cast<long long>(lan_->discovery_port()));
+            data.set("hosts", list);
             return ApiResponse::success(data);
         }
         auto find_host_or_error = [&](LanClientHost** out) -> ApiResponse {
@@ -1104,6 +1117,8 @@ ApiResponse ApiDispatcher::h_lan(const ApiRequest& request) {
             host->scope = LanScope{};
             host->scope_json = LanScope{}.to_json();
             host->last_error.clear();
+            // 主动退出登录后不再被自动发现逻辑重新以访客身份登录（保留设备条目，可手动重新登录）
+            host->auto_discovered = false;
             lan_->save_client();
             json::Value data = json::Value::object();
             data.set("host", lan_->host_json(*host));

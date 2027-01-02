@@ -14,12 +14,12 @@ public class PlaybackWidgetProvider extends AppWidgetProvider {
 
     @Override
     public void onUpdate(Context context, AppWidgetManager appWidgetManager, int[] appWidgetIds) {
-        if (!PlaybackService.syncWidgetNow(context)) PlaybackWidget.refresh(context);
+        PlaybackWidget.refreshFromProvider(context);
     }
 
     @Override
     public void onEnabled(Context context) {
-        if (!PlaybackService.syncWidgetNow(context)) PlaybackWidget.refresh(context);
+        PlaybackWidget.refreshFromProvider(context);
     }
 
     @Override

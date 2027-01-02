@@ -1770,7 +1770,7 @@ Content-Type: application/json
 | 其他资源 | `GET /lan/v1/library/{sha}/lyric`、`.../cover` | 分别受 `library_lyric` / `library_cover` 控制 |
 | 插件 | `GET /lan/v1/plugins`、`POST /lan/v1/plugins/{id}/invoke` | 仅主机 `open_plugins` ∩ 账号插件范围可调用；请求体 `{op, params}`；登录 / 导出凭据 / 改设置等敏感 op 禁止；调用不携带主机插件账户凭据；成功与失败都写入插件访问记录 |
 
-本机管理接口（`/music/lan*`，走本地账户登录态，写操作需管理员）：`GET /music/lan` 总览、`POST /music/lan/config` 配置、`GET /music/lan/devices`、`POST /music/lan/devices/{id}/disconnect`、`GET /music/lan/records?type=login|plugin|download|device`、`GET|POST /music/lan/accounts`、`POST|DELETE /music/lan/accounts/{id}`（`guest` 只改范围）、`/music/lan/client/*`（添加 / 删除 / 探测远程主机、登录注册访客、代理曲库与插件、开始 / 查看 / 移除远程下载任务并导入本机曲库）。
+本机管理接口（`/music/lan*`，走本地账户登录态，写操作需管理员）：`GET /music/lan` 总览、`POST /music/lan/config` 配置、`GET /music/lan/devices`、`POST /music/lan/devices/{id}/disconnect`、`GET /music/lan/records?type=login|plugin|download|device`、`GET|POST /music/lan/accounts`、`POST|DELETE /music/lan/accounts/{id}`（`guest` 只改范围）、`/music/lan/client/*`（添加 / 删除 / 探测远程主机、`POST /music/lan/client/discover` 立即广播搜索局域网主机、登录注册访客、代理曲库与插件、开始 / 查看 / 移除远程下载任务并导入本机曲库）。局域网主机在 LAN 内周期通过 UDP 8767 广播信标（也可用业务端口自定义，发现端口固定 8767）；客户端自动登记发现到的主机，对方开启访客时自动以访客登录，删除主机后不会再次被自动添加。
 
 ---
 

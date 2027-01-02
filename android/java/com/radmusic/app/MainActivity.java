@@ -77,6 +77,8 @@ import java.util.List;
 public class MainActivity extends Activity {
 
     static final String EXTRA_SWITCH_SERVER = "switch_server";
+    /** 桌面小部件 / 通知等入口带来的页面深链（player / discover / search / fm / settings…） */
+    static final String EXTRA_ROUTE = "route";
     private static final String PREFS = "radmusic";
     private static final String KEY_MODE = "mode";            // local | remote
     private static final String KEY_REMOTE_URL = "remote_url";
@@ -104,6 +106,8 @@ public class MainActivity extends Activity {
     private TextView errorMessageView;
     private boolean clearHistoryOnFinish = false;   // 重启/重试后清掉旧历史
     private static boolean startupUpdateScheduled = false;   // 同一进程只自动检测一次更新
+    private String pendingRoute = null;      // 待应用到网页的路由（页面还没加载好时先存着）
+    private int pendingRouteAttempts = 0;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -128,6 +132,7 @@ public class MainActivity extends Activity {
         configureWebView();
 
         final boolean wantSwitch = getIntent() != null && getIntent().getBooleanExtra(EXTRA_SWITCH_SERVER, false);
+        setPendingRoute(getIntent());
         if (!showLastCrashIfAny()) {
             startFlow(wantSwitch);
         }
@@ -182,8 +187,65 @@ public class MainActivity extends Activity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        if (intent != null && intent.getBooleanExtra(EXTRA_SWITCH_SERVER, false)) {
+        if (intent == null) return;
+        setIntent(intent);
+        if (intent.getBooleanExtra(EXTRA_SWITCH_SERVER, false)) {
             showSwitchDialog();
+        }
+        final String route = intent.getStringExtra(EXTRA_ROUTE);
+        if (route != null && !route.isEmpty()) {
+            pendingRoute = route;
+            pendingRouteAttempts = 0;
+            applyPendingRoute();
+        }
+    }
+
+    private void setPendingRoute(Intent intent) {
+        final String route = intent == null ? null : intent.getStringExtra(EXTRA_ROUTE);
+        if (route != null && !route.isEmpty()) {
+            pendingRoute = route;
+            pendingRouteAttempts = 0;
+        }
+    }
+
+    /**
+     * 把桌面小部件 / 通知带进来的路由交给网页（window.RadMusicRoute.open）。
+     * 页面可能还在启动（登录门 / 语言包加载），拿不到返回值时延后重试；
+     * 返回 '2' 表示网页不认这个路由，直接清掉，别无限重试。
+     */
+    private void applyPendingRoute() {
+        final String route = pendingRoute;
+        if (route == null || route.isEmpty() || web == null) return;
+        final String script = "(function(){try{var r=window.RadMusicRoute;"
+                + "if(!r||typeof r.open!=='function')return '0';"
+                + "return r.open(" + JSONObject.quote(route) + ") ? '1' : '2';"
+                + "}catch(e){return '0';}})()";
+        try {
+            web.evaluateJavascript(script, new ValueCallback<String>() {
+                @Override
+                public void onReceiveValue(String value) {
+                    if (value != null && (value.indexOf('1') >= 0 || value.indexOf('2') >= 0)) {
+                        if (route.equals(pendingRoute)) {
+                            pendingRoute = null;
+                            // 路由只消费一次：避免 Activity 重建时从旧 Intent 里再触发一遍
+                            Intent intent = getIntent();
+                            if (intent != null) intent.removeExtra(EXTRA_ROUTE);
+                        }
+                        return;
+                    }
+                    if (route.equals(pendingRoute) && pendingRouteAttempts < 30) {
+                        pendingRouteAttempts += 1;
+                        handler.postDelayed(new Runnable() {
+                            @Override
+                            public void run() {
+                                applyPendingRoute();
+                            }
+                        }, 350);
+                    }
+                }
+            });
+        } catch (Throwable ignored) {
+            // WebView 正在销毁：交给下次启动
         }
     }
 
@@ -262,6 +324,7 @@ public class MainActivity extends Activity {
                 }
                 // 每次导航完都推一次：新文档的行内 CSS 变量是空的（首帧会顶到状态栏下面）
                 pushSafeInsets();
+                applyPendingRoute();
                 // 切换服务器 / 重试之后，历史里还留着上一次的页面和失败页。
                 // 这里只在页面真正加载完成时清一次，正常首次启动不碰历史。
                 if (clearHistoryOnFinish) {

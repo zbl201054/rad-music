@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:description="@string/widget_description_card"
+    android:initialLayout="@layout/widget_playback_card"
+    android:minHeight="104dp"
+    android:minResizeHeight="96dp"
+    android:minResizeWidth="220dp"
+    android:minWidth="250dp"
+    android:previewLayout="@layout/widget_playback_card"
+    android:resizeMode="horizontal|vertical"
+    android:targetCellHeight="2"
+    android:targetCellWidth="4"
+    android:updatePeriodMillis="0"
+    android:widgetCategory="home_screen" />

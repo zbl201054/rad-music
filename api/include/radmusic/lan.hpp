@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -127,6 +128,8 @@ struct LanClientHost {
     LanScope scope;
     json::Value scope_json = json::Value::object();
     std::string remote_name;
+    std::string remote_id;        // 对方主机实例 id（UDP 自动发现 / 定向广播里携带）
+    bool auto_discovered = false; // 由局域网自动发现加入（非手动添加）
     bool online = false;
     bool keepalive = true;
     std::string last_error;
@@ -154,6 +157,17 @@ struct LanClientDownload {
 class LanService {
 public:
     explicit LanService(const LibraryPaths& paths);
+    ~LanService();
+    LanService(const LanService&) = delete;
+    LanService& operator=(const LanService&) = delete;
+
+    // 局域网自动发现：主机在 LAN 内周期广播 UDP 信标（含名称 / 端口），客户端监听并自动登记主机；
+    // 发现到允许访客的主机时自动以访客身份登录（统计同步等后台功能即可自动使用局域网主机）。
+    // 默认端口 8767；传 0 可关闭 UDP 发现（单元测试 / 隔离环境用）。
+    static constexpr uint16_t kDefaultDiscoveryPort = 8767;
+    void set_discovery_port(uint16_t port);
+    uint16_t discovery_port() const { return discovery_port_; }
+    void discover_now();   // 立即广播一次探测包（管理页「搜索局域网主机」/ 测试）
 
     // ---------------- 持久化（<root>/lan/{config,accounts,records,client}.json） ----------------
     Status load();
@@ -273,6 +287,20 @@ private:
     void step_client_keepalive(long long now);
     void step_client_downloads();
 
+    // UDP 自动发现（单线程非阻塞，由 step() 在 idle hook 里驱动，不开后台线程）
+    void ensure_discovery_socket();
+    void close_discovery_socket();
+    void poll_discovery(long long now_ms);
+    void send_discovery_packet(const std::string& payload, const std::string& dest_ip, uint16_t dest_port);
+    void send_discovery_broadcast(const std::string& payload);
+    void send_discovery_beacon(const std::string& dest_ip, uint16_t dest_port);
+    void send_discovery_probe();
+    void handle_discovery_packet(const std::string& packet, const std::string& from_ip, uint16_t from_port,
+                                 long long now_ms);
+    void handle_discovery_beacon(const json::Value& beacon, const std::string& from_ip, long long now_ms);
+    void step_auto_discovery(long long now_sec, long long now_ms);
+    std::string discovery_server_name() const;
+
     const LibraryPaths& paths_;
     LanConfig config_;
     LanScope guest_scope_;
@@ -294,6 +322,19 @@ private:
     std::vector<LanClientDownload> downloads_;
     long long download_seq_ = 0;
     std::function<Status(const std::string&, const std::string&)> import_file_;
+
+    // UDP 自动发现状态（内存态，不落盘）
+    uint16_t discovery_port_ = kDefaultDiscoveryPort;
+    std::intptr_t discovery_socket_ = -1;
+    long long discovery_last_probe_ms_ = 0;
+    long long discovery_last_beacon_ms_ = 0;
+    long long discovery_next_open_ms_ = 0;
+    bool discovery_bind_warned_ = false;
+    bool auto_discover_ = true;
+    std::set<std::string> ignored_discovered_;
+    std::map<std::string, long long> host_beacon_ms_;
+    std::map<std::string, bool> host_beacon_guest_;
+    std::map<std::string, long long> host_auth_retry_ms_;
 };
 
 // 便于测试 / 复用：当前 Unix 秒

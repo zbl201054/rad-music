@@ -57,6 +57,10 @@ function syncStatusText(info) {
 }
 
 export async function renderStats(root) {
+  // 当前统计页的根节点：同步在后台完成时会派发 radmusic-stats-synced，
+  // 只有统计页还挂载着（pageEl 仍在 #view-root 里）才允许重绘，
+  // 否则会把用户正在看的其它页面整个顶掉（#view-root 是所有页面共用的容器）。
+  let pageEl = null;
   const draw = () => {
     const s = summarizeListenStats();
     const head =
@@ -89,6 +93,7 @@ export async function renderStats(root) {
             '</div>' +
           '</div>' +
         '</div>';
+      pageEl = root.firstElementChild;
       const goLib = root.querySelector('#stats-go-library');
       if (goLib) goLib.addEventListener('click', () => navigate('library'));
       const goHome = root.querySelector('#stats-go-home');
@@ -214,6 +219,7 @@ export async function renderStats(root) {
         '</div>' +
         '<p class="stats-foot">' + icon('info', 14) + '统计按实际播放的秒数累积（暂停 / 切歌后未播放的时间不计）；手机连接电脑（局域网）后自动合并各设备的记录，「清空统计」只清本设备的贡献。</p>' +
       '</div>';
+    pageEl = root.firstElementChild;
 
     // 绑定
     const bindSync = () => {
@@ -228,7 +234,7 @@ export async function renderStats(root) {
         } else {
           toast('同步失败，请检查与电脑的局域网连接', 'error');
         }
-        if (root.isConnected) draw();
+        if (pageEl && pageEl.isConnected && root.contains(pageEl)) draw();
       });
     };
     bindSync();
@@ -251,14 +257,19 @@ export async function renderStats(root) {
       if (!ok) return;
       clearListenStats();
       toast('已清空听歌统计', 'ok');
-      if (root.isConnected) draw();
+      if (pageEl && pageEl.isConnected && root.contains(pageEl)) draw();
     });
   };
   // 同步引擎在后台拉到合并数据时重绘（启动 2.5s 的首次同步晚于首屏渲染）
+  // 只重绘仍然留在当前页面上的统计页：root(#view-root) 始终 isConnected，
+  // 用它判断会把已经切走的页面又改回统计页。
   if (statsSyncListener) window.removeEventListener('radmusic-stats-synced', statsSyncListener);
   statsSyncListener = () => {
-    if (!root.isConnected || document.hidden) return;
+    if (document.hidden) return;
+    if (!pageEl || !pageEl.isConnected || !root.contains(pageEl)) return;
+    const scroll = root.scrollTop;
     draw();
+    if (root.scrollTop !== scroll) root.scrollTop = scroll;
   };
   window.addEventListener('radmusic-stats-synced', statsSyncListener);
   draw();

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -18,6 +19,9 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netdb.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -27,6 +31,7 @@
 #include "radmusic/http.hpp"
 #include "radmusic/httpclient.hpp"
 #include "radmusic/log.hpp"
+#include "radmusic/version.hpp"
 
 namespace radmusic {
 
@@ -100,6 +105,68 @@ std::string url_encode_component(std::string_view text) {
             out.push_back(kHex[c >> 4]);
             out.push_back(kHex[c & 0x0f]);
         }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------- UDP 自动发现辅助
+
+const char* const kDiscoveryProbe = "RADMUSIC_LAN_PROBE/1";
+const char* const kDiscoveryBeaconPrefix = "RADMUSIC_LAN_BEACON/1 ";
+
+#ifdef _WIN32
+using discovery_socket_t = SOCKET;
+constexpr discovery_socket_t kInvalidDiscoverySocket = INVALID_SOCKET;
+bool ensure_lan_winsock() {
+    static const bool ok = []() {
+        WSADATA data;
+        return WSAStartup(MAKEWORD(2, 2), &data) == 0;
+    }();
+    return ok;
+}
+void close_discovery_handle(discovery_socket_t s) {
+    if (s != kInvalidDiscoverySocket) closesocket(s);
+}
+#else
+using discovery_socket_t = int;
+constexpr discovery_socket_t kInvalidDiscoverySocket = -1;
+bool ensure_lan_winsock() { return true; }
+void close_discovery_handle(discovery_socket_t s) {
+    if (s != kInvalidDiscoverySocket) ::close(s);
+}
+#endif
+
+discovery_socket_t discovery_handle(std::intptr_t value) { return static_cast<discovery_socket_t>(value); }
+std::intptr_t discovery_handle_value(discovery_socket_t s) { return static_cast<std::intptr_t>(s); }
+
+std::string local_host_name() {
+    char name[256] = {0};
+    if (::gethostname(name, sizeof(name) - 1) == 0 && name[0] != '\0') return std::string(name);
+    return std::string();
+}
+
+std::string build_discovery_beacon(const std::string& id, const std::string& name, uint16_t port, bool guest) {
+    json::Value beacon = json::Value::object();
+    beacon.set("id", id);
+    beacon.set("name", name);
+    beacon.set("port", static_cast<long long>(port));
+    beacon.set("guest", guest);
+    beacon.set("version", version_string());
+    return std::string(kDiscoveryBeaconPrefix) + beacon.dump(-1);
+}
+
+// 广播目标：有限广播 + 每个本机 IPv4 所在常见 /24 网段的定向广播 + 回环（同机多实例 / 测试用）
+std::vector<std::string> discovery_broadcast_targets(const std::vector<std::string>& local_ips) {
+    std::vector<std::string> out;
+    std::set<std::string> seen;
+    auto add = [&](const std::string& ip) {
+        if (seen.insert(ip).second) out.push_back(ip);
+    };
+    add("255.255.255.255");
+    add("127.0.0.1");
+    for (const auto& ip : local_ips) {
+        const size_t dot = ip.rfind('.');
+        if (dot != std::string::npos && dot + 1 < ip.size()) add(ip.substr(0, dot + 1) + "255");
     }
     return out;
 }
@@ -247,6 +314,20 @@ json::Value LanDevice::to_json() const {
 
 LanService::LanService(const LibraryPaths& paths) : paths_(paths) {}
 
+LanService::~LanService() {
+    close_discovery_socket();
+}
+
+void LanService::set_discovery_port(uint16_t port) {
+    if (port == discovery_port_) return;
+    close_discovery_socket();
+    discovery_port_ = port;
+    discovery_bind_warned_ = false;
+    discovery_last_probe_ms_ = 0;
+    discovery_last_beacon_ms_ = 0;
+    discovery_next_open_ms_ = 0;
+}
+
 void LanService::set_listener_hooks(std::function<Status(const std::string&, uint16_t)> bind,
                                     std::function<void()> unbind, std::function<uint16_t()> bound_port) {
     listener_bind_ = std::move(bind);
@@ -336,6 +417,14 @@ Status LanService::load() {
     if (json::Value raw = read_json_or_null(client_file()); raw.is_object()) {
         client_device_id_ = raw.get_string("device_id");
         client_device_name_ = raw.get_string("device_name");
+        auto_discover_ = raw.get_bool("auto_discover", true);
+        ignored_discovered_.clear();
+        if (const json::Value* ignored = raw.find("ignored"); ignored && ignored->is_array()) {
+            for (const auto& item : ignored->as_array()) {
+                const std::string key = item.as_string();
+                if (!key.empty()) ignored_discovered_.insert(key);
+            }
+        }
         if (const json::Value* list = raw.find("hosts"); list && list->is_array()) {
             for (const auto& item : list->as_array()) {
                 if (!item.is_object()) continue;
@@ -357,6 +446,8 @@ Status LanService::load() {
                     host.scope = LanScope::from_json(*scope);
                 }
                 host.remote_name = item.get_string("remote_name");
+                host.remote_id = item.get_string("remote_id");
+                host.auto_discovered = item.get_bool("auto_discovered", false);
                 host.online = false;
                 host.keepalive = item.get_bool("keepalive", true);
                 host.last_error = item.get_string("last_error");
@@ -466,6 +557,10 @@ Status LanService::save_client() {
     root.set("version", 1);
     root.set("device_id", client_device_id_);
     root.set("device_name", client_device_name_);
+    root.set("auto_discover", auto_discover_);
+    json::Value ignored = json::Value::array();
+    for (const auto& key : ignored_discovered_) ignored.push_back(key);
+    root.set("ignored", ignored);
     json::Value list = json::Value::array();
     for (const auto& host : hosts_) {
         json::Value item = json::Value::object();
@@ -481,6 +576,8 @@ Status LanService::save_client() {
         item.set("authenticated", host.authenticated);
         item.set("scope", host.scope_json.is_object() ? host.scope_json : host.scope.to_json());
         item.set("remote_name", host.remote_name);
+        item.set("remote_id", host.remote_id);
+        item.set("auto_discovered", host.auto_discovered);
         item.set("keepalive", host.keepalive);
         item.set("last_error", host.last_error);
         item.set("added_at", host.added_at);
@@ -626,10 +723,10 @@ Status LanService::update_config(const json::Value& patch) {
 
 std::vector<std::string> LanService::local_ipv4_addresses() {
     std::vector<std::string> out;
+    std::set<std::string> seen;
 #ifdef _WIN32
     WSADATA wsa;
     const bool wsa_ok = WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
-#endif
     char hostname[256] = {0};
     if (::gethostname(hostname, sizeof(hostname) - 1) == 0) {
         addrinfo hints;
@@ -638,7 +735,6 @@ std::vector<std::string> LanService::local_ipv4_addresses() {
         hints.ai_socktype = SOCK_STREAM;
         addrinfo* result = nullptr;
         if (getaddrinfo(hostname, nullptr, &hints, &result) == 0 && result != nullptr) {
-            std::set<std::string> seen;
             for (addrinfo* ai = result; ai != nullptr; ai = ai->ai_next) {
                 char buffer[64] = {0};
                 auto* addr = reinterpret_cast<sockaddr_in*>(ai->ai_addr);
@@ -650,8 +746,26 @@ std::vector<std::string> LanService::local_ipv4_addresses() {
             freeaddrinfo(result);
         }
     }
-#ifdef _WIN32
     if (wsa_ok) WSACleanup();
+#else
+    // 不能靠 gethostname() + getaddrinfo()：Android 上 gethostname() 恒为 "localhost"，
+    // 解析出来只有 127.0.0.1，被过滤后地址列表为空 —— 管理页不显示局域网 URL，
+    // 自动发现也退化成只剩 255.255.255.255（很多手机 Wi-Fi 上发不出去 / 收不到）。
+    // 直接枚举网卡接口拿真实 IPv4。
+    ifaddrs* list = nullptr;
+    if (::getifaddrs(&list) == 0) {
+        for (ifaddrs* it = list; it != nullptr; it = it->ifa_next) {
+            if (it->ifa_addr == nullptr || it->ifa_addr->sa_family != AF_INET) continue;
+            if ((it->ifa_flags & IFF_UP) == 0 || (it->ifa_flags & IFF_LOOPBACK) != 0) continue;
+            auto* addr = reinterpret_cast<sockaddr_in*>(it->ifa_addr);
+            char buffer[64] = {0};
+            if (inet_ntop(AF_INET, &addr->sin_addr, buffer, sizeof(buffer)) == nullptr) continue;
+            const std::string ip(buffer);
+            if (ip.rfind("127.", 0) == 0 || ip == "0.0.0.0") continue;
+            if (seen.insert(ip).second) out.push_back(ip);
+        }
+        ::freeifaddrs(list);
+    }
 #endif
     return out;
 }
@@ -1163,6 +1277,8 @@ json::Value LanService::host_json(const LanClientHost& host) const {
     v.set("account_id", host.account_id);
     v.set("scope", host.scope_json.is_object() ? host.scope_json : host.scope.to_json());
     v.set("remote_name", host.remote_name);
+    v.set("remote_id", host.remote_id);
+    v.set("auto_discovered", host.auto_discovered);
     v.set("last_error", host.last_error);
     v.set("added_at", host.added_at);
     v.set("last_connected_at", host.last_connected_at);
@@ -1203,6 +1319,8 @@ Result<LanClientHost> LanService::add_host(const std::string& raw_name, const st
     if (entry.name.empty()) entry.name = host + ":" + std::to_string(port);
     if (entry.name.size() > 48) entry.name.resize(48);
     entry.added_at = lan_now_seconds();
+    // 手动重新添加：解除之前「删除后不再自动发现」的屏蔽
+    ignored_discovered_.erase(lower_text(host) + ":" + std::to_string(port));
     hosts_.push_back(entry);
     save_client();
     RM_LOG_INFO("lan", "已添加远程设备：" + entry.name + "（" + entry.host + ":" + std::to_string(entry.port) + "）");
@@ -1220,6 +1338,12 @@ bool LanService::remove_host(const std::string& id) {
         }
         ++jit;
     }
+    // 记住被删除的地址 / 主机实例 id：还在广播的同一台主机不要马上又被自动发现加回来
+    ignored_discovered_.insert(lower_text(it->host) + ":" + std::to_string(it->port));
+    if (!it->remote_id.empty()) ignored_discovered_.insert("id:" + lower_text(it->remote_id));
+    host_beacon_ms_.erase(it->id);
+    host_beacon_guest_.erase(it->id);
+    host_auth_retry_ms_.erase(it->id);
     hosts_.erase(it);
     save_client();
     return true;
@@ -1502,6 +1626,290 @@ void LanService::step_client_downloads() {
     }
 }
 
+// ---------------------------------------------------------------- UDP 自动发现实现
+
+std::string LanService::discovery_server_name() const {
+    if (!config_.server_name.empty()) return config_.server_name;
+    const std::string host = local_host_name();
+    return host.empty() ? std::string("Rad Music 主机") : host;
+}
+
+void LanService::close_discovery_socket() {
+    if (discovery_socket_ < 0) return;
+    close_discovery_handle(discovery_handle(discovery_socket_));
+    discovery_socket_ = -1;
+}
+
+void LanService::ensure_discovery_socket() {
+    if (discovery_port_ == 0) return;
+    if (discovery_socket_ >= 0) return;
+    const long long now_ms = lan_now_ms();
+    if (now_ms < discovery_next_open_ms_) return;
+    if (!ensure_lan_winsock()) {
+        discovery_next_open_ms_ = now_ms + 30000;
+        return;
+    }
+    discovery_socket_t socket = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (socket == kInvalidDiscoverySocket) {
+        discovery_next_open_ms_ = now_ms + 10000;
+        return;
+    }
+    int enable = 1;
+    ::setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&enable), sizeof(enable));
+    ::setsockopt(socket, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&enable), sizeof(enable));
+#ifdef _WIN32
+    u_long nonblocking = 1;
+    ::ioctlsocket(socket, FIONBIO, &nonblocking);
+#else
+    const int flags = ::fcntl(socket, F_GETFL, 0);
+    if (flags >= 0) ::fcntl(socket, F_SETFL, flags | O_NONBLOCK);
+#endif
+    sockaddr_in address;
+    std::memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    address.sin_port = htons(discovery_port_);
+    if (::bind(socket, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+        if (!discovery_bind_warned_) {
+            discovery_bind_warned_ = true;
+            RM_LOG_WARN("lan", "UDP 自动发现端口 " + std::to_string(discovery_port_) +
+                                  " 绑定失败（自动发现暂不可用，不影响局域网开放）");
+        }
+        close_discovery_handle(socket);
+        discovery_next_open_ms_ = now_ms + 30000;
+        return;
+    }
+    discovery_socket_ = discovery_handle_value(socket);
+    discovery_bind_warned_ = false;
+    discovery_next_open_ms_ = 0;
+}
+
+void LanService::send_discovery_packet(const std::string& payload, const std::string& dest_ip, uint16_t dest_port) {
+    if (discovery_socket_ < 0 || payload.empty() || dest_port == 0) return;
+    sockaddr_in target;
+    std::memset(&target, 0, sizeof(target));
+    target.sin_family = AF_INET;
+    target.sin_port = htons(dest_port);
+    if (::inet_pton(AF_INET, dest_ip.c_str(), &target.sin_addr) != 1) return;
+    ::sendto(discovery_handle(discovery_socket_), payload.data(), static_cast<int>(payload.size()), 0,
+             reinterpret_cast<sockaddr*>(&target), sizeof(target));
+}
+
+void LanService::send_discovery_broadcast(const std::string& payload) {
+    if (discovery_socket_ < 0) return;
+    const auto targets = discovery_broadcast_targets(LanService::local_ipv4_addresses());
+    for (const auto& ip : targets) send_discovery_packet(payload, ip, discovery_port_);
+}
+
+void LanService::send_discovery_beacon(const std::string& dest_ip, uint16_t dest_port) {
+    const uint16_t port = bound_port();
+    if (port == 0) return;
+    const std::string payload = build_discovery_beacon(client_device_id_, discovery_server_name(), port,
+                                                       config_.guest_enabled);
+    send_discovery_packet(payload, dest_ip, dest_port);
+}
+
+void LanService::send_discovery_probe() {
+    send_discovery_broadcast(std::string(kDiscoveryProbe));
+}
+
+void LanService::discover_now() {
+    if (discovery_port_ == 0) return;
+    ensure_discovery_socket();
+    if (discovery_socket_ < 0) return;
+    discovery_last_probe_ms_ = lan_now_ms();
+    send_discovery_probe();
+}
+
+void LanService::handle_discovery_beacon(const json::Value& beacon, const std::string& from_ip, long long now_ms) {
+    const std::string id = beacon.get_string("id");
+    const long long port_value = beacon.get_int("port", 0);
+    if (id.empty() || id == client_device_id_ || port_value < 1 || port_value > 65535 || from_ip.empty()) return;
+    const uint16_t port = static_cast<uint16_t>(port_value);
+    const std::string name = trim_text(beacon.get_string("name"));
+    const bool guest = beacon.get_bool("guest", false);
+
+    LanClientHost* match = nullptr;
+    for (auto& host : hosts_) {
+        if (!host.remote_id.empty() && host.remote_id == id) {
+            match = &host;
+            break;
+        }
+        if (host.remote_id.empty() && host.host == from_ip && host.port == port) {
+            match = &host;
+            break;
+        }
+    }
+    if (match == nullptr) {
+        if (!auto_discover_) return;
+        const std::string addr_key = lower_text(from_ip) + ":" + std::to_string(port);
+        if (ignored_discovered_.count(addr_key) || ignored_discovered_.count("id:" + lower_text(id))) return;
+        LanClientHost entry;
+        entry.id = "host_" + random_hex(6);
+        entry.name = name.empty() ? (from_ip + ":" + std::to_string(port)) : name;
+        if (entry.name.size() > 60) entry.name.resize(60);
+        entry.host = from_ip;
+        entry.port = port;
+        entry.remote_id = id;
+        entry.auto_discovered = true;
+        entry.remote_name = name;
+        entry.online = true;
+        entry.added_at = lan_now_seconds();
+        entry.last_seen_at = entry.added_at;
+        hosts_.push_back(entry);
+        save_client();
+        RM_LOG_INFO("lan", "局域网自动发现主机：" + entry.name + "（" + from_ip + ":" + std::to_string(port) + "）");
+        match = &hosts_.back();
+    } else {
+        bool changed = false;
+        if (match->remote_id != id) {
+            match->remote_id = id;
+            changed = true;
+        }
+        if (match->remote_id == id) {
+            // 自动发现的主机 / 手动填 IP 的主机：对方换了地址或端口时跟着更新；填主机名的保持不动
+            if ((match->auto_discovered || valid_ipv4(match->host)) && match->host != from_ip) {
+                match->host = from_ip;
+                changed = true;
+            }
+            if (match->port != port) {
+                match->port = port;
+                changed = true;
+            }
+        }
+        if (!name.empty() && match->remote_name != name) {
+            match->remote_name = name;
+            if (match->auto_discovered) match->name = name.size() > 60 ? name.substr(0, 60) : name;
+            changed = true;
+        }
+        if (!match->online) {
+            match->online = true;
+            match->last_error.clear();
+            changed = true;
+        }
+        if (changed) save_client();
+    }
+    host_beacon_ms_[match->id] = now_ms;
+    host_beacon_guest_[match->id] = guest;
+}
+
+void LanService::handle_discovery_packet(const std::string& packet, const std::string& from_ip, uint16_t from_port,
+                                         long long now_ms) {
+    if (packet.rfind(kDiscoveryProbe, 0) == 0) {
+        // 有客户端在找主机：当前开了局域网开放就立即单播回一个信标（比等周期广播快）
+        const uint16_t port = bound_port();
+        if (port == 0 || from_ip.empty() || from_port == 0) return;
+        const std::string payload = build_discovery_beacon(client_device_id_, discovery_server_name(), port,
+                                                           config_.guest_enabled);
+        send_discovery_packet(payload, from_ip, from_port);
+        return;
+    }
+    const std::string prefix(kDiscoveryBeaconPrefix);
+    if (packet.compare(0, prefix.size(), prefix) == 0) {
+        json::ParseError error;
+        const json::Value beacon = json::Value::parse(packet.substr(prefix.size()), &error);
+        if (!beacon.is_object()) return;
+        handle_discovery_beacon(beacon, from_ip, now_ms);
+    }
+}
+
+void LanService::step_auto_discovery(long long now_sec, long long now_ms) {
+    for (auto& host : hosts_) {
+        if (!host.auto_discovered || host.authenticated) continue;
+        const auto beacon_it = host_beacon_ms_.find(host.id);
+        if (beacon_it == host_beacon_ms_.end()) continue;
+        if (now_ms - beacon_it->second > 12000) {
+            if (host.online) {
+                host.online = false;
+                host.last_error = "设备已停止广播（可能离线或关闭了局域网开放）";
+                save_client();
+                RM_LOG_WARN("lan", "自动发现的主机已离线：" + host.name + "（" + host.host + ":" +
+                                       std::to_string(host.port) + "）");
+            }
+            continue;
+        }
+        if (!host.online) {
+            host.online = true;
+            save_client();
+        }
+        const auto guest_it = host_beacon_guest_.find(host.id);
+        if (guest_it == host_beacon_guest_.end() || !guest_it->second) continue;
+        const auto retry_it = host_auth_retry_ms_.find(host.id);
+        if (retry_it != host_auth_retry_ms_.end() && now_ms < retry_it->second) continue;
+
+        json::Value body = json::Value::object();
+        const LanReply reply = client_call(host.host, host.port, "POST", "/lan/v1/auth/guest", &body, "", 1500);
+        if (reply.transport_ok && reply.code == 0) {
+            const std::string token = reply.data.get_string("token");
+            if (!token.empty()) {
+                host.token = token;
+                const json::Value& account = reply.data.get("account");
+                host.account_id = account.is_object() ? account.get_string("id") : std::string();
+                host.username = account.is_object() ? account.get_string("username") : std::string();
+                host.display_name = account.is_object() ? account.get_string("display_name") : std::string();
+                host.guest = account.is_object() && account.get_bool("guest", false);
+                if (const json::Value* scope = reply.data.find("scope"); scope && scope->is_object()) {
+                    host.scope_json = *scope;
+                    host.scope = LanScope::from_json(*scope);
+                }
+                const json::Value& info = reply.data.get("info");
+                if (info.is_object() && info.contains("name")) host.remote_name = info.get_string("name");
+                host.authenticated = true;
+                host.online = true;
+                host.last_error.clear();
+                host.last_connected_at = now_sec;
+                host.last_seen_at = now_sec;
+                host.keepalive_at = 0;
+                host_auth_retry_ms_.erase(host.id);
+                save_client();
+                RM_LOG_INFO("lan", "已自动以访客身份连接局域网主机：" + host.name + "（" + host.host + ":" +
+                                       std::to_string(host.port) + "）");
+                continue;
+            }
+        }
+        const long long backoff_ms = reply.transport_ok ? 60000 : 4000;
+        host_auth_retry_ms_[host.id] = now_ms + backoff_ms;
+        const std::string message =
+            reply.transport_ok ? (reply.message.empty() ? std::string("访客登录被拒绝") : reply.message)
+                               : reply.transport_error;
+        if (!reply.transport_ok) host.online = false;
+        if (host.last_error != message) {
+            host.last_error = message;
+            save_client();
+        }
+    }
+}
+
+void LanService::poll_discovery(long long now_ms) {
+    if (discovery_port_ == 0) return;
+    ensure_discovery_socket();
+    if (discovery_socket_ < 0) return;
+    const discovery_socket_t socket = discovery_handle(discovery_socket_);
+    for (int i = 0; i < 32; ++i) {
+        char buffer[1400];
+        sockaddr_in from;
+        socklen_t from_len = sizeof(from);
+        const int received = static_cast<int>(::recvfrom(socket, buffer, sizeof(buffer) - 1, 0,
+                                                         reinterpret_cast<sockaddr*>(&from), &from_len));
+        if (received <= 0) break;
+        char ip_text[64] = {0};
+        if (::inet_ntop(AF_INET, &from.sin_addr, ip_text, sizeof(ip_text)) == nullptr) continue;
+        handle_discovery_packet(std::string(buffer, static_cast<size_t>(received)), ip_text, ntohs(from.sin_port),
+                                now_ms);
+    }
+    if (bound_port() != 0 && now_ms - discovery_last_beacon_ms_ >= 2000) {
+        discovery_last_beacon_ms_ = now_ms;
+        const std::string payload = build_discovery_beacon(client_device_id_, discovery_server_name(), bound_port(),
+                                                           config_.guest_enabled);
+        send_discovery_broadcast(payload);
+    }
+    if (auto_discover_ && now_ms - discovery_last_probe_ms_ >= 4000) {
+        discovery_last_probe_ms_ = now_ms;
+        send_discovery_probe();
+    }
+    step_auto_discovery(lan_now_seconds(), now_ms);
+}
+
 void LanService::step() {
     const long long now = lan_now_seconds();
     // 1) 设备心跳超时 → 判定断连（记录事件 + 日志）
@@ -1522,6 +1930,8 @@ void LanService::step() {
     // 3) 客户端心跳与远程下载
     step_client_keepalive(now);
     step_client_downloads();
+    // 4) 局域网自动发现（UDP 探测 / 信标 / 自动访客登录）
+    poll_discovery(lan_now_ms());
 }
 
 }  // namespace radmusic

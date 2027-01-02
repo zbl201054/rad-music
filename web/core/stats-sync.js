@@ -19,6 +19,8 @@ let syncing = false;
 let timer = null;
 let lastSyncAt = 0;
 let lastPushedDirtyAt = 0;
+// 最近一次选定的同步目标（pagehide 尽力补推时沿用同一通道，否则连着电脑时会把手机数据错推给本机）
+let lastTarget = { path: '/music/listen-stats/sync', body: {}, hub: '' };
 
 function syncStore() {
   try { return window.localStorage; } catch (error) { return null; }
@@ -57,9 +59,13 @@ async function pickTarget() {
     const resp = await api('GET', '/music/lan/client/hosts', null, { skipAuthEvent: true, timeoutMs: 4000 });
     const hosts = resp && resp.data && Array.isArray(resp.data.hosts) ? resp.data.hosts : [];
     const host = hosts.find((h) => h && h.authenticated && h.online && h.id) || null;
-    if (host) return { path: '/music/lan/client/stats/sync', body: { host_id: host.id }, hub: host.name || '局域网主机' };
+    if (host) {
+      lastTarget = { path: '/music/lan/client/stats/sync', body: { host_id: host.id }, hub: host.name || '局域网主机' };
+      return lastTarget;
+    }
   } catch (error) { /* 无局域网模块 / 未登录 / 超时：走本机 */ }
-  return { path: '/music/listen-stats/sync', body: {}, hub: '' };
+  lastTarget = { path: '/music/listen-stats/sync', body: {}, hub: '' };
+  return lastTarget;
 }
 
 /** 推送本设备贡献并拿回合并状态（force=true 时忽略开关，给统计页「立即同步」用） */
@@ -116,11 +122,16 @@ export function initStatsSync() {
       if (!statsSyncEnabled() || syncDirtyAt() === lastPushedDirtyAt || syncing) return;
       const payload = exportListenStatsPayload();
       if (!payload) return;
-      fetch(API_BASE + '/music/listen-stats/sync', {
+      const headers = { 'Content-Type': 'application/json' };
+      try {
+        const token = window.localStorage.getItem('radmusic.account-token');
+        if (token) headers['X-Rad-Account-Token'] = token;
+      } catch (error) { /* 忽略 */ }
+      fetch(API_BASE + lastTarget.path, {
         method: 'POST',
         keepalive: true,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        headers,
+        body: JSON.stringify({ ...payload, ...(lastTarget.body || {}) }),
       }).catch(() => { /* 尽力而为 */ });
     } catch (error) { /* 忽略 */ }
   });
