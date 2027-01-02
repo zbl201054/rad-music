@@ -16,6 +16,10 @@
     <string name="action_pause">暂停</string>
     <string name="action_next">下一首</string>
 
+    <string name="widget_description">桌面小部件：显示正在播放的歌曲与封面，可直接切歌 / 播放暂停</string>
+    <string name="widget_idle_hint">点按打开 Rad Music，开始播放</string>
+    <string name="widget_cover_desc">专辑封面</string>
+
     <string name="choose_mode_title">选择使用方式</string>
     <string name="choose_mode_message">本机播放：用手机里的音乐文件，不需要电脑，但无法使用网易云 / 哔哩哔哩在线音源。\n\n连接电脑：连到同一 Wi-Fi 下电脑上运行的 Rad Music，功能与桌面端完全一致。\n\n之后可以随时在通知栏的「切换服务器」里改。</string>
     <string name="mode_local">本机播放</string>

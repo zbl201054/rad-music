@@ -49,4 +49,15 @@ bool http_proxy_stream(const std::string& remote_url,
                        std::string* out_body,
                        std::string* error);
 
+// 流式版本：上游响应头到齐先回调 on_headers(status, headers)（返回 false 中止），
+// 响应体按块回调 on_body(data, len)（返回 false 中止读取，一般表示客户端已断开）。
+// /music/stream 用它边收边转发：旧实现把整首歌缓冲进内存后才回第一个字节，播放要等整首下完，
+// 而且单线程服务端在整个下载期间无法响应任何其它请求（/music/load、歌词、封面全被堵住）。
+bool http_proxy_stream_streaming(
+    const std::string& remote_url,
+    const std::vector<std::pair<std::string, std::string>>& req_headers,
+    const std::function<bool(int, const std::vector<std::pair<std::string, std::string>>&)>& on_headers,
+    const std::function<bool(const char*, size_t)>& on_body,
+    std::string* error);
+
 }  // namespace radmusic

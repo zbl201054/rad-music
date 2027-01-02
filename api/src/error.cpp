@@ -62,6 +62,10 @@ const Entry kEntries[] = {
     {ErrorCode::PermissionDenied, "permission denied", "未声明权限或用户拒绝", false},
     {ErrorCode::UnsupportedInMode, "unsupported in mode", "当前运行模式不支持该操作", false},
     {ErrorCode::NotReady, "not ready", "插件进程未就绪", false},
+    {ErrorCode::LanAccountDisabled, "lan account disabled", "局域网账号已被主机停用", false},
+    {ErrorCode::DeviceOffline, "device offline", "远程设备已断连或无法连接", false},
+    {ErrorCode::LanAccessDenied, "lan access denied", "当前账号的访问范围不允许该资源", false},
+
 };
 
 const Entry* lookup(ErrorCode code) {

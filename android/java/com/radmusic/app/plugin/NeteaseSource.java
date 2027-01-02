@@ -217,12 +217,8 @@ final class NeteaseSource implements Source {
             item.put("duration_seconds", duration);
             item.put("pic", pic);
             item.put("cover", pic);
-            item.put("available", true);
-            item.put("reason", "");
-            item.put("quality", qualityJson("standard"));
-            JSONArray qualities = new JSONArray();
-            qualities.put(qualityJson("standard"));
-            item.put("qualities", qualities);
+            // 音质按曲目的真实音轨 + 账号权限声明，不再一律写 standard
+            putQualityFields(item, song, song.optJSONObject("privilege"));
         } catch (Exception ignored) {
             // 单个条目失败不影响整体
         }
@@ -245,20 +241,195 @@ final class NeteaseSource implements Source {
 
     // ------------------------------------------------------------ 详情
 
-    private JSONObject detail(String id) throws PluginError, JSONException {
-        Map<String, String> query = new HashMap<>();
-        query.put("ids", "[" + id + "]");
-        JSONObject payload = get("/api/song/detail", query);
+    // ------------------------------------------------------------ 详情与音质判定
+
+    /**
+     * v3 曲目详情：一次拿回曲目 + 权限（privileges 里的 plLevel / pl 决定当前账号最高能播哪一档）。
+     * 旧接口 /api/song/detail 不带 privilege，音质只能靠猜 —— 之前干脆全部写死 standard，
+     * 界面却按 get_qualities 的声明显示最高档，于是「声明 Hi-Res、实际放标准档」。
+     */
+    private JSONObject[] detailWithPrivilege(String id) throws PluginError {
+        String numeric = id != null && id.matches("\\d+") ? id : "0";
+        Map<String, String> form = new HashMap<>();
+        form.put("c", "[{\"id\":" + numeric + "}]");
+        String body;
+        try {
+            body = Http.postForm(API + "/api/v3/song/detail", form, headers());
+        } catch (Http.HttpError e) {
+            throw new PluginError(1011, "网易云请求失败：HTTP " + e.code);
+        } catch (IOException e) {
+            throw new PluginError(1011, "无法访问网易云：" + e.getMessage());
+        }
+        JSONObject payload;
+        try {
+            payload = new JSONObject(body);
+        } catch (JSONException e) {
+            throw new PluginError(1011, "网易云响应解析失败：" + e.getMessage());
+        }
         JSONArray songs = payload.optJSONArray("songs");
-        if (songs == null || songs.length() == 0) throw new PluginError(1004, "歌曲不存在: " + id);
-        JSONObject song = songs.optJSONObject(0);
+        JSONObject song = (songs == null || songs.length() == 0) ? null : songs.optJSONObject(0);
         if (song == null) throw new PluginError(1004, "歌曲不存在: " + id);
-        return song;
+        JSONArray privileges = payload.optJSONArray("privileges");
+        JSONObject privilege = (privileges == null || privileges.length() == 0)
+                ? null : privileges.optJSONObject(0);
+        if (privilege == null) privilege = song.optJSONObject("privilege");
+        return new JSONObject[]{song, privilege};
+    }
+
+    private JSONObject detail(String id) throws PluginError, JSONException {
+        return detailWithPrivilege(id)[0];
+    }
+
+    /** 账号登录 / 会员状态（音质权限兜底推断用，60 秒缓存，避免每条曲目都查一次） */
+    private long accountCheckedAt = 0L;
+    private boolean accountLoggedIn = false;
+    private boolean accountVip = false;
+
+    private void ensureAccountState() {
+        long now = System.currentTimeMillis();
+        if (now - accountCheckedAt < 60000L) return;
+        accountCheckedAt = now;
+        try {
+            JSONObject data = get("/api/nuser/account/get", null);
+            JSONObject profile = data.optJSONObject("profile");
+            accountLoggedIn = profile != null && profile.optLong("userId", 0) > 0;
+            accountVip = profile != null && profile.optInt("vipType", 0) != 0;
+        } catch (Exception ignored) {
+            // 拿不到登录态就按未登录处理
+        }
+    }
+
+    /** 音轨字段的码率：新版详情是对象（br / bitrate），旧接口与搜索结果是裸数字；两套字段都认 */
+    private static int trackBitrate(JSONObject song, String plainKey, String musicKey) {
+        int br = 0;
+        Object plain = song != null ? song.opt(plainKey) : null;
+        if (plain instanceof JSONObject) {
+            JSONObject track = (JSONObject) plain;
+            br = (int) track.optLong("br", track.optLong("bitrate", 0));
+        } else if (plain instanceof Number) {
+            br = ((Number) plain).intValue();
+        } else if (plain instanceof String) {
+            try { br = Integer.parseInt(((String) plain).trim()); } catch (Exception ignored) { br = 0; }
+        }
+        if (br <= 0) {
+            Object music = song != null ? song.opt(musicKey) : null;
+            if (music instanceof JSONObject) {
+                JSONObject track = (JSONObject) music;
+                br = (int) track.optLong("br", track.optLong("bitrate", 0));
+            }
+        }
+        return br;
+    }
+
+    /** 该曲目在网易云侧存在的音质（不含账号权限过滤），高 → 低 */
+    private static java.util.List<String> hardwareQualities(JSONObject song) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (trackBitrate(song, "hr", "hrMusic") > 0) out.add("hires");
+        if (trackBitrate(song, "sq", "sqMusic") > 0) out.add("lossless");
+        if (trackBitrate(song, "h", "hMusic") > 0) out.add("exhigh");
+        if (trackBitrate(song, "m", "mMusic") > 0) out.add("higher");
+        out.add("standard");
+        return out;
+    }
+
+    private static final Map<String, Integer> PL_LEVEL_RANK = new HashMap<>();
+    static {
+        PL_LEVEL_RANK.put("none", 0);
+        PL_LEVEL_RANK.put("standard", 1); PL_LEVEL_RANK.put("low", 1);
+        PL_LEVEL_RANK.put("higher", 2); PL_LEVEL_RANK.put("medium", 2);
+        PL_LEVEL_RANK.put("exhigh", 3); PL_LEVEL_RANK.put("high", 3);
+        PL_LEVEL_RANK.put("lossless", 4); PL_LEVEL_RANK.put("sky", 4);
+        PL_LEVEL_RANK.put("dolby", 4); PL_LEVEL_RANK.put("jyeffect", 4);
+        PL_LEVEL_RANK.put("hires", 5); PL_LEVEL_RANK.put("jymaster", 5); PL_LEVEL_RANK.put("master", 5);
+    }
+
+    /** 当前账号对该曲目可播到的档位（0 = 无播放权限）；与 Python 插件 play_rank 保持一致 */
+    private int playRank(JSONObject song, JSONObject privilege) {
+        if (privilege == null && song != null) privilege = song.optJSONObject("privilege");
+        if (privilege != null) {
+            String level = privilege.optString("plLevel", "").trim().toLowerCase();
+            if (!level.isEmpty()) {
+                Integer rank = PL_LEVEL_RANK.get(level);
+                if (rank != null) return rank;
+                // 未知档位按「极高」保守处理：宁可显示低一档，也别谎报高音质
+                return 3;
+            }
+            long pl = privilege.optLong("pl", 0);
+            if (pl > 0) {
+                if (pl >= 999000) return 5;
+                if (pl >= 320000) return 3;
+                if (pl >= 192000) return 2;
+                return 1;
+            }
+        }
+        // privilege 缺失：按付费类型 + 登录 / 会员态推断
+        int fee = song == null ? 0 : song.optInt("fee", 0);
+        if (fee == 0) return 5;
+        if (fee == 8) return 3;
+        if (fee == 1 || fee == 4 || fee == 16) {
+            ensureAccountState();
+            return accountVip ? 5 : 0;
+        }
+        return 3;
+    }
+
+    private static final Map<String, Integer> QUALITY_RANK = new HashMap<>();
+    static {
+        QUALITY_RANK.put("standard", 1);
+        QUALITY_RANK.put("higher", 2);
+        QUALITY_RANK.put("exhigh", 3);
+        QUALITY_RANK.put("lossless", 4);
+        QUALITY_RANK.put("hires", 5);
+    }
+
+    /** 当前账号真实可播的音质档位（高 → 低） */
+    private java.util.List<String> playableQualities(JSONObject song, JSONObject privilege) {
+        int limit = playRank(song, privilege);
+        java.util.List<String> out = new java.util.ArrayList<>();
+        for (String id : hardwareQualities(song)) {
+            Integer rank = QUALITY_RANK.get(id);
+            if (rank != null && rank <= limit) out.add(id);
+        }
+        return out;
+    }
+
+    /** 不可播原因（与 Python 插件 availability 对齐） */
+    private String unavailableReason(JSONObject song, JSONObject privilege, boolean hasQualities) {
+        if (song != null) {
+            if (song.has("st") && !song.isNull("st") && song.optInt("st", 0) < 0) return "歌曲已下架";
+        }
+        if (hasQualities) return "";
+        int fee = song == null ? 0 : song.optInt("fee", 0);
+        if (fee == 4) return "需要购买数字专辑";
+        if (fee == 1 || fee == 16) {
+            ensureAccountState();
+            if (!accountLoggedIn) return "需要登录（黑胶 VIP 曲目）";
+            if (!accountVip) return "需要黑胶 VIP";
+            return "无播放权限（可能为地区/版权限制）";
+        }
+        return "无播放权限";
+    }
+
+    private JSONArray qualitiesJson(java.util.List<String> ids) throws JSONException {
+        JSONArray array = new JSONArray();
+        for (String id : ids) array.put(qualityJson(id));
+        return array;
+    }
+
+    /** 把曲目 + 权限写成条目里的 quality / qualities / available / reason 字段 */
+    private void putQualityFields(JSONObject target, JSONObject song, JSONObject privilege) throws JSONException {
+        java.util.List<String> ids = playableQualities(song, privilege);
+        boolean available = !ids.isEmpty();
+        target.put("quality", ids.isEmpty() ? new JSONObject() : qualityJson(ids.get(0)));
+        target.put("qualities", qualitiesJson(ids));
+        target.put("available", available);
+        target.put("reason", unavailableReason(song, privilege, available));
     }
 
     private JSONObject getSong(JSONObject params) throws PluginError, JSONException {
         String id = idOf(params);
-        JSONObject song = detail(id);
+        JSONObject[] info = detailWithPrivilege(id);
+        JSONObject song = info[0];
         String name = song.optString("name", "");
         String artist = artistOf(song);
         JSONObject album = albumOf(song);
@@ -281,9 +452,8 @@ final class NeteaseSource implements Source {
             out.put("duration_seconds", duration);
             out.put("album", albumName);
             out.put("item_id", id);
-            out.put("quality", qualityJson("standard"));
-            out.put("available", true);
-            out.put("reason", "");
+            // base.quality 决定宿主 /music/load 调 get_url 时请求哪一档：填真实可播的最高档
+            putQualityFields(out, song, info[1]);
         } catch (Exception ignored) {
             // 忽略
         }
@@ -378,7 +548,8 @@ final class NeteaseSource implements Source {
 
     /** 尝试顺序：请求档位 → 逐级降级 → 再向上兜底（权限信息可能过期，高一点的档反而有货） */
     private static java.util.List<String> levelOrder(String requested) {
-        int start = 0;
+        // 没指定（空 / auto）时从最高档试起：从标准档起步会让「自动音质」永远停在标准档
+        int start = QUALITY_LEVELS.length - 1;
         for (int i = 0; i < QUALITY_LEVELS.length; i++) {
             if (QUALITY_LEVELS[i].equals(requested)) { start = i; break; }
         }
@@ -436,16 +607,21 @@ final class NeteaseSource implements Source {
     }
 
     private JSONObject getQualities(JSONObject params) throws PluginError, JSONException {
+        String id = idOf(params);
+        JSONObject[] info = detailWithPrivilege(id);
+        java.util.List<String> ids = playableQualities(info[0], info[1]);
+        boolean available = !ids.isEmpty();
+        String reason = unavailableReason(info[0], info[1], available);
+        JSONArray all = qualitiesJson(ids);
         JSONObject out = new JSONObject();
-        JSONArray all = new JSONArray();
-        for (String level : QUALITY_LEVELS) all.put(qualityJson(level));
         try {
-            out.put("id", idOf(params));
+            out.put("id", id);
             out.put("platform", "netease");
             out.put("qualities", all);
             out.put("available_qualities", all);
-            out.put("available", true);
-            out.put("max_quality", "hires");
+            out.put("available", available);
+            out.put("reason", reason);
+            out.put("max_quality", available ? ids.get(0) : "");
         } catch (Exception ignored) {
             // 忽略
         }
@@ -1305,6 +1481,7 @@ final class NeteaseSource implements Source {
         long duration = song.optLong("dt", song.optLong("duration", 0));
         track.put("duration", Math.round(duration / 1000f));
         track.put("group_key", "");
+        putQualityFields(track, song, song.optJSONObject("privilege"));
         return track;
     }
 
@@ -1317,6 +1494,18 @@ final class NeteaseSource implements Source {
         JSONObject playlist = data.optJSONObject("playlist");
         if (playlist == null) throw new PluginError(1004, "歌单不存在: " + id);
 
+        // 歌单详情同时回一份 privileges（id → 权限），逐曲音质判断要用到
+        java.util.Map<String, JSONObject> privileges = new HashMap<>();
+        JSONArray rawPrivileges = data.optJSONArray("privileges");
+        if (rawPrivileges != null) {
+            for (int i = 0; i < rawPrivileges.length(); i++) {
+                JSONObject privilege = rawPrivileges.optJSONObject(i);
+                if (privilege == null) continue;
+                String key = privilege.optString("id", "");
+                if (!key.isEmpty()) privileges.put(key, privilege);
+            }
+        }
+
         // 接口只回首页的 tracks，trackIds 才是完整列表（上千 / 上万首都靠它）。
         // 以前只用 tracks，歌单超过 1000 首就被截断；这里按 trackIds 补齐缺失的曲目详情。
         java.util.LinkedHashMap<String, JSONObject> byId = new java.util.LinkedHashMap<>();
@@ -1324,7 +1513,13 @@ final class NeteaseSource implements Source {
         if (rawTracks != null) {
             for (int i = 0; i < rawTracks.length(); i++) {
                 JSONObject song = rawTracks.optJSONObject(i);
-                if (song != null) byId.put(song.optString("id", song.optString("id_str", "")), song);
+                if (song == null) continue;
+                String key = song.optString("id", song.optString("id_str", ""));
+                if (song.optJSONObject("privilege") == null) {
+                    JSONObject privilege = privileges.get(key);
+                    if (privilege != null) song.put("privilege", privilege);
+                }
+                byId.put(key, song);
             }
         }
         java.util.List<String> order = new java.util.ArrayList<>();
@@ -1345,28 +1540,40 @@ final class NeteaseSource implements Source {
         for (String key : order) {
             if (!byId.containsKey(key)) missing.add(key);
         }
-        // 批量取详情：每题 200 个 id，避免 URL 过长被拒
+        // 批量取详情：每次 200 个 id，走 v3（带 privileges，音质档位才准）
         for (int start = 0; start < missing.size(); start += 200) {
             int end = Math.min(start + 200, missing.size());
-            StringBuilder ids = new StringBuilder("[");
+            StringBuilder c = new StringBuilder("[");
             for (int i = start; i < end; i++) {
-                if (i > start) ids.append(',');
-                ids.append(missing.get(i));
+                if (i > start) c.append(',');
+                c.append("{\"id\":").append(missing.get(i)).append('}');
             }
-            ids.append(']');
-            Map<String, String> detailQuery = new HashMap<>();
-            detailQuery.put("ids", ids.toString());
+            c.append(']');
+            Map<String, String> form = new HashMap<>();
+            form.put("c", c.toString());
             try {
-                JSONObject payload = get("/api/song/detail", detailQuery);
+                JSONObject payload = Http.postJson(API + "/api/v3/song/detail", form, headers());
+                JSONArray privs = payload.optJSONArray("privileges");
+                if (privs != null) {
+                    for (int i = 0; i < privs.length(); i++) {
+                        JSONObject privilege = privs.optJSONObject(i);
+                        if (privilege == null) continue;
+                        String key = privilege.optString("id", "");
+                        if (!key.isEmpty()) privileges.put(key, privilege);
+                    }
+                }
                 JSONArray songs = payload.optJSONArray("songs");
                 if (songs != null) {
                     for (int i = 0; i < songs.length(); i++) {
                         JSONObject song = songs.optJSONObject(i);
                         if (song == null) continue;
-                        byId.put(song.optString("id", ""), song);
+                        String key = song.optString("id", "");
+                        JSONObject privilege = privileges.get(key);
+                        if (privilege != null) song.put("privilege", privilege);
+                        byId.put(key, song);
                     }
                 }
-            } catch (PluginError error) {
+            } catch (Exception error) {
                 // 单批失败不影响其它批：下架 / 无版权的曲目本来也拿不到
                 Http.log("网易云歌单批量取详情失败（" + (end - start) + " 条）：" + error.getMessage());
             }
@@ -1413,6 +1620,7 @@ final class NeteaseSource implements Source {
                 long duration = song.optLong("dt", song.optLong("duration", 0));
                 track.put("duration", Math.round(duration / 1000f));
                 track.put("group_key", "");
+                putQualityFields(track, song, song.optJSONObject("privilege"));
                 tracks.put(track);
             }
         }
@@ -1428,28 +1636,128 @@ final class NeteaseSource implements Source {
         return out;
     }
 
+    /** 批量取 v3 详情（带 privileges），返回 id → song（song 内已挂 privilege）；失败返回空表 */
+    private Map<String, JSONObject> batchV3Details(java.util.List<String> ids) {
+        Map<String, JSONObject> out = new HashMap<>();
+        if (ids == null || ids.isEmpty()) return out;
+        for (int start = 0; start < ids.size(); start += 200) {
+            int end = Math.min(start + 200, ids.size());
+            StringBuilder c = new StringBuilder("[");
+            for (int i = start; i < end; i++) {
+                if (i > start) c.append(',');
+                String numeric = ids.get(i) != null && ids.get(i).matches("\\d+") ? ids.get(i) : "0";
+                c.append("{\"id\":").append(numeric).append('}');
+            }
+            c.append(']');
+            Map<String, String> form = new HashMap<>();
+            form.put("c", c.toString());
+            try {
+                JSONObject payload = Http.postJson(API + "/api/v3/song/detail", form, headers());
+                Map<String, JSONObject> privileges = new HashMap<>();
+                JSONArray privs = payload.optJSONArray("privileges");
+                if (privs != null) {
+                    for (int i = 0; i < privs.length(); i++) {
+                        JSONObject privilege = privs.optJSONObject(i);
+                        if (privilege == null) continue;
+                        String key = privilege.optString("id", "");
+                        if (!key.isEmpty()) privileges.put(key, privilege);
+                    }
+                }
+                JSONArray songs = payload.optJSONArray("songs");
+                if (songs != null) {
+                    for (int i = 0; i < songs.length(); i++) {
+                        JSONObject song = songs.optJSONObject(i);
+                        if (song == null) continue;
+                        String key = song.optString("id", "");
+                        if (key.isEmpty()) continue;
+                        JSONObject privilege = privileges.get(key);
+                        if (privilege == null) privilege = song.optJSONObject("privilege");
+                        if (privilege != null) song.put("privilege", privilege);
+                        out.put(key, song);
+                    }
+                }
+            } catch (Exception error) {
+                // 批量详情失败不影响歌单主体，音质按旧字段 / 账号态兜底
+                Http.log("网易云歌手批量详情失败（" + (end - start) + " 条）：" + error.getMessage());
+            }
+        }
+        return out;
+    }
+
     private JSONObject getArtist(JSONObject params) throws PluginError, JSONException {
         String id = idOf(params);
+        int offset = Math.max(0, params.optInt("song_offset", 0));
+        int limit = params.optInt("song_limit", 50);
+        if (limit <= 0) limit = 50;
+        limit = Math.min(100, limit);
+        String order = "time".equalsIgnoreCase(params.optString("song_order", "hot")) ? "time" : "hot";
+
         JSONObject info = null;
-        JSONArray rawSongs = null;
+        JSONArray hotFallback = null;
         try {
-            // /api/v1/artist/{id}：明文公开接口，一次给齐头像 / 别名 / 简介 / 作品数量 + 热门歌曲。
-            // 旧实现只调 /api/artist/top/song，头像与简介只能写空，导致歌手页和收藏列表整片没有图。
+            // /api/v1/artist/{id}：明文公开接口，给齐头像 / 别名 / 简介 / 作品数量。
+            // 热门歌曲不再取这里的 hotSongs（只给 50 首），改用可翻页的 /api/v1/artist/songs。
             JSONObject payload = get("/api/v1/artist/" + BiliSource.encode(id), null);
             // 网易云对参数不合法只回 code=400 的 JSON（HTTP 仍是 200），不能只看有没有抛异常
             if (payload.optInt("code", 200) < 400) {
                 info = payload.optJSONObject("artist");
-                rawSongs = payload.optJSONArray("hotSongs");
+                hotFallback = payload.optJSONArray("hotSongs");
             } else {
                 Http.log("网易云歌手详情返回 " + payload.optInt("code", 0) + "：" + payload.optString("msg", ""));
             }
         } catch (PluginError e) {
-            Http.log("网易云歌手详情接口失败，退回热门歌曲接口：" + e.getMessage());
+            Http.log("网易云歌手详情接口失败，改试热门歌曲接口：" + e.getMessage());
         }
-        if (rawSongs == null || rawSongs.length() == 0) {
-            JSONObject top = get("/api/artist/top/song", single("id", id));
-            rawSongs = top.optInt("code", 200) < 400 ? top.optJSONArray("songs") : null;
+
+        JSONArray rawSongs = null;
+        int total = 0;
+        boolean more = false;
+        try {
+            Map<String, String> query = new HashMap<>();
+            query.put("id", id);
+            query.put("limit", String.valueOf(limit));
+            query.put("offset", String.valueOf(offset));
+            query.put("order", order);
+            JSONObject songsPayload = get("/api/v1/artist/songs", query);
+            if (songsPayload.optInt("code", 200) < 400) {
+                rawSongs = songsPayload.optJSONArray("songs");
+                total = songsPayload.optInt("total", 0);
+                more = songsPayload.optBoolean("more", false);
+            }
+        } catch (PluginError e) {
+            Http.log("网易云歌手歌曲分页接口失败，退回热门 50 首：" + e.getMessage());
         }
+        boolean usedFallback = rawSongs == null;
+        if (usedFallback) {
+            // 老接口兜底：hotSongs（≤50）或 /api/artist/top/song
+            JSONArray fallbackSongs = hotFallback;
+            if (fallbackSongs == null || fallbackSongs.length() == 0) {
+                try {
+                    JSONObject top = get("/api/artist/top/song", single("id", id));
+                    fallbackSongs = top.optInt("code", 200) < 400 ? top.optJSONArray("songs") : null;
+                } catch (PluginError e) {
+                    fallbackSongs = null;
+                }
+            }
+            if (fallbackSongs == null) fallbackSongs = new JSONArray();
+            JSONArray sliced = new JSONArray();
+            for (int i = offset; i < fallbackSongs.length() && sliced.length() < limit; i++) {
+                sliced.put(fallbackSongs.opt(i));
+            }
+            total = Math.max(fallbackSongs.length(), total);
+            rawSongs = sliced;
+        }
+
+        // 分页接口返回旧字段结构且可能缺权限：用一笔批量 v3 详情补齐 privilege / 时长 / 音质字段
+        java.util.List<String> ids = new java.util.ArrayList<>();
+        for (int i = 0; i < rawSongs.length(); i++) {
+            JSONObject song = rawSongs.optJSONObject(i);
+            if (song == null) continue;
+            String sid = song.optString("id", "");
+            if (!sid.isEmpty()) ids.add(sid);
+        }
+        Map<String, JSONObject> details = usedFallback ? new HashMap<String, JSONObject>() : batchV3Details(ids);
+
         String name = info == null ? "" : info.optString("name", "");
         String pic = info == null ? ""
                 : normalizeCover(info.optString("picUrl", info.optString("img1v1Url", "")));
@@ -1464,44 +1772,56 @@ final class NeteaseSource implements Source {
             }
         }
         JSONArray hot = new JSONArray();
-        if (rawSongs != null) {
-            for (int i = 0; i < rawSongs.length(); i++) {
-                JSONObject song = rawSongs.optJSONObject(i);
-                if (song == null) continue;
+        for (int i = 0; i < rawSongs.length(); i++) {
+            JSONObject rawSong = rawSongs.optJSONObject(i);
+            if (rawSong == null) continue;
+            String sid = rawSong.optString("id", "");
+            if (sid.isEmpty()) continue;
+            JSONObject detailSong = details.get(sid);
+            // 详情（v3）字段更全（ar/al/dt/特权/音质），优先使用；没有则沿用列表数据
+            JSONObject song = detailSong != null ? detailSong : rawSong;
+            String songName = song.optString("name", rawSong.optString("name", ""));
+            String author = artistOf(song);
+            if (author.isEmpty()) author = artistOf(rawSong);
+            JSONObject album = albumOf(song);
+            if (album == null) album = albumOf(rawSong);
+            long durationMs = song.optLong("dt", 0L);
+            if (durationMs <= 0) durationMs = song.optLong("duration", 0L);
+            if (durationMs <= 0) durationMs = rawSong.optLong("dt", rawSong.optLong("duration", 0L));
+            if (name.isEmpty()) {
                 JSONArray ar = song.optJSONArray("ar");
-                if (name.isEmpty() && ar != null && ar.length() > 0) {
+                if (ar == null) ar = song.optJSONArray("artists");
+                if (ar != null && ar.length() > 0) {
                     JSONObject first = ar.optJSONObject(0);
                     if (first != null) name = first.optString("name", "");
                 }
-                String sid = song.optString("id", "");
-                if (sid.isEmpty()) continue;
-                JSONObject item = new JSONObject();
-                item.put("platform", "netease");
-                item.put("item_id", sid);
-                item.put("id", sid);
-                item.put("sha", BiliSource.sha256Hex("netease:" + sid));
-                item.put("name", song.optString("name", ""));
-                item.put("author", artistOf(song));
-                JSONObject al = song.optJSONObject("al");
-                item.put("album", al == null ? "" : al.optString("name", ""));
-                long duration = song.optLong("dt", 0);
-                item.put("duration", Math.round(duration / 1000f));
-                item.put("duration_seconds", Math.round(duration / 1000f));
-                item.put("pic", al == null ? "" : al.optString("picUrl", ""));
-                item.put("artist_id", id);
-                item.put("available", true);
-                item.put("reason", "");
-                item.put("quality", qualityJson("standard"));
-                JSONArray qualities = new JSONArray();
-                qualities.put(qualityJson("standard"));
-                item.put("qualities", qualities);
-                hot.put(item);
             }
+            JSONObject privilege = detailSong != null ? detailSong.optJSONObject("privilege")
+                    : rawSong.optJSONObject("privilege");
+            JSONObject item = new JSONObject();
+            item.put("platform", "netease");
+            item.put("item_id", sid);
+            item.put("id", sid);
+            item.put("sha", BiliSource.sha256Hex("netease:" + sid));
+            item.put("name", songName);
+            item.put("author", author);
+            item.put("album", album == null ? "" : album.optString("name", ""));
+            long seconds = Math.round(durationMs / 1000f);
+            item.put("duration", seconds);
+            item.put("duration_seconds", seconds);
+            item.put("pic", normalizeCover(album == null ? "" : album.optString("picUrl", "")));
+            item.put("artist_id", id);
+            // 音质按详情（同时含 h/m/sq/hr 与旧 *Music 字段）判定
+            JSONObject qualitySource = detailSong != null ? detailSong : rawSong;
+            putQualityFields(item, qualitySource, privilege);
+            hot.put(item);
         }
-        // 两个接口都查不到东西：宁可报错，也别返回一个「未知歌手」的空壳页
+        // 接口都查不到东西：宁可报错，也别返回一个「未知歌手」的空壳页
         if (name.isEmpty() && hot.length() == 0) {
             throw new PluginError(1004, "网易云没有这位歌手的信息（ID：" + id + "）");
         }
+        if (total <= 0) total = offset + hot.length();
+        boolean hasMore = more || (offset + hot.length() < total);
         JSONObject out = new JSONObject();
         out.put("platform", "netease");
         out.put("source_id", id);
@@ -1512,9 +1832,14 @@ final class NeteaseSource implements Source {
         out.put("alias", alias);
         out.put("brief_desc", info == null ? "" : info.optString("briefDesc", ""));
         out.put("album_count", info == null ? 0 : info.optInt("albumSize", 0));
-        out.put("music_count", info == null ? hot.length() : info.optInt("musicSize", hot.length()));
+        out.put("music_count", info == null ? total : Math.max(info.optInt("musicSize", 0), total));
         out.put("mv_count", info == null ? 0 : info.optInt("mvSize", 0));
         out.put("hot_songs", hot);
+        out.put("hot_songs_total", total);
+        out.put("hot_songs_offset", offset);
+        out.put("hot_songs_limit", limit);
+        out.put("song_order", order);
+        out.put("has_more", hasMore);
         return out;
     }
 

@@ -1,6 +1,7 @@
 // Rad music API - 测试入口与断言实现（零依赖）
 #include "test_framework.hpp"
 
+#include <cstdio>
 #include <cstring>
 #include <iostream>
 
@@ -71,5 +72,6 @@ int run_all(int argc, char** argv) {
 }  // namespace radtest
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     return radtest::run_all(argc, argv);
 }

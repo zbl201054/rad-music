@@ -79,6 +79,9 @@ USER_AGENT = (
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG_FILE = os.path.join(HERE, "plugin.log")
 COOKIE_FILE = os.path.join(HERE, "cookie.txt")
+# 宿主托管账号模式（RAD_ACCOUNT_MODE=host）：凭据由宿主账户系统保存并经 params._host_account 下发，
+# 插件不读写本地 cookie.txt，登录成功后把凭据放进 credential 字段回传宿主。
+HOST_MANAGED = os.environ.get("RAD_ACCOUNT_MODE", "").strip().lower() == "host"
 CONFIG_FILE = os.path.join(HERE, "config.json")
 
 DEFAULT_PORT = 8849
@@ -447,6 +450,9 @@ class CookieStore:
         self.load()
 
     def load(self):
+        if HOST_MANAGED:
+            self.text, self.source = "", "宿主账户"
+            return
         env = str(os.environ.get("RAD_BILIBILI_COOKIE") or "").strip()
         if env:
             self.text, self.source = env, "环境变量"
@@ -467,6 +473,10 @@ class CookieStore:
 
     def save(self, text):
         text = str(text or "").strip()
+        if HOST_MANAGED:
+            self.text = text
+            self.source = "宿主账户"
+            return
         with open(COOKIE_FILE, "w", encoding="utf-8") as handle:
             handle.write(text + "\n")
         self.text = text
@@ -474,7 +484,9 @@ class CookieStore:
 
     def clear(self):
         self.text = ""
-        self.source = ""
+        self.source = "宿主账户" if HOST_MANAGED else ""
+        if HOST_MANAGED:
+            return
         try:
             if os.path.exists(COOKIE_FILE):
                 os.remove(COOKIE_FILE)
@@ -703,6 +715,21 @@ class BiliClient:
         self.cache.set("account", state, 60)
         return state
 
+    def apply_host_account(self, cookie):
+        """宿主下发的插件账户凭据：切到宿主托管模式并替换内存 Cookie"""
+        global HOST_MANAGED
+        HOST_MANAGED = True
+        text = str(cookie or "").strip()
+        if text != (self.cookies.text or ""):
+            self.cookies.text = text
+            self.cookies.source = "宿主账户"
+            self.cache.invalidate()
+            self._buvid = ""
+            try:
+                self.wbi.invalidate()
+            except Exception:
+                pass
+
     def login_with_cookie(self, text):
         text = str(text or "").strip()
         if not text:
@@ -848,7 +875,7 @@ class BiliClient:
             "cookie_names": names,
             "cookie_count": len(names),
             "cookie_masked": mask_cookie(text),
-            "cookie_source": self.cookies.source or "运行时内存",
+            "cookie_source": "宿主账户" if HOST_MANAGED else (self.cookies.source or "运行时内存"),
             "cookie_file": COOKIE_FILE,
             "logged_in": bool(state.get("logged_in")),
             "nickname": state.get("uname") or "",
@@ -1675,14 +1702,37 @@ def op_search_artist(params):
 
 
 def op_get_artist(params):
-    """UP 主主页：资料 + 投稿列表（映射到歌手页的 profile + hot_songs）"""
+    """UP 主主页：资料 + 投稿列表（映射到歌手页的 profile + hot_songs，支持翻页取全量）"""
     mid = str(params.get("id") or params.get("item_id") or "").strip()
     if not mid.isdigit():
         raise PluginError(1007, "缺少 UP 主 mid（用 platform:id 形式，id 为数字 mid）")
     info = CLIENT.acc_info(mid)
+    offset = max(0, as_int(params.get("song_offset"), 0))
+    limit = as_int(params.get("song_limit"), 50)
+    if limit <= 0:
+        limit = 50
+    limit = min(200, limit)
+    order = str(params.get("song_order") or "hot").strip().lower()
+    sort = "pubdate" if order == "time" else "click"
     hot = []
+    total = 0
+    failed = False
+    listing = None
     try:
-        listing = up_videos(mid, 30)
+        listing = up_videos(mid, limit, offset, sort)
+    except PluginError as error:
+        if sort == "click":
+            # 按播放量排序偶尔会被接口拒绝：退回按投稿时间
+            try:
+                listing = up_videos(mid, limit, offset, "pubdate")
+            except PluginError as again:
+                failed = True
+                log("UP %s 投稿列表获取失败（资料页仍展示）：%s" % (mid, again.message))
+        else:
+            failed = True
+            log("UP %s 投稿列表获取失败（资料页仍展示）：%s" % (mid, error.message))
+    if listing:
+        total = as_int(listing.get("total"), 0)
         for video in listing.get("tracks") or []:
             hot.append({
                 "platform": "bilibili",
@@ -1702,9 +1752,10 @@ def op_get_artist(params):
                 "quality": quality_json("a192"),
                 "qualities": [quality_json("a192"), quality_json("a132"), quality_json("a64")],
             })
-    except PluginError as error:
-        # 投稿列表被风控（未登录访问限制较严）时，资料页仍可展示，只是没有热歌
-        log("UP %s 投稿列表获取失败（资料页仍展示）：%s" % (mid, error.message))
+    if total <= 0 and not failed:
+        total = offset + len(hot)
+    if total <= 0 and info.get("videos"):
+        total = as_int(info.get("videos"), 0)
     return {
         "platform": "bilibili",
         "source_id": "bilibili:%s" % mid,
@@ -1721,6 +1772,11 @@ def op_get_artist(params):
         "fans": info["fans"],
         "videos": info["videos"],
         "hot_songs": hot,
+        "hot_songs_total": total,
+        "hot_songs_offset": offset,
+        "hot_songs_limit": limit,
+        "song_order": "time" if sort == "pubdate" else "hot",
+        "has_more": (offset + len(hot) < total) if total > 0 else (len(hot) >= limit),
     }
 
 
@@ -1812,11 +1868,14 @@ def fav_list(media_id, limit=0):
     }
 
 
-def up_videos(mid, limit=0):
-    cap = limit if limit and limit > 0 else MAX_PLAYLIST_TRACKS
+def up_videos(mid, limit=0, offset=0, order="pubdate"):
+    start = max(0, as_int(offset, 0))
+    limit = max(0, as_int(limit, 0))
+    cap = (start + limit) if limit > 0 else MAX_PLAYLIST_TRACKS
+    sort = order if order in ("pubdate", "click", "stow") else "pubdate"
 
     def fetch(page):
-        params = {"mid": as_int(mid), "ps": 50, "pn": page, "order": "pubdate"}
+        params = {"mid": as_int(mid), "ps": 50, "pn": page, "order": sort}
         try:
             return CLIENT.http("/x/space/wbi/arc/search", params, action="读取 UP 主投稿", sign=True)
         except PluginError as error:
@@ -1855,16 +1914,21 @@ def up_videos(mid, limit=0):
                 "duration": parse_duration(entry.get("length")),
                 "group_key": "",
             })
+            if len(tracks) >= cap:
+                break
         if total and len(tracks) >= total:
             break
         page += 1
-    if limit and limit > 0:
+    all_total = max(total, len(tracks))
+    if start:
+        tracks = tracks[start:]
+    if limit > 0:
         tracks = tracks[:limit]
     return {
         "platform": "bilibili",
         "id": "up:%s" % mid,
         "name": "UP 主 %s 的投稿" % mid,
-        "total": total or len(tracks),
+        "total": all_total,
         "tracks": tracks,
     }
 
@@ -2088,6 +2152,11 @@ def handle_request(payload):
     params = payload.get("params") or {}
     if not isinstance(params, dict):
         params = {}
+    host_account = params.get("_host_account")
+    if not isinstance(host_account, dict):
+        host_account = payload.get("_host_account")
+    if isinstance(host_account, dict) and CLIENT is not None:
+        CLIENT.apply_host_account(host_account.get("cookie") or "")
     item_id = str(params.get("id") or params.get("item_id") or payload.get("id") or "").strip()
     if item_id and not params.get("id"):
         params = dict(params, id=item_id)
@@ -2096,7 +2165,13 @@ def handle_request(payload):
         handler = HANDLERS.get(op)
         if handler is None:
             raise PluginError(1012, "不支持的操作: %s" % (action or "(空)"))
-        return ok(handler(params))
+        data = handler(params)
+        if HOST_MANAGED and isinstance(data, dict) and action in ("login_cookie", "login_qr_check", "login_phone"):
+            logged = data.get("status") == "success" or data.get("logged_in") is True
+            if logged and CLIENT is not None and CLIENT.cookies.has_sessdata():
+                data = dict(data)
+                data["credential"] = CLIENT.cookies.text
+        return ok(data)
     except PluginError as error:
         log("op=%s 失败（%s）: %s" % (action or "-", error.code, error.message))
         return fail(error.code, error.message)

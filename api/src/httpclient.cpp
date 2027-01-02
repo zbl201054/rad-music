@@ -198,7 +198,10 @@ bool http_transfer_once(const std::string& url, const std::vector<std::pair<std:
     if (status < 200 || status >= 300) {
         return fail("下载源返回 HTTP " + std::to_string(status));
     }
-    if (status == 200 && start > 0) start = 0;   // 服务器不支持续传，从头写入
+    if (status == 200 && start > 0) {
+        // 服务器忽略了 Range：不能把全量内容追加到已有文件后面，交由调用方整包重下
+        return fail("下载源不支持断点续传（返回了 HTTP 200 全量数据）");
+    }
 
     long long content_length = -1;
     {
@@ -319,6 +322,7 @@ bool http_transfer(const std::string& url, const std::vector<std::pair<std::stri
                    std::string* error, long long max_bytes, int* http_status = nullptr) {
     const long long start_offset = received != nullptr ? *received : 0;
 #ifdef _WIN32
+    bool retried = false;
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
         bool wrote_data = false;
         int status = 0;
@@ -337,9 +341,10 @@ bool http_transfer(const std::string& url, const std::vector<std::pair<std::stri
         const bool server_answered = status > 0;   // 拿到状态码说明链路通了，重试没有意义
         if (wrote_data || server_answered || attempt + 1 == kMaxAttempts) break;
         if (received != nullptr) *received = start_offset;   // 重置进度，下一次仍是同一段 Range
+        retried = true;
         std::this_thread::sleep_for(std::chrono::milliseconds(700 * (attempt + 1)));
     }
-    if (error != nullptr && !error->empty()) *error += "（网络不稳定，已自动重试）";
+    if (retried && error != nullptr && !error->empty()) *error += "（网络不稳定，已自动重试）";
     return false;
 #else
     (void)start_offset;
@@ -347,13 +352,14 @@ bool http_transfer(const std::string& url, const std::vector<std::pair<std::stri
 #endif
 }
 
-// 音频流同源代理的内部实现（见 http_proxy_stream）：用 WinHTTP 转发 GET（透传 Range 等头），
-// 取回上游状态码、挑选的响应头与响应体。仅本翻译单元使用。
+// 音频流同源代理的内部实现：用 WinHTTP 转发 GET（透传 Range 等头），
+// 上游头到齐后回调 on_headers，响应体按块回调 on_body（不再整段缓冲）。
+using ProxyHeaderList = std::vector<std::pair<std::string, std::string>>;
+
 bool proxy_stream_impl(const std::string& remote_url,
                        const std::vector<std::pair<std::string, std::string>>& req_headers,
-                       int* upstream_status,
-                       std::vector<std::pair<std::string, std::string>>* out_headers,
-                       std::string* out_body,
+                       const std::function<bool(int, const ProxyHeaderList&)>& on_headers,
+                       const std::function<bool(const char*, size_t)>& on_body,
                        std::string* error) {
     auto fail = [error](const std::string& message) {
         if (error != nullptr) *error = message;
@@ -432,10 +438,10 @@ bool proxy_stream_impl(const std::string& remote_url,
                              WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size, WINHTTP_NO_HEADER_INDEX)) {
         return fail("无法读取上游响应状态: " + win32_message(GetLastError()));
     }
-    if (upstream_status != nullptr) *upstream_status = static_cast<int>(status);
 
     // 挑选需透传给浏览器的响应头（音频播放 / seek 必需）
-    if (out_headers != nullptr) {
+    ProxyHeaderList picked;
+    {
         static const wchar_t* kPick[] = {L"Content-Type",  L"Content-Range",  L"Accept-Ranges",
                                          L"Content-Length", L"Cache-Control",  L"ETag",
                                          L"Last-Modified"};
@@ -448,31 +454,31 @@ bool proxy_stream_impl(const std::string& remote_url,
             }
             std::wstring value(buffer, size / sizeof(wchar_t));
             while (!value.empty() && value.back() == L'\0') value.pop_back();
-            out_headers->emplace_back(to_utf8(name), to_utf8(value));
+            picked.emplace_back(to_utf8(name), to_utf8(value));
         }
     }
+    if (on_headers && !on_headers(static_cast<int>(status), picked)) {
+        return fail("客户端提前断开");
+    }
 
-    // 读取响应体（浏览器按 Range 分段请求，单次体量可控，直接缓冲后回传）
-    if (out_body != nullptr) {
-        out_body->clear();
+    if (on_body) {
         std::vector<char> chunk(64 * 1024);
         for (;;) {
             DWORD available = 0;
             if (!WinHttpQueryDataAvailable(request.get(), &available)) break;
             if (available == 0) break;
-            const DWORD want = std::min<DWORD>(available, static_cast<DWORD>(chunk.size()));
+            const DWORD want = (std::min)(available, static_cast<DWORD>(chunk.size()));
             DWORD got = 0;
             if (!WinHttpReadData(request.get(), chunk.data(), want, &got)) break;
             if (got == 0) break;
-            out_body->append(chunk.data(), got);
+            if (!on_body(chunk.data(), static_cast<size_t>(got))) break;
         }
     }
     return true;
 #else
     (void)req_headers;
-    (void)upstream_status;
-    (void)out_headers;
-    (void)out_body;
+    (void)on_headers;
+    (void)on_body;
     return fail("非 Windows 平台暂不支持音频代理");
 #endif
 }
@@ -489,7 +495,27 @@ bool http_proxy_stream(const std::string& remote_url,
                        std::vector<std::pair<std::string, std::string>>* out_headers,
                        std::string* out_body,
                        std::string* error) {
-    return proxy_stream_impl(remote_url, req_headers, upstream_status, out_headers, out_body, error);
+    return proxy_stream_impl(
+        remote_url, req_headers,
+        [&](int status, const ProxyHeaderList& headers) {
+            if (upstream_status != nullptr) *upstream_status = status;
+            if (out_headers != nullptr) *out_headers = headers;
+            return true;
+        },
+        [&](const char* data, size_t len) {
+            if (out_body != nullptr) out_body->append(data, len);
+            return true;
+        },
+        error);
+}
+
+bool http_proxy_stream_streaming(
+    const std::string& remote_url,
+    const std::vector<std::pair<std::string, std::string>>& req_headers,
+    const std::function<bool(int, const std::vector<std::pair<std::string, std::string>>&)>& on_headers,
+    const std::function<bool(const char*, size_t)>& on_body,
+    std::string* error) {
+    return proxy_stream_impl(remote_url, req_headers, on_headers, on_body, error);
 }
 
 bool http_fetch_file(const std::string& url, const std::filesystem::path& out_path, long long* received,

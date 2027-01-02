@@ -16,6 +16,10 @@
     <string name="action_pause">Pause</string>
     <string name="action_next">Next</string>
 
+    <string name="widget_description">Home screen widget: now playing with cover art, previous / play-pause / next controls</string>
+    <string name="widget_idle_hint">Tap to open Rad Music and start playing</string>
+    <string name="widget_cover_desc">Album cover</string>
+
     <string name="choose_mode_title">Choose how to use Rad Music</string>
     <string name="choose_mode_message">Play on this phone: use music files stored on the phone. No computer needed, but NetEase / Bilibili online sources are unavailable.\n\nConnect to PC: connect to Rad Music running on a computer on the same Wi-Fi. Everything works exactly like the desktop app.\n\nYou can change this later from \"Switch server\" in the notification.</string>
     <string name="mode_local">Play on this phone</string>

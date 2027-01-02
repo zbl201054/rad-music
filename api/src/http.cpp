@@ -6,8 +6,14 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
+#include <future>
+#include <mutex>
 #include <thread>
+#include <type_traits>
+#include <unordered_map>
 
 #include "radmusic/log.hpp"
 #include <filesystem>
@@ -31,6 +37,7 @@ constexpr socket_t kInvalidSocket = INVALID_SOCKET;
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -311,12 +318,15 @@ const char* http_reason_phrase(int status) {
         case 204: return "No Content";
         case 206: return "Partial Content";
         case 400: return "Bad Request";
+        case 401: return "Unauthorized";
+        case 403: return "Forbidden";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
         case 408: return "Request Timeout";
         case 411: return "Length Required";
         case 413: return "Payload Too Large";
         case 415: return "Unsupported Media Type";
+        case 416: return "Range Not Satisfiable";
         case 500: return "Internal Server Error";
         case 501: return "Not Implemented";
         case 503: return "Service Unavailable";
@@ -359,7 +369,8 @@ std::string HttpResponse::to_string() const {
     // CORS：允许浏览器跨域调用（网页前端 + OPTIONS 预检）
     out += "Access-Control-Allow-Origin: *\r\n";
     out += "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n";
-    out += "Access-Control-Allow-Headers: Content-Type\r\n";
+    out += "Access-Control-Allow-Headers: Content-Type, Range, Authorization, X-Rad-Account-Token, X-Rad-Lan-Token, X-Rad-Device-Id, X-Rad-Device-Name\r\n";
+    out += "Access-Control-Expose-Headers: Content-Disposition, Content-Length, Content-Range, Accept-Ranges\r\n";
     if (!has_content_type) out += "Content-Type: application/json; charset=utf-8\r\n";
     if (!has_content_length) {
         out += "Content-Length: ";
@@ -392,6 +403,26 @@ HttpResponse HttpResponse::text(std::string body_value, int status_value) {
 
 HttpResponse to_http_response(const ApiResponse& response) {
     return HttpResponse::json(response.to_json(), 200);
+}
+
+// 局域网远程接口（/lan/）业务错误对应的 HTTP 状态码：便于第三方客户端 / 下载器按状态判断，
+// 响应体仍然是统一的 {code, message, data}。
+int lan_http_status(ErrorCode code) {
+    switch (code) {
+        case ErrorCode::Unauthorized: return 401;
+        case ErrorCode::PermissionDenied:
+        case ErrorCode::LanAccessDenied:
+        case ErrorCode::DeviceOffline:
+        case ErrorCode::LanAccountDisabled:
+        case ErrorCode::PluginDisabled: return 403;
+        case ErrorCode::FileNotFound:
+        case ErrorCode::PluginNotFound:
+        case ErrorCode::TaskNotFound: return 404;
+        case ErrorCode::DownloadFailed: return 409;
+        case ErrorCode::RateLimited: return 429;
+        case ErrorCode::RequestFailed: return 500;
+        default: return 400;
+    }
 }
 
 namespace {
@@ -858,6 +889,12 @@ void make_socket_uninheritable(socket_t s) {
 #endif
 }
 
+struct PendingConnection {
+    socket_t socket = kInvalidSocket;
+    std::string ip;
+    bool lan_only = false;
+};
+
 struct HttpServer::Impl {
     std::string host;
     uint16_t port = 0;
@@ -865,13 +902,90 @@ struct HttpServer::Impl {
     ApiDispatcher* dispatcher = nullptr;
     socket_t listen_socket = kInvalidSocket;
     std::atomic<bool> stopped{false};
-    size_t served = 0;
-    uint16_t last_status = 0;
+    std::atomic<size_t> served{0};
+    std::atomic<uint16_t> last_status{0};
     int io_timeout_ms = 5000;
     std::string static_root;    // 非空时提供网页 UI（仅白名单静态文件）
     std::function<void()> idle_hook;                       // 后台任务驱动（如下载队列）
     int idle_interval_ms = 300;
     std::chrono::steady_clock::time_point idle_last{};
+
+    // ---- 多线程模型（serve_forever 使用；poll_once 仍走同步路径，便于测试逐次驱动）
+    //
+    //   main 线程：只负责 accept（select + accept），每来一个连接就丢给连接线程池；
+    //   worker 线程池：每个连接一个线程，读请求 / 流式发响应（音频、封面、静态资源）都在这里，
+    //                 互相之间不阻塞，也不会卡住 accept；
+    //   core 线程：唯一允许碰 ApiDispatcher / 各状态模块（索引、下载、迁移、pluginapi drain）的
+    //              线程 —— 保持「单线程无锁」的既有约定，worker 把需要访问状态的调用排队到
+    //              core 上执行并等待结果（core 上不跑任何 socket 阻塞 I/O）。
+    //
+    // 这样播放（/music/audio 的文件流）由各自的 worker 线程长期持有，加载 / 搜索等插件网络
+    // 调用在 core 上排队，互不干扰；空闲钩子（下载队列 / 插件回调 drain）也由 core 按节拍驱动，
+    // 不再受长连接阻塞。
+    std::mutex core_mutex;
+    std::condition_variable core_cv;
+    std::deque<std::function<void()>> core_queue;
+    std::thread core_thread;
+    std::thread::id core_tid;
+    std::atomic<bool> core_started{false};
+    bool core_stop = false;
+
+    std::mutex pool_mutex;
+    std::condition_variable pool_cv;
+    std::deque<PendingConnection> pool_queue;
+    std::vector<std::thread> pool_threads;
+    bool pool_stop = false;
+
+    // 局域网独立监听（第二监听 socket）：只接 /lan/ 请求；重绑时旧 socket 延迟到主循环里关闭，
+    // 避免 select 正在使用已被关闭的 fd。所有访问都在 lan_mutex 保护下。
+    std::mutex lan_mutex;
+    socket_t lan_listen_socket = kInvalidSocket;
+    uint16_t lan_bound_port = 0;
+    std::vector<socket_t> retired_lan_sockets;
+
+    // 已解析过的本地音频路径（sha → 绝对路径）。命中时不经过 core 线程，seek / 并发预取
+    // 不会排在耗时的 /music/load 后面；未命中再回落到 dispatcher->audio_path_for。
+    std::mutex audio_cache_mutex;
+    std::unordered_map<std::string, std::string> audio_path_cache;
+
+    template <typename F>
+    auto core(F&& fn) -> decltype(fn()) {
+        if (!core_started.load(std::memory_order_acquire) || std::this_thread::get_id() == core_tid) {
+            return fn();
+        }
+        using R = decltype(fn());
+        std::promise<R> promise;
+        std::future<R> future = promise.get_future();
+        {
+            std::lock_guard<std::mutex> lock(core_mutex);
+            if (!core_started.load(std::memory_order_relaxed)) return fn();
+            core_queue.emplace_back([&promise, fn = std::forward<F>(fn)]() mutable {
+                try {
+                    if constexpr (std::is_void_v<R>) {
+                        fn();
+                        promise.set_value();
+                    } else {
+                        promise.set_value(fn());
+                    }
+                } catch (...) {
+                    promise.set_exception(std::current_exception());
+                }
+            });
+        }
+        core_cv.notify_one();
+        return future.get();
+    }
+
+    void handle_client(socket_t client, bool threaded, bool lan_only = false,
+                       const std::string& client_ip = std::string());
+    Result<std::string> resolve_audio_path(const std::string& sha, bool threaded);
+    void remember_audio_path(const std::string& sha, const std::string& path);
+
+    void start_pools();
+    void stop_pools();
+    void enqueue_client(socket_t client, bool lan_only = false, const std::string& ip = std::string());
+    void worker_loop();
+    void core_loop();
 };
 
 // 带超时的 recv：>0 收到字节；0 对端关闭；-1 超时；-2 错误
@@ -885,10 +999,40 @@ int recv_with_timeout(socket_t socket, char* buffer, size_t size, int timeout_ms
     const int ready = ::select(static_cast<int>(socket) + 1, &read_set, nullptr, nullptr, &tv);
     if (ready == 0) return -1;
     if (ready < 0) return -2;
-    const int n = ::recv(socket, buffer, static_cast<int>(size), 0);
+    int n = ::recv(socket, buffer, static_cast<int>(size), 0);
     if (n == 0) return 0;
     if (n < 0) return -2;
     return n;
+}
+
+#ifdef MSG_NOSIGNAL
+constexpr int kSendFlags = MSG_NOSIGNAL;   // 对端提前断开（切歌 / 拖动进度）时别触发 SIGPIPE
+#else
+constexpr int kSendFlags = 0;
+#endif
+
+// 把一段字节完整写进 socket；对端关闭 / 出错返回 false
+bool send_bytes(socket_t socket, const char* data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        const size_t remain = len - off;
+        const int chunk = static_cast<int>(std::min<size_t>(remain, 1u << 20));
+        const int n = ::send(socket, data + off, chunk, kSendFlags);
+#ifdef _WIN32
+        if (n <= 0) return false;
+#else
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+#endif
+        off += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+void configure_client_socket(socket_t client) {
+    // 本地回环小包（JSON / 封面 / Range 探测）关掉 Nagle，避免 40ms 级延迟累积
+    int one = 1;
+    setsockopt(client, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
 }
 
 HttpServer::HttpServer(std::string host, uint16_t port, ApiDispatcher& dispatcher) : impl_(new Impl()) {
@@ -900,9 +1044,21 @@ HttpServer::HttpServer(std::string host, uint16_t port, ApiDispatcher& dispatche
 
 HttpServer::~HttpServer() {
     stop();
-    if (impl_ && impl_->listen_socket != kInvalidSocket) {
-        close_socket(impl_->listen_socket);
-        impl_->listen_socket = kInvalidSocket;
+    if (impl_) {
+        {
+            std::lock_guard<std::mutex> lock(impl_->lan_mutex);
+            if (impl_->lan_listen_socket != kInvalidSocket) {
+                close_socket(impl_->lan_listen_socket);
+                impl_->lan_listen_socket = kInvalidSocket;
+            }
+            for (socket_t old : impl_->retired_lan_sockets) close_socket(old);
+            impl_->retired_lan_sockets.clear();
+            impl_->lan_bound_port = 0;
+        }
+        if (impl_->listen_socket != kInvalidSocket) {
+            close_socket(impl_->listen_socket);
+            impl_->listen_socket = kInvalidSocket;
+        }
     }
 }
 
@@ -1013,9 +1169,9 @@ std::string HttpServer::bound_address() const {
     return impl_->host + ":" + std::to_string(impl_->bound_port);
 }
 
-size_t HttpServer::served_requests() const { return impl_ ? impl_->served : 0; }
+size_t HttpServer::served_requests() const { return impl_ ? impl_->served.load() : 0; }
 
-uint16_t HttpServer::last_status() const { return impl_ ? impl_->last_status : 0; }
+uint16_t HttpServer::last_status() const { return impl_ ? impl_->last_status.load() : 0; }
 
 void HttpServer::set_io_timeout_ms(int timeout_ms) {
     if (impl_) impl_->io_timeout_ms = timeout_ms <= 0 ? 5000 : timeout_ms;
@@ -1029,23 +1185,8 @@ void HttpServer::set_static_root(std::string dir) {
 
 std::string HttpServer::static_root() const { return impl_ ? impl_->static_root : std::string(); }
 
-bool HttpServer::poll_once(int timeout_ms) {
-    if (!impl_ || impl_->listen_socket == kInvalidSocket) return false;
-
-    fd_set read_set;
-    FD_ZERO(&read_set);
-    FD_SET(impl_->listen_socket, &read_set);
-    timeval tv;
-    tv.tv_sec = timeout_ms / 1000;
-    tv.tv_usec = (timeout_ms % 1000) * 1000;
-
-    const int ready = ::select(static_cast<int>(impl_->listen_socket) + 1, &read_set, nullptr, nullptr, &tv);
-    if (ready <= 0) return false;
-
-    const socket_t client = ::accept(impl_->listen_socket, nullptr, nullptr);
-    if (client == kInvalidSocket) return false;
-    make_socket_uninheritable(client);   // 与监听 socket 同理，别让插件子进程继承连接句柄
-
+void HttpServer::Impl::handle_client(socket_t client, bool threaded, bool lan_only,
+                                     const std::string& client_ip) {
     // HEAD 请求：只回响应头，不回 body（<video>/<img> 探测资源、代理与下载工具会发 HEAD）。
     // 路由上和 GET 一致，所以解析完直接把方法改写成 GET，发送时再掐掉 body。
     bool header_only = false;
@@ -1056,19 +1197,14 @@ bool HttpServer::poll_once(int timeout_ms) {
             const size_t sep = raw.find("\r\n\r\n");
             if (sep != std::string::npos) raw.resize(sep + 4);
         }
-        size_t sent = 0;
-        while (sent < raw.size()) {
-            const int n = ::send(client, raw.data() + sent, static_cast<int>(raw.size() - sent), 0);
-            if (n <= 0) break;
-            sent += static_cast<size_t>(n);
-        }
+        const bool header_sent = send_bytes(client, raw.data(), raw.size());
         // 大文件：头部发完再按块读发，绝不把整个音频 / 视频读进内存。
         // 客户端提前断开（拖动进度条、切歌）时 read/send 会失败，直接停就行。
-        if (!header_only && response.has_body_file() && sent == raw.size()) {
+        if (!header_only && header_sent && response.has_body_file()) {
             std::ifstream file(response.body_file, std::ios::binary);
             if (file) {
                 file.seekg(static_cast<std::streamoff>(response.body_offset), std::ios::beg);
-                std::vector<char> chunk(64 * 1024);
+                std::vector<char> chunk(128 * 1024);
                 std::uint64_t remain = response.body_length;
                 while (remain > 0) {
                     const size_t want = static_cast<size_t>(
@@ -1076,23 +1212,17 @@ bool HttpServer::poll_once(int timeout_ms) {
                     file.read(chunk.data(), static_cast<std::streamsize>(want));
                     const std::streamsize got = file.gcount();
                     if (got <= 0) break;
-                    size_t off = 0;
-                    while (off < static_cast<size_t>(got)) {
-                        const int n = ::send(client, chunk.data() + off,
-                                             static_cast<int>(static_cast<size_t>(got) - off), 0);
-                        if (n <= 0) return;
-                        off += static_cast<size_t>(n);
-                    }
+                    if (!send_bytes(client, chunk.data(), static_cast<size_t>(got))) return;
                     remain -= static_cast<std::uint64_t>(got);
                 }
             }
         }
-        impl_->last_status = static_cast<uint16_t>(response.status);
+        last_status = static_cast<uint16_t>(response.status);
     };
 
     auto read_more = [&](std::string& buffer) -> int {
         char chunk[64 * 1024];  // 一次尽量多收：上传音频时减少 recv 次数
-        const int n = recv_with_timeout(client, chunk, sizeof(chunk), impl_->io_timeout_ms);
+        const int n = recv_with_timeout(client, chunk, sizeof(chunk), io_timeout_ms);
         if (n > 0) buffer.append(chunk, static_cast<size_t>(n));
         return n;
     };
@@ -1110,23 +1240,23 @@ bool HttpServer::poll_once(int timeout_ms) {
             if (buffer.size() > 64 * 1024) {
                 send_response(HttpResponse::text("请求头过大", 413));
                 close_socket(client);
-                ++impl_->served;
-                return true;
+                ++served;
+                return;
             }
         } else {
             if (header_end + 4 > 64 * 1024) {
                 send_response(HttpResponse::text("请求头过大", 413));
                 close_socket(client);
-                ++impl_->served;
-                return true;
+                ++served;
+                return;
             }
             if (expected_total == 0) {
                 const size_t body_length = declared_content_length(buffer, header_end);
                 if (body_length > kMaxRequestBodyBytes) {
                     send_response(HttpResponse::text("请求体过大", 413));
                     close_socket(client);
-                    ++impl_->served;
-                    return true;
+                    ++served;
+                    return;
                 }
                 expected_total = header_end + 4 + body_length;
             }
@@ -1158,8 +1288,8 @@ bool HttpServer::poll_once(int timeout_ms) {
                 preflight.reason = "No Content";
                 send_response(preflight);
                 close_socket(client);
-                ++impl_->served;
-                return true;
+                ++served;
+                return;
             }
             // HEAD：路由按 GET 走，body 在 send_response 里被掐掉（只回头）。
             // 之前没处理 HEAD，媒体地址会掉进 JSON 路由回一句「未知接口」，探测工具直接判成坏资源。
@@ -1167,20 +1297,33 @@ bool HttpServer::poll_once(int timeout_ms) {
                 header_only = true;
                 request.method = "GET";
             }
+            // 局域网独立端口：只开放 /lan/ 远程接口。本机 /music 管理接口、静态页面一律拒绝，
+            // 防止把主机控制权通过局域网端口暴露出去。
+            if (lan_only && request.path.rfind("/lan/", 0) != 0 && request.path != "/lan") {
+                HttpResponse denied = HttpResponse::json(
+                    ApiResponse::failure(ErrorCode::PermissionDenied,
+                                         "该端口为局域网专用端口，仅提供 /lan/v1 接口；本机管理接口不可从局域网访问")
+                        .to_json(),
+                    403);
+                send_response(denied);
+                close_socket(client);
+                ++served;
+                return;
+            }
             // 静态网页 UI（设置 static_root 后生效）：/ → index.html、/app.js、/styles.css…
             if (request.method == "GET") {
                 HttpResponse static_response;
-                if (try_static_response(impl_->static_root, request.path, &static_response)) {
+                if (try_static_response(static_root, request.path, &static_response)) {
                     send_response(static_response);
                     close_socket(client);
-                    ++impl_->served;
-                    return true;
+                    ++served;
+                    return;
                 }
             }
             // GET /music/audio/{sha}：发送本地音频文件（支持 Range，供 <audio> 播放/拖动进度）
             if (request.method == "GET" && request.path.rfind("/music/audio/", 0) == 0) {
                 const std::string sha = request.path.substr(std::strlen("/music/audio/"));
-                auto resolved = impl_->dispatcher->audio_path_for(sha);
+                auto resolved = resolve_audio_path(sha, threaded);
                 if (!resolved.ok()) {
                     send_response(HttpResponse::json(ApiResponse::failure(resolved.status().code,
                                                                           resolved.status().message)
@@ -1190,14 +1333,14 @@ bool HttpServer::poll_once(int timeout_ms) {
                     send_response(make_audio_response(resolved.value(), request.header("range")));
                 }
                 close_socket(client);
-                ++impl_->served;
-                return true;
+                ++served;
+                return;
             }
             // GET /music/wallpaper/{name}：动态壁纸（GIF / MP4），带 Range 供 <video> 循环与拖动
             if (request.method == "GET" && request.path.rfind("/music/wallpaper/", 0) == 0 &&
                 request.path.size() > std::strlen("/music/wallpaper/")) {
                 const std::string name = request.path.substr(std::strlen("/music/wallpaper/"));
-                auto resolved = impl_->dispatcher->wallpaper_path_for(name);
+                auto resolved = core([&]() { return dispatcher->wallpaper_path_for(name); });
                 if (!resolved.ok()) {
                     send_response(HttpResponse::json(ApiResponse::failure(resolved.status().code,
                                                                           resolved.status().message)
@@ -1207,13 +1350,13 @@ bool HttpServer::poll_once(int timeout_ms) {
                     send_response(make_wallpaper_response(resolved.value(), request.header("range")));
                 }
                 close_socket(client);
-                ++impl_->served;
-                return true;
+                ++served;
+                return;
             }
             // GET /music/share/download?name=<file>：导出产物（.rdm 等）以附件下载
             if (request.method == "GET" && request.path == "/music/share/download") {
                 const std::string name = request.query_value("name");
-                auto resolved = impl_->dispatcher->export_file_for(name);
+                auto resolved = core([&]() { return dispatcher->export_file_for(name); });
                 if (!resolved.ok()) {
                     send_response(HttpResponse::json(ApiResponse::failure(resolved.status().code,
                                                                           resolved.status().message)
@@ -1223,13 +1366,13 @@ bool HttpServer::poll_once(int timeout_ms) {
                     send_response(make_export_download_response(resolved.value()));
                 }
                 close_socket(client);
-                ++impl_->served;
-                return true;
+                ++served;
+                return;
             }
             // GET /music/skin/backup?name=<file>：把某份皮肤备份的字节发回去（前端还原时用）
             if (request.method == "GET" && request.path == "/music/skin/backup") {
                 const std::string name = request.query_value("name");
-                auto resolved = impl_->dispatcher->skin_backup_path_for(name);
+                auto resolved = core([&]() { return dispatcher->skin_backup_path_for(name); });
                 if (!resolved.ok()) {
                     send_response(HttpResponse::json(ApiResponse::failure(resolved.status().code,
                                                                           resolved.status().message)
@@ -1239,8 +1382,8 @@ bool HttpServer::poll_once(int timeout_ms) {
                     send_response(make_export_download_response(resolved.value()));
                 }
                 close_socket(client);
-                ++impl_->served;
-                return true;
+                ++served;
+                return;
             }
             // GET /music/stream?u=<encoded remote url>：跨域音频流同源代理。把跨域 CDN 地址经本机
             // 服务端中转成同源地址，使 Web Audio 能安全接管音频图（EQ 可用），并透传 Range 实现 seek。
@@ -1249,12 +1392,12 @@ bool HttpServer::poll_once(int timeout_ms) {
                     send_response(HttpResponse::json(
                         ApiResponse::failure(ErrorCode::InvalidMetadata, msg).to_json(), 400));
                     close_socket(client);
-                    ++impl_->served;
+                    ++served;
                     return true;
                 };
                 const std::string remote = request.query_value("u");
-                if (remote.empty()) return refused("缺少远程音频地址参数 u");
-                if (!is_remote_url(remote)) return refused("仅支持 http(s) 远程地址");
+                if (remote.empty()) { refused("缺少远程音频地址参数 u"); return; }
+                if (!is_remote_url(remote)) { refused("仅支持 http(s) 远程地址"); return; }
                 const std::string rhost = [&]() {
                     size_t s = remote.find("://");
                     if (s == std::string::npos) return std::string();
@@ -1289,28 +1432,64 @@ bool HttpServer::poll_once(int timeout_ms) {
                     }
                     return false;
                 };
-                if (blocked(rhost)) return refused("不允许代理到本地/内网地址");
-                int upstream = 0;
-                std::vector<std::pair<std::string, std::string>> hdrs;
-                std::string body;
-                std::string err;
+                if (blocked(rhost)) { refused("不允许代理到本地/内网地址"); return; }
+                // 流式转发 + 独立线程：上游每来一块就写回浏览器，不再把整首歌缓冲进内存后才回
+                // 第一个字节；同时把转发放到线程里，主循环立刻回去处理 /music/load、歌词、封面
+                // 等其它请求。旧实现同步跑在单线程主循环里，播放期间其余接口全部无响应，
+                // 歌单连播时表现就是「卡死」。
                 const std::vector<std::pair<std::string, std::string>> req_hdrs = {
                     {"Range", request.header("range")}};
-                if (http_proxy_stream(remote, req_hdrs, &upstream, &hdrs, &body, &err)) {
-                    HttpResponse resp;
-                    resp.status = upstream > 0 ? upstream : 200;
-                    resp.reason = http_reason_phrase(resp.status);
-                    for (auto& h : hdrs) resp.set_header(h.first, h.second);
-                    resp.set_header("Accept-Ranges", "bytes");
-                    resp.body = std::move(body);
-                    send_response(resp);
-                } else {
-                    send_response(HttpResponse::json(
-                        ApiResponse::failure(ErrorCode::RequestFailed, "音频代理失败: " + err).to_json(), 502));
-                }
-                close_socket(client);
-                ++impl_->served;
-                return true;
+                const bool head_only = header_only;
+                std::thread([client, remote, req_hdrs, head_only]() {
+                    auto write_all = [&](const char* data, size_t len) -> bool {
+                        return send_bytes(client, data, len);
+                    };
+                    bool headers_sent = false;
+                    auto on_headers = [&](int upstream_status,
+                                          const std::vector<std::pair<std::string, std::string>>& upstream_headers) -> bool {
+                        const int status_code = upstream_status > 0 ? upstream_status : 200;
+                        std::string raw = "HTTP/1.1 " + std::to_string(status_code) + " " +
+                                          http_reason_phrase(status_code) + "\r\n";
+                        bool has_type = false;
+                        bool has_length = false;
+                        for (const auto& h : upstream_headers) {
+                            const std::string lower = lower_ascii(h.first);
+                            if (lower == "connection" || lower == "transfer-encoding") continue;
+                            if (lower == "content-type") has_type = true;
+                            if (lower == "content-length") has_length = true;
+                            raw += h.first + ": " + h.second + "\r\n";
+                        }
+                        if (!has_type) raw += "Content-Type: application/octet-stream\r\n";
+                        // 上游没给长度（chunked 等）时以 Connection: close 定界；HEAD 只回头
+                        if (!has_length && head_only) raw += "Content-Length: 0\r\n";
+                        raw += "Accept-Ranges: bytes\r\n";
+                        raw += "Access-Control-Allow-Origin: *\r\n";
+                        raw += "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n";
+                        raw += "Access-Control-Allow-Headers: Content-Type\r\n";
+                        raw += "Connection: close\r\n\r\n";
+                        headers_sent = write_all(raw.data(), raw.size());
+                        return headers_sent;
+                    };
+                    auto on_body = [&](const char* data, size_t len) -> bool {
+                        if (head_only) return false;
+                        return write_all(data, len);
+                    };
+                    std::string err;
+                    const bool proxy_ok = http_proxy_stream_streaming(remote, req_hdrs, on_headers, on_body, &err);
+                    if (!proxy_ok && !headers_sent) {
+                        HttpResponse failure = HttpResponse::json(ApiResponse::failure(
+                            ErrorCode::RequestFailed, "音频代理失败: " + err).to_json(), 502);
+                        std::string raw = failure.to_string();
+                        if (head_only) {
+                            const size_t sep = raw.find("\r\n\r\n");
+                            if (sep != std::string::npos) raw.resize(sep + 4);
+                        }
+                        write_all(raw.data(), raw.size());
+                    }
+                    close_socket(client);
+                }).detach();
+                ++served;
+                return;
             }
 
             // GET /music/img?u=<encoded url>：远程封面同源代理。
@@ -1322,13 +1501,14 @@ bool HttpServer::poll_once(int timeout_ms) {
                     send_response(HttpResponse::json(
                         ApiResponse::failure(ErrorCode::InvalidMetadata, "图片地址非法").to_json(), 400));
                     close_socket(client);
-                    ++impl_->served;
-                    return true;
+                    ++served;
+                    return;
                 }
                 std::string bytes;
                 std::string mime;
                 std::string error;
-                if (impl_->dispatcher->fetch_remote_image(remote, &bytes, &mime, &error)) {
+                const bool image_ok = core([&]() { return dispatcher->fetch_remote_image(remote, &bytes, &mime, &error); });
+                if (image_ok) {
                     HttpResponse resp;
                     resp.status = 200;
                     resp.reason = http_reason_phrase(200);
@@ -1342,13 +1522,13 @@ bool HttpServer::poll_once(int timeout_ms) {
                         ApiResponse::failure(ErrorCode::RequestFailed, "图片代理失败: " + error).to_json(), 502));
                 }
                 close_socket(client);
-                ++impl_->served;
-                return true;
+                ++served;
+                return;
             }
             // GET /music/cover/{covers/<hash>.<ext>}：发送本地封面（曲库条目的海报）
             if (request.method == "GET" && request.path.rfind("/music/cover/", 0) == 0) {
                 const std::string name = request.path.substr(std::strlen("/music/cover/"));
-                auto resolved = impl_->dispatcher->cover_path_for(name);
+                auto resolved = core([&]() { return dispatcher->cover_path_for(name); });
                 if (!resolved.ok()) {
                     send_response(HttpResponse::json(ApiResponse::failure(resolved.status().code,
                                                                           resolved.status().message)
@@ -1358,8 +1538,8 @@ bool HttpServer::poll_once(int timeout_ms) {
                     send_response(make_cover_response(resolved.value()));
                 }
                 close_socket(client);
-                ++impl_->served;
-                return true;
+                ++served;
+                return;
             }
             // GET /music/plugins/{id}/panel：发送功能插件的面板 HTML（ui.panel），宿主以 text/html 提供
             if (request.method == "GET" && request.path.rfind("/music/plugins/", 0) == 0) {
@@ -1370,7 +1550,7 @@ bool HttpServer::poll_once(int timeout_ms) {
                     tail.compare(tail.size() - sidebar_icon_marker.size(), sidebar_icon_marker.size(), sidebar_icon_marker) == 0) {
                     const std::string icon_id = tail.substr(0, tail.size() - sidebar_icon_marker.size());
                     std::string mime;
-                    auto icon = impl_->dispatcher->plugin_sidebar_icon_content(icon_id, &mime);
+                    auto icon = core([&]() { return dispatcher->plugin_sidebar_icon_content(icon_id, &mime); });
                     if (icon.ok()) {
                         HttpResponse icon_resp;
                         icon_resp.status = 200;
@@ -1386,8 +1566,8 @@ bool HttpServer::poll_once(int timeout_ms) {
                             ApiResponse::failure(icon.status().code, icon.status().message).to_json(), 404));
                     }
                     close_socket(client);
-                    ++impl_->served;
-                    return true;
+                    ++served;
+                    return;
                 }
                 // GET /music/plugins/{id}/icon：插件图标（plugindefine.json 的 icon，二进制）
                 const std::string icon_marker = "/icon";
@@ -1395,7 +1575,7 @@ bool HttpServer::poll_once(int timeout_ms) {
                     tail.compare(tail.size() - icon_marker.size(), icon_marker.size(), icon_marker) == 0) {
                     const std::string icon_id = tail.substr(0, tail.size() - icon_marker.size());
                     std::string mime;
-                    auto icon = impl_->dispatcher->plugin_icon_content(icon_id, &mime);
+                    auto icon = core([&]() { return dispatcher->plugin_icon_content(icon_id, &mime); });
                     if (icon.ok()) {
                         HttpResponse icon_resp;
                         icon_resp.status = 200;
@@ -1410,14 +1590,14 @@ bool HttpServer::poll_once(int timeout_ms) {
                             ApiResponse::failure(icon.status().code, icon.status().message).to_json(), 404));
                     }
                     close_socket(client);
-                    ++impl_->served;
-                    return true;
+                    ++served;
+                    return;
                 }
                 const std::string marker = "/panel";
                 if (tail.size() > marker.size() &&
                     tail.compare(tail.size() - marker.size(), marker.size(), marker) == 0) {
                     const std::string id = tail.substr(0, tail.size() - marker.size());
-                    auto content = impl_->dispatcher->plugin_panel_content(id);
+                    auto content = core([&]() { return dispatcher->plugin_panel_content(id); });
                     if (content.ok()) {
                         HttpResponse panel_resp;
                         panel_resp.status = 200;
@@ -1431,8 +1611,8 @@ bool HttpServer::poll_once(int timeout_ms) {
                             ApiResponse::failure(content.status().code, content.status().message).to_json(), 404));
                     }
                     close_socket(client);
-                    ++impl_->served;
-                    return true;
+                    ++served;
+                    return;
                 }
             }
             // 2) body 已随第 1 步的 Content-Length 一起读满；此处只做路由级体积上限校验
@@ -1461,29 +1641,43 @@ bool HttpServer::poll_once(int timeout_ms) {
                 if (is_upload) {
                     const std::string filename = request.query_value("filename", "upload.bin");
                     const std::string password = request.query_value("password", "");
+                    // 原始字节上传绕过 JSON 路由：在这里补上账户登录态 / 曲库权限校验
+                    const std::string upload_token = request.header("x-rad-account-token").empty()
+                        ? request.query_value("token", "")
+                        : request.header("x-rad-account-token");
+                    const bool library_write = !(is_skin_backup || is_wallpaper_upload || is_plugin_import);
+                    ApiResponse uploaded_auth = core([&]() {
+                        return dispatcher->authorize_upload(upload_token, library_write);
+                    });
+                    if (!uploaded_auth.ok()) {
+                        send_response(to_http_response(uploaded_auth));
+                        close_socket(client);
+                        ++served;
+                        return;
+                    }
                     ApiResponse uploaded;
                     if (is_plugin_import) {
                         const std::string allow = request.query_value("allow_downgrade", "");
                         const bool allow_downgrade = allow == "1" || allow == "true" || allow == "yes";
-                        uploaded = impl_->dispatcher->plugin_import_upload(filename, request.body, password,
-                                                                          allow_downgrade);
+                        uploaded = core([&]() { return dispatcher->plugin_import_upload(filename, request.body, password,
+                                                                          allow_downgrade); });
                     } else if (is_skin_backup) {
-                        uploaded = impl_->dispatcher->skin_backup_upload(filename, request.body);
+                        uploaded = core([&]() { return dispatcher->skin_backup_upload(filename, request.body); });
                     } else if (is_wallpaper_upload) {
-                        uploaded = impl_->dispatcher->wallpaper_upload(filename, request.body);
+                        uploaded = core([&]() { return dispatcher->wallpaper_upload(filename, request.body); });
                     } else if (is_share_import) {
-                        uploaded = impl_->dispatcher->share_import(filename, request.body, password);
+                        uploaded = core([&]() { return dispatcher->share_import(filename, request.body, password); });
                     } else if (is_backup_import) {
                         const std::string dry = request.query_value("dry_run", "");
                         const bool dry_run = dry == "1" || dry == "true" || dry == "yes";
-                        uploaded = impl_->dispatcher->backup_import(filename, request.body, dry_run);
+                        uploaded = core([&]() { return dispatcher->backup_import(filename, request.body, dry_run); });
                     } else {
-                        uploaded = impl_->dispatcher->import_upload(filename, request.body);
+                        uploaded = core([&]() { return dispatcher->import_upload(filename, request.body); });
                     }
                     send_response(to_http_response(uploaded));
                     close_socket(client);
-                    ++impl_->served;
-                    return true;
+                    ++served;
+                    return;
                 }
 
                 // 3) 转成 ApiRequest 并派发（path_segments 由 ApiDispatcher::handle 内部补齐）
@@ -1491,6 +1685,19 @@ bool HttpServer::poll_once(int timeout_ms) {
                 api_request.method = request.method;
                 api_request.path = request.path;
                 api_request.query = request.query;
+                api_request.account_token = request.header("x-rad-account-token");
+                if (api_request.account_token.empty()) api_request.account_token = request.query_value("token", "");
+                api_request.client_ip = client_ip;
+                api_request.device_id = request.header("x-rad-device-id");
+                api_request.device_name = url_decode(request.header("x-rad-device-name"));
+                api_request.lan_token = request.header("x-rad-lan-token");
+                if (api_request.lan_token.empty()) {
+                    const std::string auth = request.header("authorization");
+                    if (auth.size() > 7 && lower_ascii(auth.substr(0, 7)) == "bearer ") {
+                        api_request.lan_token = auth.substr(7);
+                    }
+                }
+                if (api_request.lan_token.empty()) api_request.lan_token = request.query_value("token", "");
 
                 if (!request.body.empty()) {
                     json::ParseError parse_error;
@@ -1502,12 +1709,91 @@ bool HttpServer::poll_once(int timeout_ms) {
                                 .to_json(),
                             400));
                         close_socket(client);
-                        return true;
+                        return;
                     }
                     api_request.body = parsed;
                 }
 
-                const ApiResponse api_response = impl_->dispatcher->handle(api_request);
+                const ApiResponse api_response = core([&]() { return dispatcher->handle(api_request); });
+                // 局域网文件类响应（/lan/v1/library/{sha}/download|cover）：业务层只做鉴权 /
+                // 权限校验并解析出文件路径，真正的字节流在这里按 worker 线程发送（支持 Range，不占 core）。
+                const bool lan_download_route =
+                    request.method == "GET" && request.path.rfind("/lan/v1/library/", 0) == 0 &&
+                    request.path.size() > 9 &&
+                    request.path.compare(request.path.size() - 9, 9, "/download") == 0;
+                const bool lan_cover_route =
+                    request.method == "GET" && request.path.rfind("/lan/v1/library/", 0) == 0 &&
+                    request.path.size() > 6 &&
+                    request.path.compare(request.path.size() - 6, 6, "/cover") == 0;
+                if (lan_download_route || lan_cover_route) {
+                    if (api_response.ok()) {
+                        const std::string file_path = api_response.data.get_string("_file_path");
+                        const std::string filename = api_response.data.get_string("_filename");
+                        const std::string mime = api_response.data.get_string("_mime", "application/octet-stream");
+                        if (!file_path.empty()) {
+                            HttpResponse file_response =
+                                make_file_response(file_path, request.header("range"), mime, "文件不存在或已被移除");
+                            if (file_response.status == 404) {
+                                ApiResponse missing = ApiResponse::failure(
+                                    ErrorCode::DownloadFailed,
+                                    lan_download_route ? "下载失败：音频文件不存在或已被移动"
+                                                       : "封面文件不存在或已被移动");
+                                send_response(HttpResponse::json(missing.to_json(), 404));
+                            } else {
+                                if (lan_download_route) {
+                                    // RFC 5987：filename* 支持中文文件名，filename 给老客户端兜底 ASCII 名
+                                    std::string encoded;
+                                    static const char* kHex = "0123456789ABCDEF";
+                                    for (unsigned char c : filename) {
+                                        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                                            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+                                            encoded.push_back(static_cast<char>(c));
+                                        } else {
+                                            encoded.push_back('%');
+                                            encoded.push_back(kHex[c >> 4]);
+                                            encoded.push_back(kHex[c & 0x0f]);
+                                        }
+                                    }
+                                    const size_t dot = filename.find_last_of('.');
+                                    const std::string ext = (dot != std::string::npos) ? filename.substr(dot) : "";
+                                    file_response.set_header(
+                                        "Content-Disposition",
+                                        "attachment; filename=\"track" + ext + "\"; filename*=UTF-8''" + encoded);
+                                }
+                                file_response.set_header("Cache-Control", "no-store");
+                                send_response(file_response);
+                            }
+                        } else {
+                            send_response(HttpResponse::json(
+                                ApiResponse::failure(ErrorCode::DownloadFailed, "文件解析失败").to_json(), 500));
+                        }
+                    } else {
+                        int http_status = 200;
+                        if (api_response.code == ErrorCode::Unauthorized) http_status = 401;
+                        else if (api_response.code == ErrorCode::PermissionDenied ||
+                                 api_response.code == ErrorCode::LanAccessDenied) http_status = 403;
+                        else if (api_response.code == ErrorCode::FileNotFound) http_status = 404;
+                        else if (api_response.code == ErrorCode::DownloadFailed) http_status = 404;
+                        else if (api_response.code == ErrorCode::LanAccountDisabled ||
+                                 api_response.code == ErrorCode::DeviceOffline) http_status = 403;
+                        send_response(HttpResponse::json(api_response.to_json(), http_status));
+                    }
+                    close_socket(client);
+                    ++served;
+                    return;
+                }
+                if (request.path == "/music/load" && api_response.ok()) {
+                    // 预填音频路径缓存：随后 <audio> 的 /music/audio/{sha} 不必再经过 core 线程
+                    const json::Value* base = api_response.data.find("base");
+                    if (base != nullptr && base->is_object()) {
+                        const std::string loaded_sha = base->get_string("sha");
+                        const std::string play_path = api_response.data.get_string("play_path");
+                        if (!loaded_sha.empty() && !play_path.empty() &&
+                            play_path.rfind("http://", 0) != 0 && play_path.rfind("https://", 0) != 0) {
+                            remember_audio_path(loaded_sha, play_path);
+                        }
+                    }
+                }
                 const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                                          std::chrono::steady_clock::now() - request_started)
                                          .count();
@@ -1519,36 +1805,418 @@ bool HttpServer::poll_once(int timeout_ms) {
                                             std::to_string(static_cast<int>(api_response.code)) + " (" +
                                             std::to_string(elapsed) + " ms): " + api_response.message);
                 }
-                send_response(to_http_response(api_response));
+                if (!api_response.ok() && request.path.rfind("/lan/", 0) == 0) {
+                    send_response(HttpResponse::json(api_response.to_json(), lan_http_status(api_response.code)));
+                } else {
+                    send_response(to_http_response(api_response));
+                }
             }
         }
     }
 
     close_socket(client);
-    ++impl_->served;
+    ++served;
+    return;
+}
+
+bool HttpServer::poll_once(int timeout_ms) {
+    if (!impl_ || impl_->listen_socket == kInvalidSocket) return false;
+
+    fd_set read_set;
+    FD_ZERO(&read_set);
+    FD_SET(impl_->listen_socket, &read_set);
+    timeval tv;
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+
+    const int ready = ::select(static_cast<int>(impl_->listen_socket) + 1, &read_set, nullptr, nullptr, &tv);
+    if (ready <= 0) return false;
+
+    sockaddr_in peer;
+    std::memset(&peer, 0, sizeof(peer));
+#ifdef _WIN32
+    int peer_len = sizeof(peer);
+#else
+    socklen_t peer_len = sizeof(peer);
+#endif
+    const socket_t client = ::accept(impl_->listen_socket, reinterpret_cast<sockaddr*>(&peer), &peer_len);
+    if (client == kInvalidSocket) return false;
+    make_socket_uninheritable(client);   // 与监听 socket 同理，别让插件子进程继承连接句柄
+    configure_client_socket(client);
+    char peer_text[64] = {0};
+    std::string peer_ip;
+    if (inet_ntop(AF_INET, &peer.sin_addr, peer_text, sizeof(peer_text)) != nullptr) peer_ip = peer_text;
+    // 测试 / 嵌入方逐次驱动的同步路径：在当前线程直接处理完这个连接。
+    impl_->handle_client(client, false, false, peer_ip);
     return true;
 }
 
-void HttpServer::serve_forever(int poll_timeout_ms) {
-    while (running()) {
-        poll_once(poll_timeout_ms);
-        // 后台任务驱动：主线程空闲时推进下载队列，避免任务永远停在 queued
-        if (impl_->idle_hook) {
-            const auto now = std::chrono::steady_clock::now();
-            const auto elapsed =
-                std::chrono::duration_cast<std::chrono::milliseconds>(now - impl_->idle_last).count();
-            if (elapsed >= impl_->idle_interval_ms) {
-                impl_->idle_last = now;
-                impl_->idle_hook();
+// ---------------------------------------------------------------- 多线程服务
+
+Result<std::string> HttpServer::Impl::resolve_audio_path(const std::string& sha, bool threaded) {
+    (void)threaded;
+    {
+        std::lock_guard<std::mutex> lock(audio_cache_mutex);
+        auto it = audio_path_cache.find(sha);
+        if (it != audio_path_cache.end()) {
+            std::error_code ec;
+            if (std::filesystem::exists(it->second, ec) && !ec) {
+                return Result<std::string>::success(it->second);
+            }
+            audio_path_cache.erase(it);   // 文件已被删除 / 迁移：重新解析
+        }
+    }
+    auto resolved = core([&]() { return dispatcher->audio_path_for(sha); });
+    if (resolved.ok()) remember_audio_path(sha, resolved.value());
+    return resolved;
+}
+
+void HttpServer::Impl::remember_audio_path(const std::string& sha, const std::string& path) {
+    std::lock_guard<std::mutex> lock(audio_cache_mutex);
+    if (audio_path_cache.size() >= 2048) audio_path_cache.clear();   // 防无限增长（曲库极大时）
+    audio_path_cache[sha] = path;
+}
+
+void HttpServer::Impl::enqueue_client(socket_t client, bool lan_only, const std::string& ip) {
+    {
+        std::lock_guard<std::mutex> lock(pool_mutex);
+        if (pool_stop || !core_started.load(std::memory_order_relaxed)) {
+            close_socket(client);
+            return;
+        }
+        PendingConnection pending;
+        pending.socket = client;
+        pending.ip = ip;
+        pending.lan_only = lan_only;
+        pool_queue.push_back(std::move(pending));
+    }
+    pool_cv.notify_one();
+}
+
+void HttpServer::Impl::worker_loop() {
+    for (;;) {
+        PendingConnection pending;
+        {
+            std::unique_lock<std::mutex> lock(pool_mutex);
+            pool_cv.wait(lock, [this]() { return pool_stop || !pool_queue.empty(); });
+            if (pool_queue.empty()) {
+                if (pool_stop) return;
+                continue;
+            }
+            pending = std::move(pool_queue.front());
+            pool_queue.pop_front();
+        }
+        try {
+            handle_client(pending.socket, true, pending.lan_only, pending.ip);
+        } catch (...) {
+            close_socket(pending.socket);
+        }
+    }
+}
+
+void HttpServer::Impl::core_loop() {
+    auto last_idle = std::chrono::steady_clock::now();
+    for (;;) {
+        std::function<void()> job;
+        bool run_idle = false;
+        {
+            std::unique_lock<std::mutex> lock(core_mutex);
+            for (;;) {
+                if (!core_queue.empty()) {
+                    job = std::move(core_queue.front());
+                    core_queue.pop_front();
+                    break;
+                }
+                if (core_stop) return;
+                const auto interval = std::chrono::milliseconds(idle_interval_ms > 0 ? idle_interval_ms : 300);
+                const auto due = last_idle + interval;
+                if (idle_hook && std::chrono::steady_clock::now() >= due) {
+                    run_idle = true;
+                    break;
+                }
+                if (idle_hook) {
+                    core_cv.wait_until(lock, due);
+                } else {
+                    core_cv.wait(lock);
+                }
+            }
+        }
+        if (run_idle) {
+            try {
+                if (idle_hook) idle_hook();
+            } catch (...) {
+                // 空闲钩子里的异常不能带走 core 线程
+            }
+            last_idle = std::chrono::steady_clock::now();
+            continue;
+        }
+        if (job) {
+            job();
+            if (idle_hook) {
+                const auto now = std::chrono::steady_clock::now();
+                const auto interval = std::chrono::milliseconds(idle_interval_ms > 0 ? idle_interval_ms : 300);
+                if (now - last_idle >= interval) {
+                    try {
+                        idle_hook();
+                    } catch (...) {
+                    }
+                    last_idle = std::chrono::steady_clock::now();
+                }
             }
         }
     }
+}
+
+void HttpServer::Impl::start_pools() {
+    if (core_started.load(std::memory_order_acquire)) return;
+
+    {
+        std::lock_guard<std::mutex> lock(core_mutex);
+        core_stop = false;
+        core_queue.clear();
+    }
+    core_thread = std::thread([this]() { core_loop(); });
+    core_tid = core_thread.get_id();
+    core_started.store(true, std::memory_order_release);
+
+    {
+        std::lock_guard<std::mutex> lock(pool_mutex);
+        pool_stop = false;
+        pool_queue.clear();
+    }
+    // 多核利用：连接线程数跟 CPU 核心数走（2×核心，4~12 之间）。
+    // 每个正在流式发送的音频 / 视频长连接会占住一个线程，所以不能只按核心数给。
+    unsigned hw = std::thread::hardware_concurrency();
+    size_t count = hw == 0 ? 4 : static_cast<size_t>(hw) * 2;
+    if (count < 4) count = 4;
+    if (count > 12) count = 12;
+    pool_threads.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        pool_threads.emplace_back([this]() { worker_loop(); });
+    }
+}
+
+void HttpServer::Impl::stop_pools() {
+    {
+        std::lock_guard<std::mutex> lock(pool_mutex);
+        pool_stop = true;
+    }
+    pool_cv.notify_all();
+    for (auto& thread : pool_threads) {
+        if (thread.joinable()) thread.join();
+    }
+    pool_threads.clear();
+    // 还排在队列里没被处理的连接直接关掉（服务正在退出）
+    {
+        std::lock_guard<std::mutex> lock(pool_mutex);
+        for (const auto& pending : pool_queue) close_socket(pending.socket);
+        pool_queue.clear();
+    }
+    // worker 全部退出后再停 core（保证在途请求对 core 的等待都能拿到结果）
+    {
+        std::lock_guard<std::mutex> lock(core_mutex);
+        core_stop = true;
+    }
+    core_cv.notify_all();
+    if (core_thread.joinable()) core_thread.join();
+    core_started.store(false, std::memory_order_release);
+}
+
+void HttpServer::serve_forever(int poll_timeout_ms) {
+    if (!impl_) return;
+    impl_->start_pools();
+    const int wait_ms = poll_timeout_ms > 0 ? poll_timeout_ms : 200;
+    while (running()) {
+        socket_t main_socket = impl_->listen_socket;
+        socket_t lan_socket = kInvalidSocket;
+        {
+            // 回收上一次重绑遗留的旧监听 socket（此时 select 已返回，不会再引用它们）
+            std::lock_guard<std::mutex> lock(impl_->lan_mutex);
+            for (socket_t old : impl_->retired_lan_sockets) close_socket(old);
+            impl_->retired_lan_sockets.clear();
+            lan_socket = impl_->lan_listen_socket;
+        }
+        fd_set read_set;
+        FD_ZERO(&read_set);
+        FD_SET(main_socket, &read_set);
+        int max_fd = static_cast<int>(main_socket);
+        if (lan_socket != kInvalidSocket) {
+            FD_SET(lan_socket, &read_set);
+            if (static_cast<int>(lan_socket) > max_fd) max_fd = static_cast<int>(lan_socket);
+        }
+        timeval tv;
+        tv.tv_sec = wait_ms / 1000;
+        tv.tv_usec = (wait_ms % 1000) * 1000;
+        const int ready = ::select(max_fd + 1, &read_set, nullptr, nullptr, &tv);
+        if (ready <= 0) continue;
+        // 主端口（本机 / 网页 / 远程旧接口）。取对端 IP 传给请求上下文：
+        // 本地账户会话要凭它区分「本机访问（永不失效）」与远程访问。
+        if (FD_ISSET(main_socket, &read_set)) {
+            sockaddr_in peer;
+            std::memset(&peer, 0, sizeof(peer));
+#ifdef _WIN32
+            int peer_len = sizeof(peer);
+#else
+            socklen_t peer_len = sizeof(peer);
+#endif
+            const socket_t client = ::accept(main_socket, reinterpret_cast<sockaddr*>(&peer), &peer_len);
+            if (client != kInvalidSocket) {
+                make_socket_uninheritable(client);
+                configure_client_socket(client);
+                char peer_text[64] = {0};
+                std::string peer_ip;
+                if (inet_ntop(AF_INET, &peer.sin_addr, peer_text, sizeof(peer_text)) != nullptr) {
+                    peer_ip = peer_text;
+                }
+                impl_->enqueue_client(client, false, peer_ip);
+            }
+        }
+        // 局域网独立端口（仅 /lan/ 接口）
+        if (lan_socket != kInvalidSocket && FD_ISSET(lan_socket, &read_set)) {
+            sockaddr_in peer;
+            std::memset(&peer, 0, sizeof(peer));
+#ifdef _WIN32
+            int peer_len = sizeof(peer);
+#else
+            socklen_t peer_len = sizeof(peer);
+#endif
+            const socket_t client = ::accept(lan_socket, reinterpret_cast<sockaddr*>(&peer), &peer_len);
+            if (client != kInvalidSocket) {
+                make_socket_uninheritable(client);
+                configure_client_socket(client);
+                char peer_text[64] = {0};
+                std::string peer_ip;
+                if (inet_ntop(AF_INET, &peer.sin_addr, peer_text, sizeof(peer_text)) != nullptr) {
+                    peer_ip = peer_text;
+                }
+                impl_->enqueue_client(client, true, peer_ip);
+            }
+        }
+    }
+    impl_->stop_pools();
 }
 
 void HttpServer::set_idle_hook(std::function<void()> hook, int interval_ms) {
     impl_->idle_hook = std::move(hook);
     impl_->idle_interval_ms = interval_ms > 0 ? interval_ms : 300;
     impl_->idle_last = std::chrono::steady_clock::now();
+}
+
+// ---------------------------------------------------------------- 局域网独立监听
+
+namespace {
+
+// 创建并监听一个 TCP socket（仅 IPv4）。失败时返回 kInvalidSocket 并填 error。
+socket_t create_listen_socket(const std::string& host, uint16_t port, uint16_t* bound_port, std::string* error) {
+    if (!ensure_winsock()) {
+        if (error) *error = "Winsock 初始化失败";
+        return kInvalidSocket;
+    }
+    addrinfo hints;
+    std::memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    hints.ai_flags = AI_PASSIVE;
+    addrinfo* result = nullptr;
+    const std::string port_text = std::to_string(port);
+    const bool wildcard = host.empty() || host == "0.0.0.0";
+    const char* node = wildcard ? nullptr : host.c_str();
+    if (getaddrinfo(node, port_text.c_str(), &hints, &result) != 0 || result == nullptr) {
+        if (error) *error = "无法解析监听地址: " + host;
+        return kInvalidSocket;
+    }
+    socket_t s = kInvalidSocket;
+    std::string last_error;
+#ifdef _WIN32
+    const int kAddrInUse = WSAEADDRINUSE;
+#else
+    const int kAddrInUse = EADDRINUSE;
+#endif
+    for (addrinfo* ai = result; ai != nullptr; ai = ai->ai_next) {
+        s = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (s == kInvalidSocket) continue;
+        make_socket_uninheritable(s);
+        int yes = 1;
+#ifdef _WIN32
+        setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&yes), sizeof(yes));
+#else
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
+#endif
+        if (::bind(s, ai->ai_addr, static_cast<int>(ai->ai_addrlen)) == 0 && ::listen(s, 16) == 0) {
+            break;
+        }
+        const int code = last_socket_error();
+        if (code == kAddrInUse) last_error = "端口已被占用";
+        else last_error = "绑定失败（错误码 " + std::to_string(code) + "）";
+        close_socket(s);
+        s = kInvalidSocket;
+    }
+    freeaddrinfo(result);
+    if (s == kInvalidSocket) {
+        if (error) *error = last_error.empty() ? std::string("无法监听该地址") : last_error;
+        return kInvalidSocket;
+    }
+    sockaddr_in addr;
+    std::memset(&addr, 0, sizeof(addr));
+#ifdef _WIN32
+    int addr_len = sizeof(addr);
+#else
+    socklen_t addr_len = sizeof(addr);
+#endif
+    if (bound_port != nullptr) {
+        if (getsockname(s, reinterpret_cast<sockaddr*>(&addr), &addr_len) == 0) {
+            *bound_port = ntohs(addr.sin_port);
+        } else {
+            *bound_port = port;
+        }
+    }
+    return s;
+}
+
+}  // namespace
+
+Status HttpServer::bind_lan_listener(const std::string& host, uint16_t port) {
+    if (!impl_) return Status(ErrorCode::RequestFailed, "服务端未初始化");
+    const std::string bind_host = host.empty() ? "0.0.0.0" : host;
+    uint16_t bound = 0;
+    std::string error;
+    socket_t fresh = create_listen_socket(bind_host, port, &bound, &error);
+    if (fresh == kInvalidSocket) {
+        return Status(ErrorCode::RequestFailed,
+                      error + "（" + bind_host + ":" + std::to_string(port) + "）");
+    }
+    socket_t old = kInvalidSocket;
+    {
+        std::lock_guard<std::mutex> lock(impl_->lan_mutex);
+        old = impl_->lan_listen_socket;
+        impl_->lan_listen_socket = fresh;
+        impl_->lan_bound_port = bound;
+        if (old != kInvalidSocket) impl_->retired_lan_sockets.push_back(old);
+    }
+    return Status::success();
+}
+
+void HttpServer::close_lan_listener() {
+    if (!impl_) return;
+    std::lock_guard<std::mutex> lock(impl_->lan_mutex);
+    if (impl_->lan_listen_socket != kInvalidSocket) {
+        impl_->retired_lan_sockets.push_back(impl_->lan_listen_socket);
+        impl_->lan_listen_socket = kInvalidSocket;
+    }
+    impl_->lan_bound_port = 0;
+}
+
+bool HttpServer::lan_listening() const {
+    if (!impl_) return false;
+    std::lock_guard<std::mutex> lock(impl_->lan_mutex);
+    return impl_->lan_listen_socket != kInvalidSocket;
+}
+
+uint16_t HttpServer::lan_port() const {
+    if (!impl_) return 0;
+    std::lock_guard<std::mutex> lock(impl_->lan_mutex);
+    return impl_->lan_bound_port;
 }
 
 }  // namespace radmusic

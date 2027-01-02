@@ -1,11 +1,13 @@
 // Rad Music - 听歌统计页面（#stats）
-// 数据来自本机 localStorage 的实际播放记录（web/core/play-stats.js），不上传服务器。
+// 数据来自本机实际播放记录（web/core/play-stats.js）；
+// 手机连接电脑（局域网）后自动跨设备合并，两端看到同一份听歌报告（core/stats-sync.js）。
 import { esc, toast, coverUrl } from './api.js';
 import { icon } from './icons.js';
 import { navigate, playQueue, confirmDialog } from './app.js';
 import {
   summarizeListenStats, clearListenStats, statTrackToPlayItem,
 } from './core/play-stats.js';
+import { syncListenStats, readSyncInfo } from './core/stats-sync.js';
 
 function picUrl(pic) {
   if (!pic) return '';
@@ -40,6 +42,20 @@ function barTopLabel(seconds) {
   return mins >= 60 ? (mins / 60).toFixed(1) + 'h' : Math.round(mins) + 'm';
 }
 
+// 同步状态徽标文案（来自最近一次同步结果）
+function syncStatusText(info) {
+  if (!info || !info.at) return info && info.error ? '同步失败' : '尚未同步';
+  const time = new Date(info.at);
+  const now = new Date();
+  const hhmm = String(time.getHours()).padStart(2, '0') + ':' + String(time.getMinutes()).padStart(2, '0');
+  const when = time.toDateString() === now.toDateString()
+    ? hhmm
+    : (time.getMonth() + 1) + '月' + time.getDate() + '日 ' + hhmm;
+  const count = Math.max(1, Number(info.device_count) || 1);
+  const base = count > 1 ? count + ' 台设备' : '已同步';
+  return base + ' · ' + when + (info.error ? ' · 上次失败' : '');
+}
+
 export async function renderStats(root) {
   const draw = () => {
     const s = summarizeListenStats();
@@ -48,13 +64,16 @@ export async function renderStats(root) {
         '<div class="stats-head-copy">' +
           '<span class="stats-badge">' + icon('equalizer', 20) + '</span>' +
           '<div><h2>听歌报告</h2>' +
-          '<p>按本机实际播放时长统计 · 仅保存在这台设备上</p></div>' +
+          '<p>按实际播放时长统计 · 手机连接电脑后自动跨设备同步</p></div>' +
         '</div>' +
-        (s.hasData
-          ? '<div class="stats-actions">' +
-              '<button class="btn ghost" id="stats-clear" type="button" title="清空本机听歌统计">' + icon('trash', 16) + '清空统计</button>' +
-            '</div>'
-          : '') +
+        '<div class="stats-actions">' +
+          '<span class="stats-sync-state" id="stats-sync-state" title="听歌统计跨设备同步状态">' +
+            icon('link', 14) + esc(syncStatusText(readSyncInfo())) + '</span>' +
+          '<button class="btn ghost" id="stats-sync" type="button" title="立即与电脑互相同步听歌统计">' + icon('refresh', 16) + '同步</button>' +
+          (s.hasData
+            ? '<button class="btn ghost" id="stats-clear" type="button" title="清空本设备的听歌统计">' + icon('trash', 16) + '清空统计</button>'
+            : '') +
+        '</div>' +
       '</div>';
 
     if (!s.hasData) {
@@ -193,10 +212,26 @@ export async function renderStats(root) {
           '<div class="stats-col-main">' + chartPanel + tracksPanel + '</div>' +
           '<div class="stats-col-side">' + artistsPanel + sourcesPanel + '</div>' +
         '</div>' +
-        '<p class="stats-foot">' + icon('info', 14) + '统计按本机实际播放的秒数累积（暂停 / 切歌后未播放的时间不计）；清理浏览器或应用数据、清空统计后不可恢复。</p>' +
+        '<p class="stats-foot">' + icon('info', 14) + '统计按实际播放的秒数累积（暂停 / 切歌后未播放的时间不计）；手机连接电脑（局域网）后自动合并各设备的记录，「清空统计」只清本设备的贡献。</p>' +
       '</div>';
 
     // 绑定
+    const bindSync = () => {
+      const syncBtn = root.querySelector('#stats-sync');
+      if (syncBtn) syncBtn.addEventListener('click', async () => {
+        syncBtn.disabled = true;
+        const merged = await syncListenStats(true);
+        syncBtn.disabled = false;
+        if (merged) {
+          const count = Math.max(1, Number(merged.device_count) || 1);
+          toast(count > 1 ? '听歌统计已同步（' + count + ' 台设备）' : '听歌统计已同步', 'ok');
+        } else {
+          toast('同步失败，请检查与电脑的局域网连接', 'error');
+        }
+        if (root.isConnected) draw();
+      });
+    };
+    bindSync();
     root.querySelectorAll('[data-stat-track]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const index = Number(btn.dataset.statTrack);
@@ -219,7 +254,16 @@ export async function renderStats(root) {
       if (root.isConnected) draw();
     });
   };
+  // 同步引擎在后台拉到合并数据时重绘（启动 2.5s 的首次同步晚于首屏渲染）
+  if (statsSyncListener) window.removeEventListener('radmusic-stats-synced', statsSyncListener);
+  statsSyncListener = () => {
+    if (!root.isConnected || document.hidden) return;
+    draw();
+  };
+  window.addEventListener('radmusic-stats-synced', statsSyncListener);
   draw();
 }
+
+let statsSyncListener = null;
 
 export default { renderStats };

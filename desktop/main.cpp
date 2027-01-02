@@ -55,6 +55,7 @@ PROCESS_INFORMATION g_server{};
 bool g_server_owned = false;      // 服务端是否由本进程拉起（决定关窗时是否关闭它）
 int g_port = kDefaultPort;
 bool g_closing = false;
+bool g_splash_pending = false;    // 当前显示的是启动画面；其导航完成后切到真实界面
 std::wstring g_install_dir;       // 外壳所在目录（更新标记 updates\apply.pending 在它下面）
 
 // 定时器：盯着服务端是否活着 / 退出后给「重启」留的宽限 / 盯更新安装标记
@@ -928,7 +929,9 @@ struct ControllerHandler : public ICoreWebView2CreateCoreWebView2ControllerCompl
     HRESULT STDMETHODCALLTYPE Invoke(HRESULT result, ICoreWebView2Controller* controller) override;
 };
 
-// 导航完成回调：页面打不开时给个可读提示，而不是一片白
+// 导航完成回调：
+//   · 启动画面导航完成后切到真实界面（避免真实页面慢时用户盯着白屏/黑屏）；
+//   · 页面打不开时给个可读提示，而不是一片白。
 struct NavHandler : public ICoreWebView2NavigationCompletedEventHandler {
     ULONG ref = 1;
 
@@ -950,6 +953,16 @@ struct NavHandler : public ICoreWebView2NavigationCompletedEventHandler {
                                      ICoreWebView2NavigationCompletedEventArgs* args) override {
         BOOL success = TRUE;
         if (args != nullptr) args->get_IsSuccess(&success);
+        if (g_splash_pending) {
+            g_splash_pending = false;
+            if (sender != nullptr) {
+                // 启动画面已经展示过：无论成败都进真实界面（失败会走下面的错误页兜底）
+                const std::wstring url = L"http://127.0.0.1:" + std::to_wstring(g_port) + L"/";
+                log_line(L"启动画面完成，进入 " + url);
+                sender->Navigate(url.c_str());
+            }
+            return S_OK;
+        }
         if (success) return S_OK;
         COREWEBVIEW2_WEB_ERROR_STATUS status = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
         if (args != nullptr) args->get_WebErrorStatus(&status);
@@ -1558,6 +1571,20 @@ HRESULT ControllerHandler::Invoke(HRESULT result, ICoreWebView2Controller* contr
     EventRegistrationToken media_token{};
     g_webview->add_WebMessageReceived(new MediaMessageHandler(), &media_token);
 
+    // 默认背景色设为应用主题底色：WebView2 首帧渲染前的区域不再是刺眼的白屏
+    ICoreWebView2Controller2* controller2 = nullptr;
+    if (SUCCEEDED(g_controller->QueryInterface(IID_ICoreWebView2Controller2,
+                                               reinterpret_cast<void**>(&controller2))) &&
+        controller2 != nullptr) {
+        COREWEBVIEW2_COLOR background{};
+        background.A = 255;
+        background.R = 18;
+        background.G = 18;
+        background.B = 20;
+        controller2->put_DefaultBackgroundColor(background);
+        controller2->Release();
+    }
+
     // 下载（导出 .rsk / 分享文件）：默认下载目录写不了时改存到本进程能写的位置。
     // DownloadStarting 在 ICoreWebView2_4 上，老运行时拿不到就跳过（日志留痕）。
     ICoreWebView2_4* webview4 = nullptr;
@@ -1582,9 +1609,32 @@ HRESULT ControllerHandler::Invoke(HRESULT result, ICoreWebView2Controller* contr
         log_line(L"SMTC 初始化失败，已跳过系统媒体控制");
     }
 
-    const std::wstring url = L"http://127.0.0.1:" + std::to_wstring(g_port) + L"/";
-    g_webview->Navigate(url.c_str());
-    log_line(L"已导航到 " + url);
+    // 先显示品牌启动画面：真实页面加载完成前用户看到的是加载动画而不是白屏。
+    // 启动画面的 NavigationCompleted（见 NavHandler）里再导航到真实界面。
+    g_splash_pending = true;
+    const std::wstring splash =
+        L"<!doctype html><html><head><meta charset='utf-8'>"
+        L"<style>html,body{margin:0;height:100%;background:#121214;overflow:hidden}"
+        L".wrap{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;"
+        L"gap:26px;font-family:'Segoe UI',system-ui,-apple-system,sans-serif;color:#e8e6f0;user-select:none}"
+        L".logo{width:76px;height:76px;border-radius:22px;background:linear-gradient(135deg,#6750A4,#9381F4);"
+        L"display:flex;align-items:center;justify-content:center;box-shadow:0 10px 34px rgba(103,80,164,.45)}"
+        L".logo svg{width:40px;height:40px;fill:none;stroke:#fff;stroke-width:1.9;stroke-linecap:round;"
+        L"stroke-linejoin:round}"
+        L"h1{margin:0;font-size:19px;font-weight:600;letter-spacing:.4px}"
+        L"p{margin:0;font-size:12.5px;color:#8b87a0}"
+        L".spin{width:26px;height:26px;border-radius:50%;border:2.5px solid rgba(255,255,255,.14);"
+        L"border-top-color:#9381F4;animation:rot .85s linear infinite}"
+        L"@keyframes rot{to{transform:rotate(360deg)}}</style></head>"
+        L"<body><div class='wrap'>"
+        L"<div class='logo'><svg viewBox='0 0 24 24'><path d='M9 18.2V6.4l9-2v11.4'/>"
+        L"<circle cx='6.6' cy='18.2' r='2.6'/><circle cx='15.6' cy='15.8' r='2.6'/></svg></div>"
+        L"<h1>Rad Music</h1>"
+        L"<div class='spin'></div>"
+        L"<p>正在启动，请稍候…</p>"
+        L"</div></body></html>";
+    g_webview->NavigateToString(splash.c_str());
+    log_line(L"已显示启动画面，随后进入 http://127.0.0.1:" + std::to_wstring(g_port) + L"/");
     return S_OK;
 }
 

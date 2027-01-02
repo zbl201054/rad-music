@@ -285,15 +285,16 @@ def ffmpeg_version(path):
 
 
 def probe_streams(ffprobe, ffmpeg, path):
-    """返回 (时长秒, 是否带封面/视频流)。
+    """返回 (时长秒, 是否带封面/视频流, 第一条音频流采样率 Hz，取不到为 0)。
 
     优先 ffprobe；只装了 ffmpeg（静态包常见只带 ffmpeg.exe）时退到解析
-    `ffmpeg -i` 的 stderr —— 少一个依赖也能给出进度与封面判断。
+    `ffmpeg -i` 的 stderr —— 少一个依赖也能给出进度、封面与采样率判断。
     """
     no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     if ffprobe:
         duration = 0.0
         has_video = False
+        rate = 0
         try:
             proc = subprocess.run(
                 [ffprobe, "-v", "error", "-show_entries", "format=duration",
@@ -311,7 +312,16 @@ def probe_streams(ffprobe, ffmpeg, path):
             has_video = bool((proc.stdout or b"").strip())
         except Exception:  # noqa: BLE001
             has_video = False
-        return duration, has_video
+        try:
+            proc = subprocess.run(
+                [ffprobe, "-v", "error", "-select_streams", "a:0", "-show_entries",
+                 "stream=sample_rate", "-of", "csv=p=0", path],
+                capture_output=True, timeout=20, creationflags=no_window)
+            text = (proc.stdout or b"").decode("utf-8", "replace").strip()
+            rate = as_int(text.splitlines()[0] if text else "", 0)
+        except Exception:  # noqa: BLE001
+            rate = 0
+        return duration, has_video, rate
     if ffmpeg:
         try:
             proc = subprocess.run([ffmpeg, "-hide_banner", "-i", path],
@@ -322,10 +332,12 @@ def probe_streams(ffprobe, ffmpeg, path):
             if match:
                 duration = int(match.group(1)) * 3600 + int(match.group(2)) * 60 + float(match.group(3))
             has_video = any("Stream #" in line and "Video:" in line for line in text.splitlines())
-            return duration, has_video
+            rate_match = re.search(r"Stream #.*?:.*?Audio:.*?,\s*(\d+)\s*Hz", text)
+            rate = as_int(rate_match.group(1), 0) if rate_match else 0
+            return duration, has_video, rate
         except Exception:  # noqa: BLE001
-            return 0.0, False
-    return 0.0, False
+            return 0.0, False, 0
+    return 0.0, False, 0
 
 
 def probe_duration(ffprobe, path, ffmpeg=None):
@@ -618,12 +630,14 @@ class Converter(object):
                     "source": path, "out": "",
                 })
                 continue
+            duration, has_video, src_rate = probe_streams(ffprobe, path, ffmpeg)
             items.append({
                 "index": index, "title": str(track.get("title") or os.path.basename(path)),
                 "artist": str(track.get("artist") or ""), "album": str(track.get("album") or ""),
                 "state": "pending", "percent": 0, "error": "", "source": path, "out": "",
-                "duration": round(probe_duration(ffprobe, path, ffmpeg), 2),
-                "cover": has_cover(path, ffprobe, ffmpeg),
+                "duration": round(duration, 2),
+                "cover": has_video,
+                "rate": as_int(src_rate, 0),
             })
         # 每条任务的字段一次建全：status() 在别的线程里 copy 这些 dict，
         # 后台再往同一个 dict 里塞新键就有「dictionary changed size during iteration」的风险。
@@ -635,6 +649,7 @@ class Converter(object):
             entry.setdefault("seconds", 0)
             entry.setdefault("duration", 0.0)
             entry.setdefault("cover", False)
+            entry.setdefault("rate", 0)
         with self.lock:
             self.job = {
                 "running": True, "cancelled": False,
@@ -903,6 +918,15 @@ class Converter(object):
             args += ["-ar", str(options["sample_rate"])]
         if options["channels"]:
             args += ["-ac", str(options["channels"])]
+
+        # Hi-Res 降采样兜底：libvorbis 的码率模式（-b:a）和 wmav2 在采样率 >48kHz 时
+        # encoder setup failed（-22 Invalid argument，ffmpeg 并不会自动重采样）。
+        # aac / libmp3lame / libopus 会声明支持范围让 ffmpeg 自动插入 aresample，无需处理。
+        max_rate = {"libvorbis": 48000, "wmav2": 48000}.get(fmt["codec"])
+        if max_rate:
+            rate = options["sample_rate"] or as_int(item.get("rate"), 0)
+            if rate > max_rate:
+                args += ["-ar", str(max_rate)]
 
         codec = fmt["codec"]
         if fmt["id"] == "wav" or fmt["id"] == "aiff":

@@ -56,7 +56,10 @@ const PATHS = {
   calendar: '<rect x="3.5" y="5" width="17" height="16" rx="3"/><path d="M3.5 9.5h17M8 3v4M16 3v4"/>',
   compass: '<circle cx="12" cy="12" r="8.2"/><path d="m14.6 9.4-2.6 2.6-2.6 2.6 2.6-2.6z" fill="currentColor" stroke="none"/>',
   sliders: '<path d="M4 8h9M17 8h3M4 16h3M11 16h9"/><circle cx="15" cy="8" r="2"/><circle cx="9" cy="16" r="2"/>',
-  sparkles: '<path d="M12 4.4 13.5 9 18 10.5 13.5 12 12 16.6 10.5 12 6 10.5 10.5 9z"/><path d="M18.5 14.5l.7 2 2 .7-2 .7-.7 2-.7-2-2-.7 2-.7z"/>'
+  sparkles: '<path d="M12 4.4 13.5 9 18 10.5 13.5 12 12 16.6 10.5 12 6 10.5 10.5 9z"/><path d="M18.5 14.5l.7 2 2 .7-2 .7-.7 2-.7-2-2-.7 2-.7z"/>',
+  user: '<circle cx="12" cy="8" r="3.5"/><path d="M5 19.5c.8-3.5 3.6-5.4 7-5.4s6.2 1.9 7 5.4"/>',
+  shield: '<path d="M12 3.5 19 6v5.4c0 4.4-2.9 7.6-7 9.1-4.1-1.5-7-4.7-7-9.1V6z"/><path d="m9 12 2.2 2.2L15.2 10"/>',
+  key: '<circle cx="8" cy="15" r="4"/><path d="m11 12 8-8 2.5 2.5-2 2 1.6 1.6-2.4 2.4-1.7-1.7-1.8 1.8"/>'
 };
 
 export function icon(name, size = 20, extraClass = '') {

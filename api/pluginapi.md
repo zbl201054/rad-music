@@ -1236,6 +1236,7 @@ Content-Type: application/json
 - iframe 与宿主页面**不同源**（插件资源由宿主以隔离域托管），通信只通过 `postMessage` 桥，插件页面不接触宿主 DOM 与脚本上下文。
 - 面板内资源路径相对插件根目录解析；`ui.panel` 缺省 `main.html`。
 - 禁止在面板里直接 `fetch` 宿主内部接口；需要数据一律用 `pluginapi.call`。
+- Python 插件进程侧使用 SDK `plugins/_sdk/radplugin.py`（见 15.1 示例），与 `pluginapi.js` 遵循同一套 pluginapi 报文。
 
 ### 8.10 超时、限流与错误
 
@@ -1426,6 +1427,17 @@ Content-Type: application/json
 
 - 凭据（Cookie/Token）由插件自行保存（建议存 `RAD_PLUGIN_DATA_DIR` 或 `settings/`），不得通过 `PUSH`/面板接口回传宿主；宿主只展示 `cookie_masked`。
 - 宿主 UI 依据 `check_login`/`settings` 返回的 `login` 展示账号卡片；扫码流程宿主轮询 `login_qr_check`（间隔 2 秒）。
+
+**宿主托管账号模式（推荐 / 宿主拉起插件时默认）**
+
+宿主以 `RAD_ACCOUNT_MODE=host` 环境变量拉起插件时，账号凭据不再由插件落盘（插件目录的 `cookie.txt` 不再写入），而由宿主 `AccountStore` 加密保存（`<root>/accounts/`，AES-256-GCM），并支持同一个插件保存多个账号、设置「当前使用」与共享给其它本地账户。
+
+- 每次 `DISPATCH` / `REQUEST` 携带的 `params._host_account` 由宿主注入：
+  `{ "managed": true, "account_id": "本地账户 id", "plugin_account_id": "宿主插件账户 id", "label": "备注", "cookie": "该账号的 Cookie 明文" }`。
+  插件应在处理请求前用它替换内存中的 Cookie（登录类 op `cookie` 为空，表示不要沿用旧凭据）。
+- `login_cookie` / `login_qr_check`（登录成功时）/ `login_phone` 的 `params._return_credential` 为 `true`：插件必须在成功响应的 `data` 中回传 `"credential": "宿主应保存的 Cookie 字符串"`，宿主只把它加密入库、绝不下发给前端或插件设置接口；其它响应中的 `credential` 会被宿主剥离。
+- 托管模式下 `logout` 只清插件进程内的内存态，不删除宿主保存的凭据；`export_cookie` 的 `cookie_source` 可标为「宿主账户」。
+- 兼容：未设置 `RAD_ACCOUNT_MODE=host` 时插件仍可按旧方式自行保存 Cookie；首次建立本地账户时宿主会把插件目录里已有的 `cookie.txt` 迁移为宿主账户并改名为 `cookie.txt.imported`。
 
 ### 9.10 `settings`（可选）
 
@@ -1858,6 +1870,9 @@ com.example.music/
 ├── icon.png
 ├── settings/
 │   └── qps.json
+├── reliance/
+│   ├── __init__.py
+│   └── radplugin.py    # 插件 SDK（从 plugins/_sdk/radplugin.py 复制）
 └── web/
     └── login.html        # 可选：登录页
 ```
@@ -1901,110 +1916,56 @@ com.example.music/
 }
 ```
 
-**main.py（骨架，含 pluginapi 注册与 dispatch）**
+**main.py（使用插件 SDK，完整可跑）**
+
+Python 插件直接使用 SDK `plugins/_sdk/radplugin.py`（复制到插件 `reliance/radplugin.py`，仅标准库；速查见 `plugins/_sdk/README.md`）。`sdk.run()` 自带 `/health`、`/request`、`/dispatch`、`/shutdown`，并自动完成 pluginapi 注册/心跳/DISPATCH，不用再手写 HTTP 服务与注册逻辑：
 
 ```python
 #!/usr/bin/env python3
-import json, os, threading, time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.request import Request, urlopen
+from reliance import radplugin
 
-API_URL = os.environ["RAD_PLUGINAPI_URL"]
-TOKEN = os.environ["RAD_PLUGINAPI_TOKEN"]
-PAKAGENAME = os.environ.get("RAD_PLUGIN_PAKAGENAME", "com.example.music")
+sdk = radplugin.SDK("com.example.music", version="1.0.0")
 
-session = None
 
-def pluginapi_call(service, op, params):
-    req = Request(
-        API_URL + "/v1/call",
-        data=json.dumps({
-            "api_version": "1", "session": session, "id": "p-" + os.urandom(4).hex(),
-            "service": service, "op": op, "params": params,
-        }).encode(),
-        headers={"Content-Type": "application/json", "Authorization": "Bearer " + TOKEN},
-        method="POST",
-    )
-    with urlopen(req, timeout=10) as resp:
-        return json.loads(resp.read().decode())
+@sdk.op("search")
+def search(p):                                  # 参数是一个 dict
+    keyword = p.get("keyword", "")
+    return {"items": [], "has_more": False}     # 成功直接 return data
 
-def ping():
-    body = json.dumps({"session": session}).encode()
-    req = Request(API_URL + "/v1/ping", data=body, method="POST",
-                  headers={"Content-Type": "application/json", "Authorization": "Bearer " + TOKEN})
-    with urlopen(req, timeout=5) as resp:
-        return json.loads(resp.read().decode())
 
-def register():
-    global session
-    body = json.dumps({
-        "api_version": "1", "pakagename": PAKAGENAME, "pid": os.getpid(),
-        "callback": f"http://127.0.0.1:{PORT}/dispatch",
-        "runtime": {"language": "python"},
-        "token": TOKEN,
-    }).encode()
-    req = Request(API_URL + "/v1/register", data=body, method="POST",
-                  headers={"Content-Type": "application/json"})
-    with urlopen(req, timeout=10) as resp:
-        data = json.loads(resp.read().decode())["data"]
-    session = data["session"]
-    return data
+@sdk.op("get_song")
+def get_song(p):
+    raise radplugin.PluginApiError(1004, "not found")
 
-def handle(op, params):
-    if op == "search":
-        # TODO: 请求平台 API，返回归一化条目
-        return {"code": 0, "data": {"items": [], "has_more": False}}
-    if op == "get_song":
-        return {"code": 1004, "message": "not found"}
-    if op == "get_url":
-        return {"code": 1004, "message": "not found"}
-    if op == "get_qualities":
-        return {"code": 0, "data": {"qualities": []}}
-    if op == "get_lyric":
-        return {"code": 1015, "message": "无歌词", "data": {"lyric": None}}
-    if op == "get_pic":
-        return {"code": 1004, "message": "not found"}
-    if op == "shutdown":
-        threading.Thread(target=lambda: os._exit(0), daemon=True).start()
-        return {"code": 0, "data": {}}
-    return {"code": 1012, "message": "unsupported op: " + op}
 
-class Handler(BaseHTTPRequestHandler):
-    def log_message(self, *a):
-        pass
-    def do_POST(self):
-        if self.path != "/dispatch":
-            self.send_error(404); return
-        length = int(self.headers.get("Content-Length", "0"))
-        req = json.loads(self.rfile.read(length).decode())
-        result = handle(req.get("op"), req.get("params") or {})
-        payload = json.dumps({
-            "api_version": "1", "id": req.get("id"),
-            "code": result.get("code", 0),
-            "message": result.get("message", "ok"),
-            "data": result.get("data", {}),
-        }).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
+@sdk.op("get_url")
+def get_url(p):
+    raise radplugin.PluginApiError(1004, "not found")
+
+
+@sdk.op("get_qualities")
+def get_qualities(p):
+    return {"qualities": []}
+
+
+@sdk.op("get_lyric")
+def get_lyric(p):
+    raise radplugin.PluginApiError(1015, "无歌词", {"lyric": None})
+
+
+@sdk.op("get_pic")
+def get_pic(p):
+    raise radplugin.PluginApiError(1004, "not found")
+
 
 if __name__ == "__main__":
-    # 0 = 由系统分配随机端口；注册时把实际端口写进 callback
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    PORT = server.server_address[1]
-    info = register()
-    print("registered:", info.get("session"), flush=True)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    # 心跳：每 10 秒一次（宿主 30 秒收不到判定未响应）
-    while True:
-        try:
-            ping()
-            time.sleep(10)
-        except Exception:
-            time.sleep(2)
+    sdk.run()                                   # 自动读 --port，也可 sdk.run(port=8853)
 ```
+
+- 未注册的 op 自动回 `1012`，`ping` 自动回 `{"ok": true}`，`shutdown` 自动优雅退出，未捕获异常自动回 `1011`。
+- 插件内直接调用宿主：`radplugin.notice("...")`、`radplugin.get("music", action="status")`、`radplugin.log("...")`、`radplugin.push("player.command", {"command": "pause"})`、`radplugin.open(url)`、`radplugin.setting("qps", 6)`、`radplugin.request_permission("notify", "理由")`；失败统一抛 `PluginApiError(code, message, data)`。
+- 宿主未启用 pluginapi（旧宿主）时 `sdk.run()` 只跑本地 HTTP，`/health`、`/request` 照常可用；已有独立 HTTP 服务的插件保留原 `handle`，用 `radplugin.attach(plugin_id, handle, version=..., shutdown=..., log=...)` 一行接入。
+- 原始 HTTP 协议（`/v1/register|ping|unregister|call`、Bearer token、报文格式）见 8.2–8.4，SDK 已封装；非 Python 运行时按该协议直接实现即可。
 
 **打包**
 
@@ -2193,7 +2154,7 @@ pluginapi.onDispatch = async (op, params) => {
 | 数据目录 | `storage.hpp` `plugin_data()` | `<root>/plugin-data/<pakagename>/`，升级/卸载默认保留 |
 | 设置迁移 | `settings.cpp` | 旧 id（`netease.source` → `com.radmusic.netease`）自动补一份新键 |
 | 宿主 HTTP 接口 | `api.cpp` / `http.cpp` | `POST /music/plugins/import`、`GET /music/plugins`、`/enabled`、`/settings`、`/panel`、`/icon`、`DELETE /music/plugins/{pkg}` |
-| 插件 SDK | `plugins/_sdk/radplugin.py`（复制到各插件 `reliance/`） | 注册、心跳、`call/notice/open`、DISPATCH 服务、`shutdown`；失败自动退回旧协议 |
+| 插件 SDK | `plugins/_sdk/radplugin.py`（复制到各插件 `reliance/`；速查 `plugins/_sdk/README.md`） | 注册/心跳/`call`/DISPATCH/shutdown；新插件 `SDK` + `@sdk.op` + `sdk.run()` 一行启动（自带 `/health`、`/request` 兼容端点）；模块级直接调宿主 `get/notice/open/push/log/setting/request_permission…`；失败自动退回旧协议；离线自检 `plugins/_sdk/selftest.py` |
 | 设置页 | `web/settings.js` | `.rdp` 文件导入（含密钥输入）、图标、包名/作者/权限展示 |
 
 **仍为过渡 / 待落地**

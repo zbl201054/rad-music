@@ -49,7 +49,10 @@
 | 缓存 | meta/audio/stream/lyric/cover/tmp 分层统计，分层限额、LRU 淘汰、按条目重建，清理不碰用户数据 |
 | 调音 | 10 段 EQ、前置增益、预设保存；浏览器 Web Audio 实时处理，桌面与安卓同一套链路 |
 | 智能推荐 | 每日推荐、漫游（发现）、探索、相似歌曲、心情电台、推荐流、偏好与反馈（由 `recommend` 插件提供） |
-| 系统集成 | Windows SMTC（任务栏 / 音量浮层 / 锁屏的曲目信息、封面、上一首/播放/下一首、进度拖动）；安卓 MediaSession + MediaStyle 媒体通知（小米 HyperOS 自动上超级岛）；运行日志分级分类、文件轮转与内存环形缓冲 |
+| 系统集成 | Windows SMTC（任务栏 / 音量浮层 / 锁屏的曲目信息、封面、上一首/播放/下一首、进度拖动）；安卓 MediaSession + MediaStyle 媒体通知（小米 HyperOS 自动上超级岛）+ **桌面小部件**（封面圆角图、曲目信息、上一首/播放暂停/下一首，连接电脑时同样可用）；运行日志分级分类、文件轮转与内存环形缓冲 |
+| 局域网开放 | 独立可配置监听端口（默认 8766，`/lan/v1` 专用，`/music` 管理接口在该端口拒绝）；局域网账号注册 / 登录 / 访客访问；每账号访问范围（元数据查询 / 文件下载 / 歌词 / 封面 / 插件白名单）；曲目元数据查询与文件流式下载（Range）；远程插件调用；当前连接设备、登录记录、插件访问记录、下载记录与运行日志；客户端侧连接其它客户端并下载曲目入本机曲库；手机连接电脑后**听歌统计自动互相同步**（按设备分桶幂等合并） |
+| 账号系统 | 本地账户（首次启动引导注册，首个账户为所有者 owner，可创建 member / admin 子账户）+ 登录门（未登录时业务接口返回 `1051`，可开关）；会话本机不过期、远程 30 天活跃窗口，管理员可指定固定失效日期或强制下线；插件账号统一宿主托管（加密存储、多账号、私有 / 共享访问权、调用时注入凭据）；曲库归属与共享（未授权账户访问曲库类接口返回 `1053`） |
+| 运行依赖 | 插件所需 Python 3 自动探测（系统安装 / 受管目录 `<root>/deps/python`），缺失时弹窗引导一键下载官方 embeddable 包（多镜像分片下载、自动解压校验，无需管理员权限），装好自动拉起插件；设置 → 插件有「运行依赖」状态卡 |
 | 设置 | 6 套主题 × 深浅色、播放器圆角/紧凑模式、默认音质、折叠/隐藏不可用、插件启停、缓存、日志、API 文档 |
 | 多语言 | 中文（简体/繁体）、英语（英国/美国）、中文（萌猫语）五套内置语言包，设置页一键切换；语言包是 `.rlan`（JSON：中文原文 → 译文），可导入导出、可继承、可用替换规则整句改造；未收录的文案自动回落中文 |
 | 更新 | 设置页「版本」从 **GitHub / Gitee** 双源拉取版本号与发布历史（下载源可切换，仓库地址在页面最下方「仓库配置」里可改），支持 `release` / `dev` / `canary` 频道检查；**可选择任意版本安装**（含低于当前版本的降级回退、同版本重装）；多线程分段下载本平台安装包（线程数可调 1–16）。桌面端走 **安装包**（`*-win64-desktop-setup.exe`，显示安装向导后自动重启，外壳与服务端一起换），其余平台走归档解压覆盖；数据与设置不受影响 |
@@ -113,7 +116,7 @@ Rad music/
 
 - **编译器**：支持 C++17 的 g++ / clang++ / MSVC（Windows 上推荐 MSYS2 MinGW-w64，实测 g++ 16.1.0）
 - **构建工具**：`mingw32-make`（Windows）或 `make`；也可用 CMake ≥ 3.16
-- **Python 3**：音源插件与格式转换插件需要，且只用标准库（网易云默认端口 8848，B 站 8849，智能推荐 8850，格式转换 8852）
+- **Python 3**：音源插件与格式转换插件需要，且只用标准库（网易云默认端口 8848，B 站 8849，智能推荐 8850，格式转换 8852）。启动时自动探测（`python` / `python3` / `py -3` / 受管目录 `<数据根>/deps/python`）；缺失时弹窗可一键下载官方 embeddable 包（多镜像分片下载，解压校验后放到 `<数据根>/deps/python`，无需管理员权限、不用改 PATH），装好自动继续拉起插件
 - **ffmpeg**：格式转换用；没装的话插件会自己下载静态版到 `plugins/ffmpeg/bin/`（也可以指定已有路径）
 - 可选：`curl` 用于命令行调试接口
 
@@ -172,7 +175,7 @@ api/build/radmusic_server --demo --root api/radmusic-data --web web
 
 #### 接入音源
 
-1. 启动服务后，服务端会扫描 `plugins/*/plugin.json`，并按清单里的 `command` 自动拉起插件（需要 `python` 在 `PATH` 中，可用 `--no-plugin-autostart` 关闭）。
+1. 启动服务后，服务端会扫描 `plugins/*/plugin.json`，并按清单里的 `command` 自动拉起插件（可用 `--no-plugin-autostart` 关闭）。启动时会先探测 Python 3 运行时（系统安装的 `python` / `python3` / `py -3` 或 `<数据根>/deps/python`）；都没有时先不拉起这些插件，界面弹窗提示一键下载官方 embeddable 包，装好后自动继续拉起。
 2. 在「设置 → 音源」查看各音源是否就绪，点「刷新音源信息」重新探活。
 3. 网易云登录（可选，用于提升音质与解锁 VIP 曲目）：浏览器打开 <http://127.0.0.1:8848/login>，用手机 App 扫码确认，凭据会写入 `plugins/netease/cookie.txt`。
 4. 回到「搜索」页输入关键词即可跨源搜索；本地文件走「导入」页扫描入库。
@@ -192,6 +195,9 @@ api/build/radmusic_server --demo --root api/radmusic-data --web web
 | `--log-level <lvl>` | `info` | `trace/debug/info/warn/error/off` |
 | `--log-file <path>` | `<root>/logs/radmusic.log` | 日志文件（8 MiB 轮转） |
 | `--no-log-console` | 关 | 不向控制台输出日志 |
+| `--lan-port <n>` | 配置文件（默认 8766） | 本次运行启用并在该端口监听局域网接口（不写入配置文件） |
+| `--lan-host <ip>` | 配置文件（`0.0.0.0`） | 本次运行覆盖局域网监听地址（IPv4） |
+| `--no-lan` | 关 | 本次运行关闭局域网监听（即使配置里已启用） |
 
 ### HTTP API
 
@@ -226,8 +232,13 @@ api/build/radmusic_server --demo --root api/radmusic-data --web web
 | MV | `GET\|POST /music/mv*` | 搜索、详情、加入与播放地址 |
 | 日志 | `GET /music/logs`、`POST /music/logs/level` | 读取内存日志、运行时改级别 |
 | 插件 | `GET\|POST /music/plugins*` | 列出、注册、启停插件 |
+| 运行依赖 | `GET /music/dependencies`、`POST /music/dependencies/{install\|cancel\|recheck}` | 探测插件所需的 Python 3 运行时（系统已装 / 受管目录）；返回 `required`、`ready`、`required_by` 与 `dependencies[]`（`state`: `ok` / `missing` / `installing` / `failed`，含版本、路径、进度与手动安装指引）。`install` 可按 body `{"url": "..."}` 指定下载源，否则依次尝试内置镜像；分批下载 → 解压校验 → 落到 `<root>/deps/python`；`cancel` 取消并清理临时文件；`recheck` 重新探测（无需重启）。安全软件拦截写出 `vcruntime140.dll` 等系统 DLL 同名文件时，解压会自动退回系统自带 `tar.exe` |
 | 推荐 | `GET\|POST /music/recommend*` | 每日推荐 / 漫游 / 相似 / 心情电台 / 偏好与反馈（由 `recommend` 插件提供） |
 | 设置 | `GET\|POST /music/settings` | 读写 `settings.json` |
+| 账号 | `GET\|POST /music/accounts*` | 本地账户注册 / 登录 / 管理、插件账户托管（多账号、当前选择、私有 / 共享访问权）与曲库归属 / 开放；请求用 `X-Rad-Account-Token` 鉴权，未登录返回 `1051`、曲库未开放返回 `1053`；详见 [`api/Readme.md` 2.27](api/Readme.md) |
+| 局域网管理 | `/music/lan`、`/music/lan/config`、`/music/lan/devices[/{id}/disconnect]`、`/music/lan/records`、`/music/lan/accounts[/{id}]`、`/music/lan/client/*` | 本机管理接口（走本地账户鉴权，写操作需管理员）：总览与配置（端口 / 监听地址 / 开放插件 / 访客与注册开关）、当前连接设备与断开、登录 / 插件 / 下载 / 设备记录、局域网账号与访问范围管理，以及「连接其它客户端」的主机探测 / 登录注册访客 / 曲库代理 / 插件调用 / 远程下载任务 |
+| 局域网远程 | `GET /lan/v1/info`、`POST /lan/v1/auth/{register\|login\|guest\|logout}`、`GET /lan/v1/auth/me`、`POST /lan/v1/ping`、`GET /lan/v1/library[/{sha}[/download\|cover\|lyric]]`、`GET /lan/v1/plugins`、`POST /lan/v1/plugins/{id}/invoke`、`GET\|POST /lan/v1/stats[/sync]` | 局域网独立端口接口，令牌放在 `X-Rad-Lan-Token` 或 `Authorization: Bearer`（下载地址也可用 `?token=`）；按账号访问范围鉴权，失败返回 `1051` 未授权 / `1053` 权限不足 / `1060` 账号停用 / `1061` 设备已断连 / `1062` 访问范围不允许 / `1018` 下载失败；未知路径与外露的 `/music` 在局域网端口返回 HTTP 403 |
+| 听歌统计同步 | `GET /music/listen-stats`、`POST /music/listen-stats/{sync\|clear}`、`GET\|POST /lan/v1/stats[/sync]`、`GET\|POST /music/lan/client/stats[/sync]` | 听歌报告跨设备同步（手机连接电脑后两端统计页看到同一份数据）：每台设备推送自己的「贡献账本」（days / tracks / artists / sources / recent，body 带 `device_id`），服务端按设备分桶幂等合并（重复推送不翻倍），返回合并后的全量状态供本地整体回填；落盘 `<root>/listen-stats.json`。本机直连走 `/music/listen-stats/*`；远程走令牌鉴权的 `/lan/v1/stats`；手机端经 `/music/lan/client/stats` 代理（body 带 `host_id`）。`reset: true` 会先移除该设备的全部历史贡献（本端「清空统计」时用） |
 | 数据 | `GET /music/data`、`POST /music/data/purge` | 按分类统计占用 / 清除全部数据（需 `confirm: "PURGE"`） |
 | 检查更新 | `GET /music/update`、`POST /music/update/{check\|select\|download\|apply}` | 从 GitHub 或 Gitee 拉取版本信息与发布历史、按频道（`release`/`dev`/`canary`）比对版本、**指定任意版本安装（可降级回退）**、分片下载本平台安装包、解压覆盖并重启（需 `confirm: "UPDATE"`）；下载支持多线程（`threads` 1–16）；返回里的 `mode` 说明由谁执行更新（`self` 服务端自更新 / `external` 壳程序负责 / `manual` 只能手动下载）；详见 [`api/Readme.md` 2.20](api/Readme.md) |
 | 多语言 | `GET /music/langs`、`GET /music/langs/content?id=`、`POST /music/langs/import`、`POST /music/langs/remove` | 列出 / 读取 / 导入 / 删除数据目录 `langs/` 下的 `.rlan` 语言包（内置包是 `web/langs/` 静态文件，同名时以导入的为准）；导入 body 为 `{filename, pack}`，`pack` 就是 `.rlan` 的 JSON 内容 |
@@ -273,6 +284,10 @@ curl -X POST http://127.0.0.1:8765/music/search \
 ├─ presets/eq/              # EQ 预设
 ├─ logs/radmusic.log        # 运行日志（+ .1 轮转）
 ├─ settings.json            # 主题、音量、默认音质、插件开关等
+├─ accounts/                # 本地账户与插件账户：accounts.json（PBKDF2 密码摘要）、key.bin（AES-256-GCM 凭据密钥）
+├─ lan/                     # 局域网开放：config.json（开关/端口/地址/开放插件）、accounts.json（局域网账号与访问范围）、
+│                           #   records.json（登录/插件/下载/设备事件，最多 600 条）、client.json（已连接的远程设备与下载任务）、downloads/
+├─ library/account.json     # 曲库归属：owner 与 shared_with（可访问曲库的其它本地账户）
 ├─ plugins/<id>/plugin.json # 通过设置页注册的插件清单
 └─ cache/                   # 可随时清理
    ├─ meta/<song_key>/<quality_key>/base.json   # 元数据：一首歌一个文件夹、每个音质一个文件夹
@@ -365,15 +380,42 @@ curl -X POST http://127.0.0.1:8765/music/search \
 
 **插件 SDK（Python）**
 
-`plugins/_sdk/radplugin.py` 是 host 侧协议的最小实现，每个 Python 插件的 `reliance/radplugin.py` 是同一份拷贝。插件只需一行接入：
+`plugins/_sdk/radplugin.py` 是插件侧 SDK（纯标准库，复制到各插件 `reliance/radplugin.py`；速查见 `plugins/_sdk/README.md`）。目标：**注册 op 只写业务函数，调宿主只写一行**，协议细节全部由 SDK 处理。
+
+新插件最简写法（注册 op + 一行启动，自带 `/health`、`/request`、`/shutdown` 兼容旧宿主，并在宿主下发 `RAD_PLUGINAPI_URL` 时自动接入 pluginapi）：
 
 ```python
 from reliance import radplugin
+
+sdk = radplugin.SDK("com.example.music", version="1.0.0")
+
+@sdk.op("search")
+def search(p):                                   # 参数是一个 dict
+    return {"items": [], "has_more": False}      # 成功直接 return data
+
+@sdk.op("get_url")
+def get_url(p):
+    if not p.get("id"):
+        raise radplugin.PluginApiError(1007, "缺少 id")
+    return {"url": "https://..."}
+
+if __name__ == "__main__":
+    sdk.run()                                    # 自动读 --port，也可 sdk.run(port=8853)
+```
+
+已有独立进程的插件保持一行接入（旧 `handle(payload)` 写法与完整信封兼容，注册失败返回 `None` 自动退回旧 `/request`）：
+
+```python
 bridge = radplugin.attach("com.radmusic.netease", handle_request, version=VERSION,
                           shutdown=lambda: server.shutdown(), log=log)
 ```
 
-注册成功后可读 `bridge.settings`（宿主 `settings.json → plugin_settings[pakagename]` 的值，优先于本地 `config.json`），也可 `bridge.call("GET", "music", {"action": "status"})` 读取宿主数据。
+接入后插件内直接调用宿主（不必再传 bridge）：`radplugin.notice("完成")`、`radplugin.log("...")`、
+`radplugin.open(url)`、`radplugin.push("player.command", {...})`、`radplugin.get("music", action="status")`、
+`radplugin.get("lyrics", sha="...")`、`radplugin.setting("qps", 6)`、`radplugin.request_permission("notify", "理由")`、
+`radplugin.has_permission(...)`、`radplugin.data_dir()`、`radplugin.attached()`。失败统一抛
+`PluginApiError(code, message, data)`；`radplugin.setting()` 在未接入时回退默认值，旧宿主兼容不受影响。
+SDK 离线自检：`python plugins/_sdk/selftest.py`（假宿主 + 随机端口，覆盖注册、DISPATCH、直接调用、兼容端点和优雅退出）。
 
 **权限与用户同意（pluginapi.md 11.2）**
 
@@ -414,10 +456,10 @@ build/radmusic_tests.exe -v           # 列出每个用例名
 
 `FILTER=` 是旧文档里的错写法：Makefile 不读这个变量，过滤参数直接传给测试程序即可。在 `G:` 这类受限目录里从 bash 直接跑 exe 可能静默失败，把 `radmusic_tests.exe` 复制到 `%LOCALAPPDATA%\Temp\` 再跑。
 
-覆盖 JSON、加密原语（已知答案向量）、存储防覆写与原子写、歌词三轨、搜索折叠、标签解析、引擎状态机、缓存策略、下载、导入、API 路由与错误码、HTTP 传输层、日志、歌单/专辑/MV、备份合并与收藏歌手设置。当前结果（`g++ 16.1`，`-Wall -Wextra` 零警告；含插件清单校验、`.rdp` 安装（明文/加密/回滚）、pluginapi 鉴权与会话转发）：
+覆盖 JSON、加密原语（已知答案向量）、存储防覆写与原子写、歌词三轨、搜索折叠、标签解析、引擎状态机、缓存策略、下载、导入、API 路由与错误码、HTTP 传输层、日志、歌单/专辑/MV、备份合并与收藏歌手设置、账号与会话（注册 / 登录 / 会话失效 / 曲库权限）、局域网开放（端口隔离 / 访问范围 / 分片下载）、运行依赖探测、听歌统计分桶合并。当前结果（`g++ 16.1`，`-Wall -Wextra` 零警告；含插件清单校验、`.rdp` 安装（明文/加密/回滚）、pluginapi 鉴权与会话转发）：
 
 ```text
-合计: 223 个用例, 通过 223, 失败 0
+合计: 248 个用例, 通过 248, 失败 0
 ```
 
 ### 已知限制
@@ -428,7 +470,7 @@ build/radmusic_tests.exe -v           # 列出每个用例名
 4. **在线下载需要宿主注入取流器**：下载队列、校验、落盘、索引都已实现，但内置 `default_fetch` 只支持本地与 `file://`；`http(s)` 需注入 `fetch` 才能真正下载网络音频。
 5. **调音依赖 Web Audio**：EQ 的滤波链在浏览器端（`web/app.js` 的 `window.radmusicEQ`），参数同时存服务端与 localStorage；极少数不支持 Web Audio 的内核会退化为原生播放（声音正常，EQ 不生效）。
 6. **依赖平台账号与版权**：部分音质、VIP 曲目、MV 需要登录；接口与音质会随平台策略变化。
-7. **外部插件依赖 Python 3**：桌面端 / 服务端版未安装 Python 或插件进程未启动时，对应音源在设置页显示未就绪，搜索会跳过该源（不会导致整体失败）；安卓 APK 用内置 Java 插件替代，不需要 Python。
+7. **外部插件依赖 Python 3**：桌面端 / 服务端版未安装 Python 时，启动会先暂缓拉起这些插件并弹窗提供一键下载（装到 `<数据根>/deps/python`），也可以手动安装后点「重新检测」；仍不可用时设置页显示未就绪，对应音源搜索会跳过（不会导致整体失败）。安卓 APK 用内置 Java 插件替代，不需要 Python。
 8. **桌面端用安装包更新，安装程序本身未签名**：应用内更新下载的是 `-win64-desktop-setup.exe`，会显示安装向导，装完自动重启，外壳与服务端一起换（旧的免安装版可以手动下载该安装包、把安装目录选成原目录来原地升级）。安装包未签名，安全软件可能拦一次。另外一种坑是**安装包被放在带「低完整性（Low）」标记的目录里**（某些沙箱 / 受保护目录会给里面新建的文件套上这个标签，Windows 随后会把进程一起降权，连 `%TEMP%` 都写不了，表现为 `Setup was unable to create the directory …\is-XXXX.tmp，Error 5: 拒绝访问`、或静默 exit 4 且没有任何日志）——现在桌面壳会把安装包先复制到 `%LOCALAPPDATA%\RadMusic\updates` 再运行，自动避开这个问题；走旧脚本兜底时，安装程序退出码非 0 仍会切到「免安装包覆盖」并提示一句。想手动跑安装包（含快捷方式 / 卸载项），把 setup.exe 复制到桌面（或 `icacls <文件> /setintegritylevel Medium`）再双击即可；长期正解是给安装包做代码签名。安卓仍然由应用自己下载、安装必须经用户确认系统安装器。
 
 ### 常见问题
@@ -443,7 +485,7 @@ build/radmusic_tests.exe -v           # 列出每个用例名
 音频由 `GET /music/audio/{sha}` 提供，必须支持 `Range`。确认曲目已在 `tracks/` 落盘（未下载的在线曲目需要先取到播放地址）。
 
 **「音源未就绪」？**
-确认 `python --version` 可用；手动跑 `python plugins/netease/main.py --port 8848` 看报错，或访问 `http://127.0.0.1:8848/health`。也可以在设置页关闭自动拉起后自行管理进程。
+先看「设置 → 插件 → 运行依赖」的状态（缺 Python 时启动会弹窗引导一键下载，也可在卡片里安装 / 重新检测）；也可以确认 `python --version` 可用，手动跑 `python plugins/netease/main.py --port 8848` 看报错，或访问 `http://127.0.0.1:8848/health`。也可以在设置页关闭自动拉起后自行管理进程。
 
 **桌面程序被 360 / 火绒拦截或删除？**
 `radmusic_desktop.exe` / `radmusic_server.exe` 是新编译的未签名程序，部分安全软件会当成可疑文件。
@@ -492,13 +534,53 @@ build/radmusic_tests.exe -v           # 列出每个用例名
 
 ### 规模
 
-约 **4.5 万行**代码（C++ 核心与测试约 3.3 万行、`web/` 前端约 0.7 万行、`plugins/` 三个 Python 插件约 0.6 万行），无第三方运行时依赖。
+约 **10.8 万行**代码（C++ 核心与测试约 5.4 万行、`web/` 前端约 3.3 万行、`plugins/` Python 插件约 1.3 万行、安卓 Java 约 1.0 万行），无第三方运行时依赖。
 
 ### 许可证
 
-本项目采用 **MIT 许可证**。你可以在遵守许可证条款的前提下自由使用、修改、分发本软件。许可证全文见仓库根目录的 [`LICENSE`](LICENSE) 文件。
+本项目采用 **MITNC-1.1（MIT + No Capture License）**，属于 Source-Available（源代码可用）许可，非 OSI 开源许可。除 [`LICENSE`](LICENSE) 中定义的 Excluded Party 外，任何人均可免费使用、修改、分发与商用，但须保留版权声明与完整许可证条款，并遵守文本与数据挖掘权利保留等限制。许可证全文见仓库根目录的 [`LICENSE`](LICENSE)。
 
 ## 更新日志
+
+### v0.22.0-canary（`canary` 频道 / prerelease）
+
+v0.22.0-canary 是一次大版本预发布：**账号系统、局域网开放、跨设备听歌统计同步**三条主线落地，外加服务端并发重构、插件 SDK 2.0 与安卓桌面小部件，并修复一批播放 / 音源问题。此版本启用登录门：首次启动需注册本地账户（首个账户为所有者）。
+
+- **账号系统**：本地账户（PBKDF2-HMAC-SHA256 密码摘要、角色 owner / admin / member、首个注册者为所有者）+ 启动登录门（未登录业务接口返回 `1051`，登录锁可开关）；会话持久化到 `accounts/sessions.json`，**本机会话永不失效、远程 30 天活跃窗口**，管理员可给单个会话指定固定失效日期或强制下线（`GET /music/accounts/sessions`、`set-expiry`、`revoke`）。插件账号改由宿主统一托管：凭据 AES-256-GCM 加密入库（`accounts/key.bin`），支持多账号、私有 / 共享访问权，插件调用时由宿主注入 `params._host_account`，插件层不再自行落 `cookie.txt`；首次注册自动把旧 `cookie.txt` 迁入宿主。曲库归属 `library/account.json`（owner / shared_with），未授权账户访问曲库类接口返回 `1053`。桌面壳顺手修复：登录锁开启后无令牌 `POST /music/shutdown` 被拦截导致无法优雅退出——`shutdown` 加入鉴权豁免。
+- **局域网开放**：服务端新增第二监听 socket（默认 8766，`--lan-port / --lan-host / --no-lan`，配置热切换失败回滚），只提供 `/lan/v1/*`，`/music` 与静态页一律 403；局域网账号 / 访客 + 每账号访问范围（元数据 / 下载 / 歌词 / 封面 / 插件白名单），曲目下载流式发送并支持 Range 与 RFC5987 附件名；设备心跳 25 秒判离线，登录 / 插件 / 下载 / 设备记录落 `<root>/lan/`；客户端可连接其它 Rad Music 搜索曲库、下载导入本机、调用对方插件。前端新增「局域网」设置页。
+- **跨设备听歌统计同步**：手机连接电脑后自动互推听歌报告。每台设备推送自己的「贡献账本」（days / tracks / artists / sources / recent，带 `device_id`），服务端按设备分桶幂等合并（`listen-stats.json`），返回合并全量供本地回填；`reset:true` 先移除该设备全部贡献。本机走 `/music/listen-stats/*`，远程走令牌鉴权 `/lan/v1/stats`，手机端经 `/music/lan/client/stats` 代理；统计页顶部有同步徽标与手动同步按钮。
+- **运行依赖（Python 3）检测与自动安装**：启动探测 `python` → `python3` → `py -3` → `<root>/deps/python`，缺失时弹窗引导一键下载官方 embeddable 包（华为云 → python.org → npmmirror 多镜像分片下载，解压校验落 `deps/python`，无需管理员权限），就绪后自动拉起插件；安全软件拦截写出系统 DLL 同名文件时自动回退系统 `tar.exe` 解压；`GET /music/dependencies`、`POST /music/dependencies/{install,cancel,recheck}`。
+- **服务端并发重构**：`HttpServer` 改为「accept 主线程 + worker 线程池（4–12）+ 单线程 core lane（独占 ApiDispatcher 与 idle_hook）」——音频流 / 静态文件在各自 worker 直接发送，不再整首缓冲阻塞单线程（歌单大曲库点播不再卡死）；`MetaCache` 加内存索引（sha / platform / path），不再每请求全盘扫描；新增音频路径缓存（`/music/load` 预填）；`MSG_NOSIGNAL` + `TCP_NODELAY` + 128KB 块。安卓端同步优化：封面下载改 2 线程池 + LRU 缓存上限 16、`PluginServer` 改 0–32 弹性线程池、Wi-Fi 锁用低延迟模式。
+- **插件 SDK 2.0（radplugin）**：注册 op 只写业务函数（`@sdk.op("search")`，成功直接 return data、失败 `raise PluginApiError`），模块级一行调用宿主（`radplugin.notice / log / open / push / get / setting / request_permission / data_dir`），自带 `/health` `/request` `/dispatch` `/shutdown` 兼容旧宿主；`plugins/_sdk/README.md` + `selftest.py`（假宿主离线自检）。
+- **安卓桌面小部件**：新增 PlaybackWidget（封面 192px 圆角图、曲目信息、上一首 / 播放暂停 / 下一首），2 秒节流、息屏不刷、封面单线程 IO 落盘 + SharedPreferences 快照；按钮经 `getForegroundService` PendingIntent 直达 PlaybackService。
+- **播放与音源修复**：系统媒体面板切歌误变暂停（`player.wantPlaying` + 安卓 NEXT/PREV 先置 playing + 唤醒锁延迟释放 + `AbortError` 重试）；安卓音质声明改 v3 detail 真实数据（Hi-Res / 杜比不再虚标），`/music/load` 后按最高可播档二次取 URL；歌手页歌曲翻页补全（网易云 `artist_songs_page`、B 站 up 投稿翻页，前端「加载更多 / 全部加载 / 热门↔最新」）；gapless 切歌顿挫（先 `play()` 再渲染、旧元素延迟销毁、预取命中直接接力）；网易云插件在宿主托管模式下扫码登录后凭据回传链路修复。
+- **格式转换修复**：Hi-Res（>48kHz）转 OGG / WMA 失败——libvorbis 码率模式与 wmav2 硬上限 48kHz，现自动 `-ar 48000` 重采样；ffmpeg 面板 iframe 请求补 `X-Rad-Account-Token`（登录锁开启下面板不再「无响应」）。
+- **桌面端体验**：WebView2 首帧暗色底 + 品牌 splash 消除白屏；首次启动 OOBE 欢迎引导（三步说明 → 注册 → 就绪）；登录会话持久化（重启免登录）。
+- **许可证**：由 MIT 改为 **MITNC-1.1**（MIT + No Capture License，Source-Available，非 OSI 开源）。
+- **版本号**：`version.hpp` / Makefile / CMakeLists 回落值统一为 `0.22.0-canary`（安卓 versionCode `2200050`；发布流水线仍以 tag 为准）。
+
+### v0.21.2（`release` 频道 / 正式版）
+
+- 启动自动检测更新：打开桌面 / 安卓应用自动检测，发现新版本弹窗提醒（支持稍后提醒 / 忽略此版本 / 查看更新）；修复与版本页自动检查的竞态。
+- 安卓端更新：构建频道自动匹配、GitHub 不可达时自动回退 Gitee、原生弹窗提醒。
+- 私人 FM 与听歌报告自动偏好：无限续播引擎、喜欢 / 不感兴趣、从听歌报告与最近播放推导口味。
+- 网易云 / 哔哩哔哩播放记录上报（桌面 Python 插件与安卓内置插件同步支持）。
+- 安卓端补齐网易云封面 / 扫码登录 / 手机号登录 / 播放上报，插件能力与桌面对齐。
+- 发布说明新策略：新功能更新在前、关联 PR 引用随后、下载与选包提示在后（`release_notes.sh` 自动生成）。
+
+### v0.21.1-dev（`dev` 频道 / prerelease）
+
+- 私人 FM 页面与无限播放引擎、听歌报告自动偏好。
+- 网易云 / 哔哩哔哩播放记录上报（桌面与安卓内置插件同步支持）。
+- 安卓端补齐网易云封面 / 扫码 / 手机号登录 / 播放上报。
+- 修复音源统计拆分、Dock 拖动抽搐与回弹重播；自动检查更新与 dev/canary 累积订阅档位。
+
+### v0.21.0-canary.1（`canary` 频道 / prerelease）
+
+- 三套组件主题（MD3 Expressive / Miuix / Fluent 2）前端重构。
+- 主页双布局（规整 / 表现力 bento）、最近播放、听歌统计、明暗切换 Day-night 按钮。
+- 插件侧栏动态入口、全部功能与插件独立页、严格返回层级 + 安卓预测返回。
+- 竖屏 FlClash 风格悬浮 Dock（拖动预览切换、transform-only 动画）。
 
 ### v0.20.0（`release` 频道 / 正式版）
 
@@ -793,4 +875,4 @@ Open <http://127.0.0.1:8765/>. All endpoints return `{ "code": 0, "message": "ok
 
 ### License
 
-Licensed under the **MIT License**. See [`LICENSE`](LICENSE) for the full text.
+Licensed under the **MITNC-1.1 (MIT + No Capture License)**, a source-available license (not OSI open source). See [`LICENSE`](LICENSE) for the full text.

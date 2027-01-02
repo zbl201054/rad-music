@@ -278,6 +278,31 @@ function trackRowMarkup({index, title, artist, pic, duration, qualityHtml, actio
 
 // ---------------------------------------------------------------- 曲库
 export async function renderLibrary(root) {
+  // 曲库有账户属性：未向当前本地账户开放时不展示曲库内容
+  if (state.libraryBlocked) {
+    setTopbarActions('');
+    const owner = state.libraryOwnerName || '曲库所有者';
+    root.innerHTML = '<div class="empty library-blocked"><strong>当前曲库未向此账户开放</strong>' +
+      '<p>曲库所有者：' + esc(owner) + '。请让所有者在「设置 → 账号 → 曲库权限」中把曲库开放给当前账户后重试。</p>' +
+      '<div class="row" style="justify-content:center;margin-top:12px">' +
+        '<button class="btn primary" id="lib-goto-accounts">前往账号设置</button>' +
+        '<button class="btn ghost" id="lib-recheck-access">重新检查</button>' +
+      '</div></div>';
+    const go = $('#lib-goto-accounts', root);
+    if (go) go.addEventListener('click', () => { location.hash = '#settings/accounts'; });
+    const recheck = $('#lib-recheck-access', root);
+    if (recheck) recheck.addEventListener('click', async () => {
+      const status = await api('GET', '/music/accounts/status');
+      if (status.code === 0 && status.data) {
+        state.libraryAccess = status.data.library_access || 'none';
+        state.libraryBlocked = state.libraryAccess === 'none';
+        state.libraryOwnerName = status.data.library_owner_name || state.libraryOwnerName;
+      }
+      if (!state.libraryBlocked) { await loadLibrary(true); renderLibrary(root); }
+      else toast('曲库仍未向当前账户开放', 'warn');
+    });
+    return;
+  }
   const selectMode = librarySelectMode();
   setTopbarActions(
     '<button class="btn" id="lib-import">' + icon('upload', 16) + '导入</button>' +
@@ -2464,8 +2489,8 @@ function playlistTrackToItem(track) {
     album: '',
     duration: Number(track.duration) || 0,
     pic: track.pic || '',
-    quality: null,
-    qualities: [],
+    quality: track.quality || null,
+    qualities: Array.isArray(track.qualities) ? track.qualities : [],
     groupKey: track.group_key || '',
     songKey: '',
     sourceLabel: platformLabel(track.platform || 'local')
@@ -2514,6 +2539,7 @@ async function renderPlaylistDetail(root, id, opts = {}) {
   const filterInput = $('#pl-filter', root);
   const clearBtn = $('#pl-filter-clear', root);
   let visible = [];
+  let renderLimit = 300;
 
   const matchedTracks = () => {
     const needle = keyword.trim().toLowerCase();
@@ -2543,7 +2569,9 @@ async function renderPlaylistDetail(root, id, opts = {}) {
       tracksHost.innerHTML = '<div class="empty"><strong>没有匹配的歌曲</strong><span>换个关键词试试，或点「清空搜索」查看全部曲目。</span></div>';
       return;
     }
-    tracksHost.innerHTML = visible.map((track, index) =>
+    // 大歌单分页渲染：几千行一次性写进 DOM 会把整页卡住，先画前几百行，其余点按钮再续
+    const shown = visible.slice(0, Math.min(visible.length, renderLimit));
+    tracksHost.innerHTML = shown.map((track, index) =>
       '<div class="track-row" data-pl-row="' + index + '" title="双击播放">' +
         '<div class="track-index">' + (index + 1) + '</div>' +
         '<div class="track-cover">' + (coverMarkup(track.pic) || icon('music', 20)) + '</div>' +
@@ -2554,7 +2582,11 @@ async function renderPlaylistDetail(root, id, opts = {}) {
           '<button class="icon-btn" data-pl-track-remove="' + index + '" title="移出歌单">' + icon('minus', 17) + '</button>' +
         '</div>' +
         '<div class="track-duration">' + fmtDuration(track.duration) + '</div>' +
-      '</div>').join('');
+      '</div>').join('') +
+      (visible.length > shown.length
+        ? '<div class="row" style="justify-content:center;padding:12px 0">' +
+          '<button class="btn" data-pl-more>显示更多（已显示 ' + shown.length + ' / ' + visible.length + ' 首）</button></div>'
+        : '');
   };
 
   if (tracksHost) {
@@ -2563,6 +2595,8 @@ async function renderPlaylistDetail(root, id, opts = {}) {
       playQueue(visible.map(playlistTrackToItem), index);
     };
     tracksHost.addEventListener('click', async (event) => {
+      const moreBtn = event.target.closest('[data-pl-more]');
+      if (moreBtn) { renderLimit += 500; paintRows(); return; }
       const playBtn = event.target.closest('[data-pl-track-play]');
       if (playBtn) { playVisibleFrom(Number(playBtn.dataset.plTrackPlay)); return; }
       const removeBtn = event.target.closest('[data-pl-track-remove]');
@@ -2592,6 +2626,7 @@ async function renderPlaylistDetail(root, id, opts = {}) {
     let filterTimer = 0;
     filterInput.addEventListener('input', () => {
       keyword = filterInput.value;
+      renderLimit = 300;
       window.clearTimeout(filterTimer);
       filterTimer = window.setTimeout(paintRows, 80);
       if (clearBtn) clearBtn.hidden = !keyword.trim();
@@ -2601,12 +2636,14 @@ async function renderPlaylistDetail(root, id, opts = {}) {
       window.clearTimeout(filterTimer);
       filterInput.value = '';
       keyword = '';
+      renderLimit = 300;
       paintRows();
     });
   }
   if (clearBtn) {
     clearBtn.addEventListener('click', () => {
       keyword = '';
+      renderLimit = 300;
       if (filterInput) { filterInput.value = ''; filterInput.focus(); }
       paintRows();
     });
@@ -3818,6 +3855,8 @@ export async function renderArtist(root, params) {
   renderArtistDetail(root, data, platform, artistId);
 }
 
+const ARTIST_SONG_PAGE = 50;
+
 function renderArtistDetail(root, data, platform, artistId) {
   const id = artistBareId(platform, data.source_id || data.id || artistId);
   const name = data.name || '未知歌手';
@@ -3842,7 +3881,20 @@ function renderArtistDetail(root, data, platform, artistId) {
   if (data.music_count) stats.push('单曲 ' + data.music_count);
   if (data.mv_count) stats.push('MV ' + data.mv_count);
   const desc = data.brief_desc || '';
-  const songs = safeArray(data.hot_songs).map((song) => artistSongToItem(song));
+  const firstRaw = safeArray(data.hot_songs);
+  const songs = firstRaw.map((song) => artistSongToItem(song));
+  // 分页状态：歌手页支持「加载更多 / 全部歌曲 / 热门↔最新」，不再只显示接口第一页的几首
+  const listState = {
+    items: songs,
+    order: data.song_order === 'time' ? 'time' : 'hot',
+    nextOffset: (Number(data.hot_songs_offset) || 0) + firstRaw.length,
+    total: Number(data.hot_songs_total) || firstRaw.length,
+    hasMore: typeof data.has_more === 'boolean'
+      ? data.has_more
+      : ((Number(data.hot_songs_total) || firstRaw.length) > firstRaw.length),
+    loading: false,
+    mode: 'list'
+  };
   const isBili = platform === 'bilibili';
   const artistMid = data.mid || (isBili ? artistId : '');
   const mvSource = isBili ? 'bilibili' : mvSourceForArtist(platform);
@@ -3858,7 +3910,7 @@ function renderArtistDetail(root, data, platform, artistId) {
         (alias.length ? '<div class="artist-alias">' + alias.map((part) => '<span class="tag">' + esc(part) + '</span>').join('') + '</div>' : '') +
         (stats.length ? '<div class="artist-stats">' + stats.map((part) => '<span>' + esc(part) + '</span>').join('<span class="sep">·</span>') + '</div>' : '') +
         '<div class="artist-actions">' +
-          '<button class="btn primary" id="artist-playall">' + icon('play', 16) + '播放热门</button>' +
+          '<button class="btn primary" id="artist-playall">' + icon('play', 16) + '播放全部</button>' +
           '<button class="btn' + (fav ? ' fav-on' : '') + '" id="artist-fav">' + icon(fav ? 'heartFill' : 'heart', 16) + (fav ? '已收藏' : '收藏') + '</button>' +
         '</div>' +
       '</div>' +
@@ -3875,13 +3927,123 @@ function renderArtistDetail(root, data, platform, artistId) {
       '<div class="search-field">' + icon('search', 18) +
         '<input type="search" id="artist-song-search" placeholder="搜索 TA 的歌曲（歌名 / 关键词）" /></div>' +
       '<button class="btn" id="artist-song-go">搜索</button>' +
-      '<button class="chip-btn" id="artist-song-reset" hidden="true">返回热门</button>' +
+      '<button class="chip-btn" id="artist-song-reset" hidden="true">返回列表</button>' +
     '</div>' +
     '<div id="artist-songs"></div>' +
     (showMvTab ? '<div id="artist-mv" hidden></div>' : '');
 
+  const songHost = $('#artist-songs', root);
+
+  const paintSongs = () => {
+    if (!songHost) return;
+    const title = listState.order === 'time' ? '最新歌曲' : '热门歌曲';
+    const loaded = listState.items.length;
+    const totalText = listState.total > loaded ? ('已加载 ' + loaded + ' / 共 ' + listState.total + ' 首') : (loaded + ' 首');
+    let body;
+    if (!loaded && listState.loading) {
+      body = spinnerRow('加载歌曲…');
+    } else if (!loaded && !listState.hasMore) {
+      body = emptyState('没有歌曲', '这位歌手暂时没有可展示的歌曲。', 'music');
+    } else {
+      body = '<div class="track-list" id="artist-track-list">' +
+        listState.items.map((item, i) => songRow(item, i)).join('') + '</div>' +
+        (listState.hasMore
+          ? '<div class="row" style="justify-content:center;margin:16px 0">' +
+              '<button class="btn" id="artist-load-more"' + (listState.loading ? ' disabled' : '') + '>' +
+              (listState.loading ? '加载中…' : ('加载更多（还有 ' + Math.max(0, listState.total - loaded) + ' 首）')) +
+              '</button>' +
+              ((listState.total - loaded > ARTIST_SONG_PAGE && loaded < 1000)
+                ? '<button class="btn" id="artist-load-all"' + (listState.loading ? ' disabled' : '') + '>全部加载</button>'
+                : '') +
+            '</div>'
+          : '');
+    }
+    songHost.innerHTML =
+      '<div class="section-head" style="margin-top:18px">' +
+        '<h2>' + esc(title) + '</h2>' +
+        '<span class="sub">' + totalText + '</span>' +
+        '<span class="artist-order" style="margin-left:auto;display:inline-flex;gap:6px">' +
+          '<button class="chip-btn' + (listState.order === 'hot' ? ' active' : '') + '" data-artist-order="hot">热门</button>' +
+          '<button class="chip-btn' + (listState.order === 'time' ? ' active' : '') + '" data-artist-order="time">最新</button>' +
+        '</span>' +
+      '</div>' + body;
+    const trackList = $('#artist-track-list', songHost);
+    if (trackList) bindSongRows(trackList, listState.items);
+    $$('[data-artist-order]', songHost).forEach((button) => {
+      button.addEventListener('click', () => {
+        const next = button.dataset.artistOrder === 'time' ? 'time' : 'hot';
+        if (next === listState.order && listState.items.length) return;
+        listState.mode = 'list';
+        listState.order = next;
+        listState.bulk = false;
+        listState.generation = (listState.generation || 0) + 1;
+        listState.loading = false;
+        listState.items = [];
+        listState.nextOffset = 0;
+        listState.total = 0;
+        listState.hasMore = true;
+        loadPage();
+      });
+    });
+    const more = $('#artist-load-more', songHost);
+    if (more) more.addEventListener('click', () => loadPage());
+    const loadAll = $('#artist-load-all', songHost);
+    if (loadAll) loadAll.addEventListener('click', () => {
+      listState.bulk = true;
+      loadPage();
+    });
+  };
+
+  const loadPage = async () => {
+    if (listState.loading || !listState.hasMore) return;
+    listState.loading = true;
+    paintSongs();
+    const gen = listState.generation || 0;
+    const result = await api('POST', '/music/request', {
+      source: platform, op: 'get_artist',
+      params: {
+        id: artistId, item_id: artistId,
+        song_offset: listState.nextOffset, song_limit: ARTIST_SONG_PAGE,
+        song_order: listState.order, album_limit: 0
+      }
+    });
+    // 请求期间切换了排序 / 重新加载：丢弃旧响应，别把旧顺序的页追加到新列表里
+    if ((listState.generation || 0) !== gen) return;
+    listState.loading = false;
+    if (result.code !== 0) {
+      listState.bulk = false;
+      toast(errText(result), 'error');
+      if (!listState.items.length) listState.hasMore = false;
+      paintSongs();
+      return;
+    }
+    const pageData = (result.data && result.data.result) || result.data || {};
+    const raw = safeArray(pageData.hot_songs);
+    const added = raw.map((song) => artistSongToItem(song));
+    listState.items = listState.items.concat(added);
+    listState.nextOffset += raw.length;
+    const pageTotal = Number(pageData.hot_songs_total) || 0;
+    if (pageTotal > 0) listState.total = pageTotal;
+    else if (listState.total < listState.items.length) listState.total = listState.items.length;
+    if (!raw.length) listState.hasMore = false;
+    else if (typeof pageData.has_more === 'boolean') listState.hasMore = pageData.has_more;
+    else listState.hasMore = listState.nextOffset < listState.total;
+    if (listState.nextOffset >= listState.total && listState.total > 0) listState.hasMore = false;
+    paintSongs();
+    if (listState.bulk) {
+      if (!listState.hasMore) { listState.bulk = false; return; }
+      if (listState.items.length >= 1000) {
+        listState.bulk = false;
+        toast('已连续加载 1000 首，更多歌曲请点「加载更多」');
+        paintSongs();
+        return;
+      }
+      setTimeout(loadPage, 20);
+    }
+  };
+
   $('#artist-playall', root).addEventListener('click', () => {
-    if (songs.length) playQueue(songs, 0);
+    if (listState.items.length) playQueue(listState.items, 0);
     else toast('没有可播放的歌曲');
   });
   const favButton = $('#artist-fav', root);
@@ -3891,13 +4053,15 @@ function renderArtistDetail(root, data, platform, artistId) {
     favButton.innerHTML = icon(now ? 'heartFill' : 'heart', 16) + (now ? '已收藏' : '收藏');
   });
 
-  const songHost = $('#artist-songs', root);
-  renderArtistSongs(songHost, songs, '热门歌曲');
+  if (songs.length) paintSongs();
+  else if (listState.hasMore) loadPage();
+  else paintSongs();
 
   const searchInput = $('#artist-song-search', root);
   const doSearch = () => {
     const query = String(searchInput.value || '').trim();
     if (!query) return;
+    listState.mode = 'search';
     searchArtistSongs(songHost, data, platform, query);
     $('#artist-song-reset', root).hidden = false;
   };
@@ -3906,7 +4070,9 @@ function renderArtistDetail(root, data, platform, artistId) {
   $('#artist-song-reset', root).addEventListener('click', () => {
     searchInput.value = '';
     $('#artist-song-reset', root).hidden = true;
-    renderArtistSongs(songHost, songs, '热门歌曲');
+    listState.mode = 'list';
+    if (listState.items.length) paintSongs();
+    else loadPage();
   });
 
   // MV 标签切换：首次切到 MV 时才加载

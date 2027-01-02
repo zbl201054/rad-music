@@ -1713,6 +1713,8 @@ html[data-ui="fluent"] .exp-page .exp-hero .exp-cta-sub { color: var(--exp-sub-t
 .stats-head h2 { margin: 0; font-size: 22px; font-weight: 700; letter-spacing: -.2px; }
 .stats-head p { margin: 3px 0 0; font-size: 12.5px; color: var(--md-on-surface-variant); }
 .stats-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.stats-sync-state { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--md-on-surface-variant); padding: 5px 10px; border-radius: 999px; background: var(--md-surface-container); border: 1px solid color-mix(in srgb, var(--md-outline-variant) 60%, transparent); white-space: nowrap; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+.stats-sync-state svg { flex: none; opacity: .8; }
 .stats-overview { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
 .stats-kpi { display: flex; flex-direction: column; gap: 4px; padding: 16px 18px; border-radius: var(--shape-xl); background: var(--md-surface-container-low); border: 1px solid color-mix(in srgb, var(--md-outline-variant) 70%, transparent); min-width: 0; }
 .stats-kpi-top { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--md-on-surface-variant); font-weight: 500; }

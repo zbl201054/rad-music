@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 
+#include "radmusic/accounts.hpp"
 #include "radmusic/crypto.hpp"
 #include "radmusic/groupkey.hpp"
 #include "radmusic/http.hpp"
@@ -370,16 +371,30 @@ bool remote_source_ping(const std::string& endpoint, int timeout_ms) {
 
 void set_plugin_dispatch_hook(PluginDispatchHook hook) { dispatch_hook() = std::move(hook); }
 
+namespace {
+thread_local bool g_plugin_account_bypass = false;
+}
+bool plugin_account_bypass() { return g_plugin_account_bypass; }
+void set_plugin_account_bypass(bool bypass) { g_plugin_account_bypass = bypass; }
+
 Result<json::Value> plugin_request(const std::string& pakagename, const std::string& endpoint,
                                    std::string_view op, const json::Value& params, int timeout_ms,
                                    const std::string& start_hint) {
+    // 宿主账户系统：把当前本地账户选中的插件账户凭据通过 params._host_account 下发给插件，
+    // 插件不再自己保存 Cookie / Token（宿主托管模式）。未装配账户系统时原样透传。
+    json::Value forwarded_params = params;
+    if (!g_plugin_account_bypass) {
+        if (AccountStore* store = account_store(); store != nullptr) {
+            forwarded_params = store->augment_plugin_params(pakagename, op, params);
+        }
+    }
     // 优先走 pluginapi（插件注册了会话就说明它是新协议插件）；
     // 插件没注册（旧插件 / 进程刚起来还没注册）时退回 endpoint 直连。
     if (auto hook = dispatch_hook(); hook && !pakagename.empty()) {
-        auto forwarded = hook(pakagename, op, params, timeout_ms);
+        auto forwarded = hook(pakagename, op, forwarded_params, timeout_ms);
         if (forwarded.status().code != ErrorCode::NotReady) return forwarded;
     }
-    return remote_plugin_call(endpoint, op, params, timeout_ms, start_hint);
+    return remote_plugin_call(endpoint, op, forwarded_params, timeout_ms, start_hint);
 }
 
 std::shared_ptr<ISourcePlugin> make_remote_source(RemoteSourceOptions options) {

@@ -2,6 +2,10 @@
 // 统计页（#stats）、主页「最近听过」「本周听了」卡片、最近播放页（#recent）共用这里的记录。
 const RECENT_KEY = 'radmusic.recentPlayed';
 const STATS_KEY = 'radmusic.listenStats';
+const OWN_KEY = 'radmusic.statsOwn';          // 本设备的贡献账本（跨设备同步用）
+const DIRTY_KEY = 'radmusic.statsDirtyAt';    // 最近一次统计变化的时间戳（触发推送）
+const RESET_KEY = 'radmusic.statsResetAt';    // 本端清空统计的标记（同步时让服务端移除本设备贡献）
+const DEVICE_KEY = 'radmusic.deviceId';       // 本设备的稳定同步标识
 const RECENT_MAX = 30;
 const HISTORY_MAX_DAYS = 180;
 const TRACK_MAX = 60;
@@ -290,6 +294,9 @@ export function noteListenDelta(seconds, item = null, date = new Date()) {
     track.seconds = round1(track.seconds + add);
     bumpArtists(state, item, { seconds: add });
     bumpSource(state, item, { seconds: add });
+    bumpOwn(item, date, { seconds: add });
+  } else {
+    bumpOwn(null, date, { seconds: add });
   }
   saveState(state);
   return state;
@@ -306,6 +313,9 @@ export function notePlayStarted(item = null, date = new Date()) {
     ensureTrack(state, item).plays += 1;
     bumpArtists(state, item, { plays: 1 });
     bumpSource(state, item, { plays: 1 });
+    bumpOwn(item, date, { plays: 1 });
+  } else {
+    bumpOwn(null, date, { plays: 1 });
   }
   saveState(state);
   return state;
@@ -314,6 +324,13 @@ export function notePlayStarted(item = null, date = new Date()) {
 export function clearListenStats(date = new Date()) {
   const state = emptyStats(date);
   writeJson(STATS_KEY, state);
+  // 跨设备同步：本设备的贡献一并清零，下次同步带 reset 标记让服务端移除
+  writeJson(OWN_KEY, emptyOwn());
+  touchDirty();
+  const ls = syncStore();
+  if (ls) {
+    try { ls.setItem(RESET_KEY, String(date.getTime())); } catch (error) { /* 忽略 */ }
+  }
   return state;
 }
 
@@ -428,6 +445,7 @@ export function noteTrackStart(item, date = new Date()) {
   list.unshift(entry);
   const trimmed = list.slice(0, RECENT_MAX);
   writeJson(RECENT_KEY, trimmed);
+  touchDirty();
   return trimmed;
 }
 
@@ -473,4 +491,248 @@ export function statTrackToPlayItem(entry) {
     sourceLabel: entry.sourceLabel || '',
     hidden: false,
   };
+}
+
+// ---------------------------------------------------------------- 跨设备同步（手机端 ↔ 电脑端）
+// 每台设备维护一份「自己的贡献」账本（OWN_KEY）：同步时整体推给服务端，
+// 服务端按 device_id 分桶替换（幂等，重复推送不会翻倍），再返回合并后的全量状态，
+// 由 applyRemoteState() 回填本地 —— 两端统计页看到的是同一份听歌报告。
+
+function syncStore() {
+  try { return window.localStorage; } catch (error) { return null; }
+}
+
+function emptyOwn() {
+  return { days: {}, tracks: {}, artists: {}, sources: {} };
+}
+
+/** 本设备的稳定同步标识（浏览器 / WebView 内随机生成一次并持久化） */
+export function getDeviceId() {
+  const ls = syncStore();
+  if (!ls) return 'web-unknown';
+  try {
+    let id = ls.getItem(DEVICE_KEY);
+    if (!id) {
+      id = 'web-' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+      ls.setItem(DEVICE_KEY, id);
+    }
+    return id;
+  } catch (error) { return 'web-unknown'; }
+}
+
+/** 设备展示名（同步状态里区分手机 / 电脑） */
+export function deviceLabel() {
+  try {
+    if (/Android|iPhone|iPad|Mobile/i.test(navigator.userAgent || '')) return '手机端';
+  } catch (error) { /* 忽略 */ }
+  return '电脑端';
+}
+
+function touchDirty() {
+  const ls = syncStore();
+  if (!ls) return;
+  try { ls.setItem(DIRTY_KEY, String(Date.now())); } catch (error) { /* 忽略 */ }
+}
+
+/** 最近一次统计变化的时间戳（stats-sync 用它判断有没有新数据要推） */
+export function syncDirtyAt() {
+  const ls = syncStore();
+  if (!ls) return 0;
+  try { return Number(ls.getItem(DIRTY_KEY)) || 0; } catch (error) { return 0; }
+}
+
+function loadOwn() {
+  const raw = readJson(OWN_KEY, null);
+  const own = emptyOwn();
+  if (!raw || typeof raw !== 'object') return own;
+  for (const bucket of ['days', 'tracks', 'artists', 'sources']) {
+    const source = raw[bucket];
+    if (!source || typeof source !== 'object') continue;
+    for (const [key, value] of Object.entries(source)) {
+      if (!key || !value || typeof value !== 'object') continue;
+      own[bucket][String(key).slice(0, 400)] = {
+        plays: Math.floor(clampNum(value.plays)),
+        seconds: round1(clampNum(value.seconds)),
+      };
+    }
+  }
+  return own;
+}
+
+function saveOwn(own) {
+  // 账本也做裁剪，避免长期使用后同步载荷无限膨胀（服务端还有一道上限）
+  const weight = (entry) => (Number(entry && entry.plays) || 0) * 90 + (Number(entry && entry.seconds) || 0);
+  pruneMap(own.tracks, 120, weight);
+  pruneMap(own.artists, 200, weight);
+  pruneMap(own.sources, 24, weight);
+  const historyKeys = Object.keys(own.days).sort();
+  if (historyKeys.length > 200) {
+    for (const key of historyKeys.slice(0, historyKeys.length - 200)) delete own.days[key];
+  }
+  writeJson(OWN_KEY, own);
+}
+
+function trackMetaOf(item) {
+  const it = item || {};
+  return {
+    title: trimText(it.title || it.name || '(未知标题)', 120),
+    artist: trimText(it.artist || '', 120),
+    pic: trimText(it.pic || '', PIC_MAX),
+    platform: trimText(it.platform || '', 32),
+    itemId: trimText(it.itemId || '', 120),
+    sha: trimText(it.sha || '', 80),
+    duration: Math.max(0, Math.round(Number(it.duration) || 0)),
+    quality: it.quality ? trimText(it.quality, 32) : null,
+    sourceLabel: normalizeSourceLabel(it.sourceLabel),
+  };
+}
+
+// 首次同步前的一次性迁移：把已有本地统计整体视为本设备的贡献
+function ensureOwn(date) {
+  const existing = readJson(OWN_KEY, null);
+  if (existing && typeof existing === 'object') return loadOwn();
+  const own = emptyOwn();
+  const state = loadState(date);
+  for (const [key, value] of Object.entries(state.history)) {
+    if (value.seconds > 0 || value.plays > 0) own.days[key] = { plays: value.plays, seconds: value.seconds };
+  }
+  for (const [key, value] of Object.entries(state.tracks)) {
+    own.tracks[key] = { ...trackMetaOf(value), plays: value.plays, seconds: value.seconds };
+  }
+  for (const [key, value] of Object.entries(state.artists)) {
+    own.artists[key] = { plays: value.plays, seconds: value.seconds };
+  }
+  for (const [key, value] of Object.entries(state.sources)) {
+    own.sources[key] = { plays: value.plays, seconds: value.seconds };
+  }
+  saveOwn(own);
+  return own;
+}
+
+// 累计本设备的贡献（与本地统计 L 同步增长）
+function bumpOwn(item, date, { plays = 0, seconds = 0 } = {}) {
+  if (!plays && !seconds) return;
+  const own = ensureOwn(date);
+  const dk = dayKey(date);
+  const day = own.days[dk] || (own.days[dk] = { plays: 0, seconds: 0 });
+  day.plays += plays;
+  day.seconds = round1(day.seconds + seconds);
+  if (item && typeof item === 'object') {
+    const tk = itemKey(item);
+    const track = own.tracks[tk] || (own.tracks[tk] = { plays: 0, seconds: 0 });
+    track.plays += plays;
+    track.seconds = round1(track.seconds + seconds);
+    Object.assign(track, trackMetaOf(item));   // 元数据随时刷新（封面补全等）
+    for (const name of splitArtists(item.artist)) {
+      const artist = own.artists[name] || (own.artists[name] = { plays: 0, seconds: 0 });
+      artist.plays += plays;
+      artist.seconds = round1(artist.seconds + seconds);
+    }
+    const label = sourceOf(item);
+    if (label) {
+      const source = own.sources[label] || (own.sources[label] = { plays: 0, seconds: 0 });
+      source.plays += plays;
+      source.seconds = round1(source.seconds + seconds);
+    }
+  }
+  saveOwn(own);
+  touchDirty();
+}
+
+/** 组装同步推送载荷（本设备的贡献 + 最近播放；stats-sync.js 消费） */
+export function exportListenStatsPayload(date = new Date()) {
+  const own = ensureOwn(date);
+  const payload = {
+    device_id: getDeviceId(),
+    device_name: deviceLabel(),
+    days: own.days,
+    tracks: own.tracks,
+    artists: own.artists,
+    sources: own.sources,
+    recent: readRecent(),
+  };
+  const ls = syncStore();
+  if (ls) {
+    try { if (ls.getItem(RESET_KEY)) payload.reset = true; } catch (error) { /* 忽略 */ }
+  }
+  return payload;
+}
+
+/** 同步成功后清除「本端已清空」标记（stats-sync.js 调用） */
+export function markStatsSynced() {
+  const ls = syncStore();
+  if (!ls) return;
+  try { ls.removeItem(RESET_KEY); } catch (error) { /* 忽略 */ }
+}
+
+// 把服务端返回的合并状态整体回填本地（本地视图 = 各设备贡献之和）
+export function applyRemoteState(remote, date = new Date()) {
+  if (!remote || typeof remote !== 'object') return loadState(date);
+  const raw = {
+    v: 2,
+    week: weekKey(date),
+    history: {},
+    tracks: remote.tracks && typeof remote.tracks === 'object' ? remote.tracks : {},
+    artists: remote.artists && typeof remote.artists === 'object' ? remote.artists : {},
+    sources: remote.sources && typeof remote.sources === 'object' ? remote.sources : {},
+  };
+  const history = remote.days && typeof remote.days === 'object' ? remote.days : {};
+  for (const [key, value] of Object.entries(history)) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(key) || !value || typeof value !== 'object') continue;
+    const seconds = round1(clampNum(value.seconds));
+    const plays = Math.floor(clampNum(value.plays));
+    if (seconds > 0 || plays > 0) raw.history[key] = { seconds, plays };
+  }
+  const state = sanitizeState(raw, date);
+
+  // 周聚合与累计值从合并后的 history 重新推导
+  const monday = parseDayKey(weekKey(date));
+  state.week = weekKey(date);
+  state.seconds = 0;
+  state.plays = 0;
+  state.days = [0, 0, 0, 0, 0, 0, 0];
+  let totalSeconds = 0;
+  let totalPlays = 0;
+  for (const [key, value] of Object.entries(state.history)) {
+    totalSeconds = round1(totalSeconds + value.seconds);
+    totalPlays += value.plays;
+  }
+  if (monday) {
+    for (let i = 0; i < 7; i++) {
+      const d = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + i);
+      const entry = state.history[dayKey(d)];
+      if (!entry) continue;
+      state.days[i] = round1(entry.seconds);
+      state.seconds = round1(state.seconds + entry.seconds);
+      state.plays += entry.plays;
+    }
+  }
+  state.totalSeconds = totalSeconds;
+  state.totalPlays = totalPlays;
+  saveState(state);
+
+  // 最近播放：取服务端合并后的列表（两端按 playedAt 统一）
+  if (Array.isArray(remote.recent)) {
+    const list = remote.recent
+      .filter((it) => it && typeof it === 'object' && (it.title || it.name))
+      .map((it) => ({
+        key: it.key || [it.platform || '', it.itemId || '', it.sha || '', it.title || ''].join('|'),
+        platform: it.platform || 'local',
+        itemId: String(it.itemId || ''),
+        sha: it.sha || '',
+        title: it.title || it.name,
+        artist: it.artist || '',
+        album: it.album || '',
+        pic: it.pic || '',
+        duration: Number(it.duration) || 0,
+        quality: it.quality || null,
+        qualities: Array.isArray(it.qualities) ? it.qualities : [],
+        sourceLabel: it.sourceLabel || '',
+        playedAt: Number(it.playedAt) || 0,
+      }))
+      .sort((a, b) => b.playedAt - a.playedAt)
+      .slice(0, RECENT_MAX);
+    writeJson(RECENT_KEY, list);
+  }
+  return state;
 }

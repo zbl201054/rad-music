@@ -41,6 +41,18 @@ struct RemoteSourceOptions {
 // 创建一个把请求转发给插件进程的播放源
 std::shared_ptr<ISourcePlugin> make_remote_source(RemoteSourceOptions options);
 
+// 局域网远程插件调用：临时关闭「宿主插件账户凭据注入」，避免远程调用方借用主机已登录的
+// 插件账号（Cookie 等）。在当前线程内生效，离开作用域自动恢复。
+bool plugin_account_bypass();
+void set_plugin_account_bypass(bool bypass);
+struct ScopedPluginAccountBypass {
+    bool previous = false;
+    ScopedPluginAccountBypass() : previous(plugin_account_bypass()) { set_plugin_account_bypass(true); }
+    ~ScopedPluginAccountBypass() { set_plugin_account_bypass(previous); }
+    ScopedPluginAccountBypass(const ScopedPluginAccountBypass&) = delete;
+    ScopedPluginAccountBypass& operator=(const ScopedPluginAccountBypass&) = delete;
+};
+
 // 宿主 → 插件的转发钩子（由 pluginapi 提供）。返回 NotReady(1055) 时调用方会退回 endpoint 直连，
 // 这样尚未迁移到 pluginapi 的旧插件仍然可用。
 using PluginDispatchHook = std::function<Result<json::Value>(const std::string& pakagename,

@@ -10,7 +10,7 @@
   <a href="https://github.com/zbl201054/rad-music/network/members"><img alt="Forks" src="https://img.shields.io/github/forks/zbl201054/rad-music"></a>
   <a href="https://github.com/zbl201054/rad-music/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/zbl201054/rad-music/total"></a>
   <a href="https://github.com/zbl201054/rad-music/issues"><img alt="Issues" src="https://img.shields.io/github/issues/zbl201054/rad-music"></a>
-  <a href="https://github.com/zbl201054/rad-music/blob/main/LICENSE"><img alt="License" src="https://img.shields.io/github/license/zbl201054/rad-music"></a>
+  <a href="https://github.com/the-shop/mitnc/blob/v1.1/LICENSE"><img alt="License: MITNC-1.1" src="https://img.shields.io/badge/License-MITNC--1.1-red.svg"></a>
   <a href="https://github.com/zbl201054/rad-music/actions/workflows/build.yml"><img alt="CI Build" src="https://img.shields.io/github/actions/workflow/status/zbl201054/rad-music/build.yml?label=ci"></a>
 </p>
 
@@ -149,7 +149,7 @@ Linux / macOS 用 `make`/`cmake` 即可，产物名不带 `.exe`。改过 `.hpp`
 
 ### 许可证
 
-MIT。详见 [LICENSE](LICENSE)。
+[MITNC-1.1](https://github.com/the-shop/mitnc)（MIT + No Capture License，Source-Available，非 OSI 开源协议）。除许可证中定义的 Excluded Party 外，可自由使用、修改、分发与商用，须保留版权与许可声明。详见 [LICENSE](LICENSE)。
 
 ---
 
@@ -165,4 +165,4 @@ Rad Music is a self-hostable music library that unifies local files and online s
 Prebuilt packages: [GitHub Releases](https://github.com/zbl201054/rad-music/releases/tag/v0.20.0) · [Gitee mirror](https://gitee.com/bolin2010/rad-music/releases).  
 Architecture, API, data format, plugins, tests and the full changelog live in [Technical.md](Technical.md).
 
-Licensed under the [MIT License](LICENSE).
+Licensed under [MITNC-1.1](LICENSE) (MIT + No Capture License, source-available, not OSI open source).

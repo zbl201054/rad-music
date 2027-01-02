@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <system_error>
 #include <thread>
@@ -505,20 +506,45 @@ std::vector<MetaPath> MetaCache::broken_paths() const {
     return out;
 }
 
+// ---------------------------------------------------------------- MetaCache 内存索引
+
+namespace {
+const char kLookupSep = '\x1f';
+
+std::string meta_path_lookup_key(const MetaPath& path) {
+    return path.song_key + kLookupSep + path.quality_key;
+}
+
+std::string platform_lookup_key(const std::string& platform, const std::string& item_id) {
+    return platform + kLookupSep + item_id;
+}
+}  // namespace
+
 std::optional<MetaPath> MetaCache::find_by_sha(std::string_view sha) const {
     if (sha.empty()) return std::nullopt;
-    for (const auto& [path, base] : list_all_with_paths()) {
-        if (base.sha == sha) return path;
-    }
-    return std::nullopt;
+    const std::string key(sha);
+    std::lock_guard<std::mutex> lookup_lock(lookup_mutex_);
+    if (!lookup_ready_) rebuild_lookup_locked();
+    auto it = lookup_by_sha_.find(key);
+    if (it != lookup_by_sha_.end()) return it->second;
+    // 索引里没有：可能是外部改动（迁移 / 手工写入）。重建一次再查，仍没有再放弃。
+    rebuild_lookup_locked();
+    it = lookup_by_sha_.find(key);
+    if (it == lookup_by_sha_.end()) return std::nullopt;
+    return it->second;
 }
 
 std::optional<MetaPath> MetaCache::find_by_platform_id(std::string_view platform,
                                                        std::string_view item_id) const {
-    for (const auto& [path, base] : list_all_with_paths()) {
-        if (base.platform == platform && base.item_id == item_id) return path;
-    }
-    return std::nullopt;
+    const std::string key = platform_lookup_key(std::string(platform), std::string(item_id));
+    std::lock_guard<std::mutex> lookup_lock(lookup_mutex_);
+    if (!lookup_ready_) rebuild_lookup_locked();
+    auto it = lookup_by_platform_id_.find(key);
+    if (it != lookup_by_platform_id_.end()) return it->second;
+    rebuild_lookup_locked();
+    it = lookup_by_platform_id_.find(key);
+    if (it == lookup_by_platform_id_.end()) return std::nullopt;
+    return it->second;
 }
 
 std::optional<MetaPath> MetaCache::find_by_group_quality(std::string_view group_key_value,
@@ -554,6 +580,8 @@ Result<PutOutcome> MetaCache::put(const BaseInfo& base, ConflictPolicy policy) {
     if (!target.valid()) {
         return Result<PutOutcome>::failure(ErrorCode::MetaPathMismatch, "无法推导缓存路径");
     }
+    // 写入与 sha/platform 索引更新保持原子（查找线程只读索引，不能看到半更新的状态）
+    std::lock_guard<std::mutex> lookup_lock(lookup_mutex_);
 
     // ---- 全局唯一性：同 sha ----
     for (const auto& [path, existing] : list_all_with_paths()) {
@@ -589,6 +617,7 @@ Result<PutOutcome> MetaCache::put(const BaseInfo& base, ConflictPolicy policy) {
                 Status w = write_text_file_atomic(paths_.meta_dir(target), paths_.meta_file(target),
                                                   incoming.to_json().dump(2));
                 if (!w.ok()) return Result<PutOutcome>(w);
+                index_apply_locked(target, incoming);
                 return Result<PutOutcome>::success(PutOutcome{WriteAction::Overwritten, incoming, target});
             }
             if (existing.to_json().dump() == incoming.to_json().dump()) {
@@ -610,6 +639,7 @@ Result<PutOutcome> MetaCache::put(const BaseInfo& base, ConflictPolicy policy) {
             Status w = write_text_file_atomic(paths_.meta_dir(target), paths_.meta_file(target),
                                               merged.to_json().dump(2));
             if (!w.ok()) return Result<PutOutcome>(w);
+            index_apply_locked(target, merged);
             return Result<PutOutcome>::success(PutOutcome{WriteAction::Merged, merged, target});
         }
 
@@ -626,12 +656,14 @@ Result<PutOutcome> MetaCache::put(const BaseInfo& base, ConflictPolicy policy) {
             Status w = write_text_file_atomic(paths_.meta_dir(target), paths_.meta_file(target),
                                               merged.to_json().dump(2));
             if (!w.ok()) return Result<PutOutcome>(w);
+            index_apply_locked(target, merged);
             return Result<PutOutcome>::success(PutOutcome{WriteAction::Merged, merged, target});
         }
         // Overwrite
         Status w = write_text_file_atomic(paths_.meta_dir(target), paths_.meta_file(target),
                                           incoming.to_json().dump(2));
         if (!w.ok()) return Result<PutOutcome>(w);
+        index_apply_locked(target, incoming);
         return Result<PutOutcome>::success(PutOutcome{WriteAction::Overwritten, incoming, target});
     }
 
@@ -639,6 +671,7 @@ Result<PutOutcome> MetaCache::put(const BaseInfo& base, ConflictPolicy policy) {
     Status w = write_text_file_atomic(paths_.meta_dir(target), paths_.meta_file(target),
                                       incoming.to_json().dump(2));
     if (!w.ok()) return Result<PutOutcome>(w);
+    index_apply_locked(target, incoming);
     return Result<PutOutcome>::success(PutOutcome{WriteAction::Created, incoming, target});
 }
 
@@ -648,7 +681,13 @@ Status MetaCache::write_direct(const MetaPath& path, const BaseInfo& base) {
     if (!path.valid()) return Status(ErrorCode::MetaPathMismatch, "缓存路径非法");
     Status consistent = validate_path(path, base);
     if (!consistent.ok()) return consistent;
-    return write_text_file_atomic(paths_.meta_dir(path), paths_.meta_file(path), base.to_json().dump(2));
+    Status written = write_text_file_atomic(paths_.meta_dir(path), paths_.meta_file(path),
+                                            base.to_json().dump(2));
+    if (written.ok()) {
+        std::lock_guard<std::mutex> lookup_lock(lookup_mutex_);
+        index_apply_locked(path, base);
+    }
+    return written;
 }
 
 Status MetaCache::erase(const MetaPath& path) {
@@ -660,6 +699,10 @@ Status MetaCache::erase(const MetaPath& path) {
     }
     std::filesystem::remove_all(dir, ec);
     if (ec) return Status(ErrorCode::RequestFailed, "删除失败: " + path_to_utf8(dir) + " (" + ec.message() + ")");
+    {
+        std::lock_guard<std::mutex> lookup_lock(lookup_mutex_);
+        index_remove_locked(path);
+    }
     return Status::success();
 }
 
@@ -673,7 +716,63 @@ size_t MetaCache::clear_all() {
     }
     // 清理暂存残留
     std::filesystem::remove_all(paths_.meta_staging(), ec);
+    {
+        std::lock_guard<std::mutex> lookup_lock(lookup_mutex_);
+        lookup_by_sha_.clear();
+        lookup_by_platform_id_.clear();
+        lookup_path_to_sha_.clear();
+        lookup_ready_ = true;
+    }
     return removed;
+}
+
+void MetaCache::rebuild_lookup_locked() const {
+    lookup_by_sha_.clear();
+    lookup_by_platform_id_.clear();
+    lookup_path_to_sha_.clear();
+    for (const auto& entry : list_all_with_paths()) {
+        const MetaPath& path = entry.first;
+        const BaseInfo& base = entry.second;
+        lookup_path_to_sha_[meta_path_lookup_key(path)] = base.sha;
+        if (!base.sha.empty() && lookup_by_sha_.find(base.sha) == lookup_by_sha_.end()) {
+            lookup_by_sha_.emplace(base.sha, path);
+        }
+        const std::string pid_key = platform_lookup_key(base.platform, base.item_id);
+        if (lookup_by_platform_id_.find(pid_key) == lookup_by_platform_id_.end()) {
+            lookup_by_platform_id_.emplace(pid_key, path);
+        }
+    }
+    lookup_ready_ = true;
+}
+
+void MetaCache::index_apply_locked(const MetaPath& path, const BaseInfo& base) {
+    if (!lookup_ready_) return;   // 下次查找会从磁盘整体重建
+    const std::string path_key = meta_path_lookup_key(path);
+    // 同一路径被新内容覆盖：先摘掉旧 sha / platform:id 的映射
+    const auto previous = lookup_path_to_sha_.find(path_key);
+    if (previous != lookup_path_to_sha_.end()) {
+        const auto old_sha = lookup_by_sha_.find(previous->second);
+        if (old_sha != lookup_by_sha_.end() && old_sha->second == path) lookup_by_sha_.erase(old_sha);
+        for (auto it = lookup_by_platform_id_.begin(); it != lookup_by_platform_id_.end();) {
+            it = (it->second == path) ? lookup_by_platform_id_.erase(it) : std::next(it);
+        }
+    }
+    lookup_path_to_sha_[path_key] = base.sha;
+    if (!base.sha.empty()) lookup_by_sha_[base.sha] = path;
+    lookup_by_platform_id_[platform_lookup_key(base.platform, base.item_id)] = path;
+}
+
+void MetaCache::index_remove_locked(const MetaPath& path) {
+    if (!lookup_ready_) return;
+    const std::string path_key = meta_path_lookup_key(path);
+    const auto existing = lookup_path_to_sha_.find(path_key);
+    if (existing == lookup_path_to_sha_.end()) return;
+    const auto old_sha = lookup_by_sha_.find(existing->second);
+    if (old_sha != lookup_by_sha_.end() && old_sha->second == path) lookup_by_sha_.erase(old_sha);
+    lookup_path_to_sha_.erase(existing);
+    for (auto it = lookup_by_platform_id_.begin(); it != lookup_by_platform_id_.end();) {
+        it = (it->second == path) ? lookup_by_platform_id_.erase(it) : std::next(it);
+    }
 }
 
 size_t MetaCache::count() const { return list_all_with_paths().size(); }

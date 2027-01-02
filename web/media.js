@@ -71,6 +71,11 @@ function buildState() {
     };
   }
   const playing = !!player.playing;
+  // 切歌解析期间 playing 已经是 false（旧音频先停了），但用户意图仍是播放：
+  // 这一小段必须继续报 playing —— 否则锁屏/通知会闪成「暂停」，安卓端还会因此
+  // 释放唤醒锁，锁屏状态下后续解析与起播被系统挂起，表现就是「切歌后停住不播」。
+  const switching = !!player.loading && !!player.wantPlaying;
+  const active = playing || switching;
   const duration = Number(player.duration) || 0;
   const position = Math.max(0, Number(player.position) || 0);
   // 队列里只有一首歌时，列表循环 / 随机 仍然允许「下一首」（会重播或重新洗牌）
@@ -78,7 +83,7 @@ function buildState() {
     (player.queue.length === 1 && (player.loop === 'all' || player.loop === 'one' || player.shuffle)));
   return {
     has: 1,
-    state: playing ? 'playing' : 'paused',
+    state: active ? 'playing' : 'paused',
     title: current.title || '',
     artist: current.artist || '',
     album: current.album || '',

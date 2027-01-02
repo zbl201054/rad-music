@@ -114,6 +114,7 @@ adb install -r dist/android/radmusic-<版本>-arm64.apk
 | `LocalServer.java` | 拉起 / 停止原生服务端进程、解压 `assets/web` 与插件清单、端口探活、失败自诊断 |
 | `ServerService.java` | 前台服务 + 常驻通知（带「切换服务器」入口），保证后台不被回收 |
 | `PlaybackService.java` | 系统媒体服务：MediaSession + MediaStyle 媒体通知（锁屏 / 蓝牙按键 / 小米超级岛），封面、进度与播放控制 |
+| `PlaybackWidget.java` / `PlaybackWidgetProvider.java` | 桌面小部件：正在播放的封面 / 歌名 / 进度条 + 上一首 / 播放暂停 / 下一首；按钮复用 `PlaybackService` 的指令链路 |
 | `MediaBridge.java` | 系统按钮 → `window.RadMusicMedia.command(...)` 的窄桥（只持有 WebView 弱引用） |
 | `UpdateClient.java` | 查 GitHub / Gitee Releases、版本比较、系统下载器下载 APK、拉起系统安装器 |
 
@@ -141,6 +142,19 @@ adb install -r dist/android/radmusic-<版本>-arm64.apk
   例如 `0.14.1`=1401090、`0.14.1-canary.1`=1401051、`0.15.0-dev.1`=1500001），
   同签名可覆盖安装；回退到大版本号更低的包时系统会拦（这是 Android 的规则，不是 bug）；
 - **「打开所在文件夹」**：Android 没有这个概念，接口返回不支持。
+
+### 桌面小部件
+
+长按桌面 → 小工具 / 桌面小部件 → 添加「Rad Music（正在播放）」：
+
+- 显示封面缩略图、歌名、歌手、播放进度条，以及上一首 / 播放暂停 / 下一首三个按钮；
+- 按钮的 PendingIntent 直接指向 `PlaybackService` 的 `play/pause/prev/next` action，和通知栏、
+  锁屏按钮走同一条 `MediaBridge` 指令链路，点击后先本地翻转状态立即反馈，再由页面推回准确状态；
+- 点小部件本体打开 App。没有播放曲目时显示「点按打开 Rad Music，开始播放」；
+- 性能约定：只有换歌 / 播放状态 / 封面变化才完整重建 RemoteViews 并写入
+  `SharedPreferences("radmusic_widget")`；纯进度变化 2 秒最多一次、息屏不刷、只用
+  `partiallyUpdateAppWidget` 局部更新进度条；封面缩到 192px 圆角后跨进程传递（避免 Binder 上限），
+  落盘到 `files/widget_cover.png` 由单独的守护线程 `widget-cover` 完成，服务被杀后重挂小部件仍能显示上次状态。
 
 ## 已知限制
 

@@ -30,8 +30,13 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLDecoder;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
 
 /**
  * 系统媒体服务：把 WebView 里的播放状态映射成 Android MediaSession。
@@ -98,8 +103,30 @@ public class PlaybackService extends Service {
      */
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
-    // 主线程读、封面线程写：必须用并发容器，普通 HashMap 在多线程下会损坏
-    private final Map<String, Bitmap> artworkCache = new java.util.concurrent.ConcurrentHashMap<>();
+    // 主线程读、封面线程写：普通 HashMap 在多线程下会损坏；
+    // 又因为长时播放会把封面一路累积在内存里，这里用访问序 LinkedHashMap 做 LRU，
+    // 超过上限自动淘汰最久没用的（一张 512px 封面约 1MB，16 张 ≈ 16MB）。
+    private static final int ARTWORK_CACHE_MAX = 16;
+    private final Map<String, Bitmap> artworkCache = Collections.synchronizedMap(
+            new LinkedHashMap<String, Bitmap>(ARTWORK_CACHE_MAX + 1, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Bitmap> eldest) {
+                    return size() > ARTWORK_CACHE_MAX;
+                }
+            });
+    /**
+     * 封面下载专用线程池（独立于主线程与 WebView 解码线程）。
+     * 2 个线程：一首歌的封面在下载时，下一首的封面可以并行开始，不会被上一条慢连接堵死；
+     * 守护线程随进程退出，不阻止系统回收。
+     */
+    private final ExecutorService artworkExecutor = Executors.newFixedThreadPool(2, new ThreadFactory() {
+        @Override
+        public Thread newThread(Runnable runnable) {
+            Thread thread = new Thread(runnable, "media-artwork");
+            thread.setDaemon(true);
+            return thread;
+        }
+    });
     /** 上次下载失败的封面 URL → 失败时间。失败后短时间内别再重试，避免每 700ms 一个下载线程。 */
     private final Map<String, Long> coverFailedAt = new java.util.concurrent.ConcurrentHashMap<>();
     private static final long COVER_RETRY_MS = 5 * 60 * 1000L;
@@ -151,11 +178,13 @@ public class PlaybackService extends Service {
 
             @Override
             public void onSkipToNext() {
+                reflectCommand(MediaBridge.ACTION_NEXT);
                 MediaBridge.command(PlaybackService.this, MediaBridge.ACTION_NEXT, 0);
             }
 
             @Override
             public void onSkipToPrevious() {
+                reflectCommand(MediaBridge.ACTION_PREV);
                 MediaBridge.command(PlaybackService.this, MediaBridge.ACTION_PREV, 0);
             }
 
@@ -238,7 +267,9 @@ public class PlaybackService extends Service {
 
     @Override
     public void onDestroy() {
+        main.removeCallbacks(releaseLocksTask);
         releaseRuntimeLocks();
+        artworkExecutor.shutdownNow();
         try {
             unregisterReceiver(noisyReceiver);
         } catch (Throwable ignored) {
@@ -315,6 +346,56 @@ public class PlaybackService extends Service {
         }
     }
 
+    /**
+     * 桌面小部件挂载 / 重建时调用（AppWidgetProvider.onUpdate 在主线程）。
+     * 服务活着就用内存里的实时状态强制刷一遍小部件（包括新加的那一个），返回 true；
+     * 服务没起来时返回 false，由调用方读 SharedPreferences 里的上次快照渲染。
+     */
+    static boolean syncWidgetNow(Context context) {
+        final PlaybackService service = instance;
+        if (service == null) return false;
+        final Context app = context == null ? service.getApplicationContext()
+                : context.getApplicationContext();
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            PlaybackService current = instance;
+            if (current == null) {
+                PlaybackWidget.refresh(app);
+                return false;
+            }
+            current.pushWidgetState(true);
+            return true;
+        }
+        service.main.post(new Runnable() {
+            @Override
+            public void run() {
+                PlaybackService current = instance;
+                if (current == null) {
+                    PlaybackWidget.refresh(app);
+                    return;
+                }
+                current.pushWidgetState(true);
+            }
+        });
+        return true;
+    }
+
+    /** 把当前状态推给桌面小部件（主线程；小部件内部自己节流，不会每次重绘） */
+    private void pushWidgetState(boolean force) {
+        try {
+            final boolean active = hasTrack && !stopped;
+            final boolean widgetPlaying = active && playing;
+            if (force) {
+                PlaybackWidget.forceUpdate(this, active, widgetPlaying, title, artist,
+                        positionMs, durationMs, artwork);
+            } else {
+                PlaybackWidget.update(this, active, widgetPlaying, title, artist,
+                        positionMs, durationMs, artwork);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "更新桌面小部件失败", t);
+        }
+    }
+
     // ------------------------------------------------------------ 状态解析 / 应用
 
     private void parse(String payload) {
@@ -387,11 +468,19 @@ public class PlaybackService extends Service {
         } else if (MediaBridge.ACTION_TOGGLE.equals(action)) {
             playing = !playing;
             changed = true;
+        } else if (MediaBridge.ACTION_NEXT.equals(action) || MediaBridge.ACTION_PREV.equals(action)) {
+            // 系统按钮切歌的预期是「切过去接着放」：先把状态立成播放中，页面解析期间
+            // 继续持有唤醒锁 / Wi-Fi 锁，锁屏状态下后台才能完成解析并起播。
+            playing = true;
+            changed = true;
         }
         if (changed) applyStateToSystem();
     }
 
     private void applyStateToSystem() {
+        // 小部件先刷：即使服务马上要停（stopped），也要让它切回「空闲」状态，
+        // 不能停在上一首的标题和播放图标上。
+        pushWidgetState(false);
         if (session == null || stopped) return;
 
         // 先把封面准备好，再看要不要重建 metadata。
@@ -441,9 +530,20 @@ public class PlaybackService extends Service {
      * 按当前状态持有 / 释放 CPU 与 Wi-Fi 锁。
      * 熄屏后如果不持有 PARTIAL_WAKE_LOCK，WebView 的解码线程会被省电策略挂起，
      * 声音就会一顿一顿；Wi-Fi 同理，在线音源会在分段请求处超时断流。
+     *
+     * 暂停后延迟一小段时间再释放：切歌瞬间状态可能短暂落到 paused（旧歌停了、新歌还在解析），
+     * 立刻放锁会让锁屏状态下的 CPU / Wi-Fi 休眠，后面的 /music/load 与起播就再也起不来。
      */
+    private final Runnable releaseLocksTask = new Runnable() {
+        @Override
+        public void run() {
+            if (!playing || !hasTrack || stopped) releaseRuntimeLocks();
+        }
+    };
+
     private void syncRuntimeLocks() {
         final boolean needed = playing && hasTrack && !stopped;
+        main.removeCallbacks(releaseLocksTask);
         if (needed) {
             try {
                 if (wakeLock == null) {
@@ -460,7 +560,12 @@ public class PlaybackService extends Service {
                     WifiManager wifi = (WifiManager) getApplicationContext()
                             .getSystemService(Context.WIFI_SERVICE);
                     if (wifi != null) {
-                        wifiLock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "RadMusic:stream");
+                        // Android 10+ 用 LOW_LATENCY：同样不断 Wi-Fi，但功耗和延迟优于 HIGH_PERF，
+                        // 长时间播放更省电、更稳。
+                        int mode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                                ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                                : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                        wifiLock = wifi.createWifiLock(mode, "RadMusic:stream");
                         wifiLock.setReferenceCounted(false);
                     }
                 }
@@ -469,7 +574,7 @@ public class PlaybackService extends Service {
                 Log.w(TAG, "获取播放锁失败", t);
             }
         } else {
-            releaseRuntimeLocks();
+            main.postDelayed(releaseLocksTask, 15000L);
         }
     }
 
@@ -619,7 +724,14 @@ public class PlaybackService extends Service {
     }
 
     private void stopMedia() {
+        main.removeCallbacks(releaseLocksTask);
         releaseRuntimeLocks();
+        // 停止后小部件回到空闲态（不再显示上一首的歌名和播放按钮）
+        try {
+            PlaybackWidget.update(this, false, false, "", "", 0, 0, null);
+        } catch (Throwable ignored) {
+            // 小部件宿主异常不影响停止流程
+        }
         if (session != null) {
             session.setPlaybackState(new PlaybackState.Builder()
                     .setState(PlaybackState.STATE_STOPPED, 0, 0f)
@@ -657,30 +769,42 @@ public class PlaybackService extends Service {
         if (url.equals(loadingCover)) return;
         loadingCover = url;
         final String target = url;
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                Bitmap bitmap = downloadArtwork(target);
-                if (bitmap == null) {
-                    if (target.equals(loadingCover)) loadingCover = "";
-                    coverFailedAt.put(target, System.currentTimeMillis());
-                    return;
-                }
-                artworkCache.put(target, bitmap);
-                coverFailedAt.remove(target);
-                main.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (!target.equals(coverUrl)) return;   // 已经切歌
-                        loadingCover = "";
-                        artwork = bitmap;
-                        if (session == null || stopped) return;
-                        lastAppliedCover = "";   // 让 applyStateToSystem 重新写一次带封面的 metadata
-                        applyStateToSystem();
+        // 用独立线程池而不是每次 new Thread：切歌频繁时不会反复创建/销毁线程，
+        // 两条封面下载也能并行（旧的慢连接不阻塞新歌封面）。
+        try {
+            artworkExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    if (!target.equals(loadingCover) || !target.equals(coverUrl)) {
+                        // 排队期间已经切到别的歌了：这张封面不再需要
+                        if (target.equals(loadingCover)) loadingCover = "";
+                        return;
                     }
-                });
-            }
-        }, "media-artwork").start();
+                    Bitmap bitmap = downloadArtwork(target);
+                    if (bitmap == null) {
+                        if (target.equals(loadingCover)) loadingCover = "";
+                        coverFailedAt.put(target, System.currentTimeMillis());
+                        return;
+                    }
+                    artworkCache.put(target, bitmap);
+                    coverFailedAt.remove(target);
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!target.equals(coverUrl)) return;   // 已经切歌
+                            loadingCover = "";
+                            artwork = bitmap;
+                            if (session == null || stopped) return;
+                            lastAppliedCover = "";   // 让 applyStateToSystem 重新写一次带封面的 metadata
+                            applyStateToSystem();
+                        }
+                    });
+                }
+            });
+        } catch (Throwable t) {
+            // 服务销毁后线程池已关闭
+            if (url.equals(loadingCover)) loadingCover = "";
+        }
     }
 
     private static Bitmap downloadArtwork(String url) {

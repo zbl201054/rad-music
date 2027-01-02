@@ -37,12 +37,14 @@
 #include "radmusic/api.hpp"
 #include "radmusic/cache.hpp"
 #include "radmusic/collections.hpp"
+#include "radmusic/dependency.hpp"
 #include "radmusic/download.hpp"
 #include "radmusic/engine.hpp"
 #include "radmusic/groupkey.hpp"
 #include "radmusic/http.hpp"
 #include "radmusic/identify.hpp"
 #include "radmusic/import.hpp"
+#include "radmusic/lan.hpp"
 #include "radmusic/log.hpp"
 #include "radmusic/lyrics.hpp"
 #include "radmusic/merge.hpp"
@@ -52,6 +54,7 @@
 #include "radmusic/pluginapi.hpp"
 #include "radmusic/rdp.hpp"
 #include "radmusic/remote_source.hpp"
+#include "radmusic/accounts.hpp"
 #include "radmusic/settings.hpp"
 #include "radmusic/storage.hpp"
 #include "radmusic/update.hpp"
@@ -79,6 +82,13 @@ struct Options {
     // pluginapi 服务（pluginapi.md 8.1）：宿主内独立线程 + 独立回环端口
     bool pluginapi_enabled = true;
     uint16_t pluginapi_port = 8730;
+    // 局域网开放（lan.hpp）：默认按 <root>/lan/config.json 决定是否开启；
+    // 命令行参数可临时覆盖（不写入配置文件）
+    bool lan_disabled = false;
+    bool lan_port_set = false;
+    uint16_t lan_port = 0;
+    bool lan_host_set = false;
+    std::string lan_host;
 };
 
 // 重启状态：被请求时把 true，poll 循环检测到就拉一份新进程再退出
@@ -188,6 +198,18 @@ Options parse_args(int argc, char** argv) {
             options.plugin_dirs.push_back(next("--plugin-dir"));
         } else if (arg == "--no-plugin-autostart") {
             options.plugin_autostart = false;
+        } else if (arg == "--no-lan") {
+            options.lan_disabled = true;
+        } else if (arg == "--lan-port") {
+            options.lan_port = static_cast<uint16_t>(std::atoi(next("--lan-port").c_str()));
+            options.lan_port_set = options.lan_port > 0;
+            if (!options.lan_port_set) {
+                std::fprintf(stderr, "--lan-port 需要 1-65535 的端口号\n");
+                std::exit(2);
+            }
+        } else if (arg == "--lan-host") {
+            options.lan_host = next("--lan-host");
+            options.lan_host_set = !options.lan_host.empty();
         } else if (arg == "--pluginapi-port") {
             options.pluginapi_port = static_cast<uint16_t>(std::atoi(next("--pluginapi-port").c_str()));
         } else if (arg == "--no-pluginapi") {
@@ -196,6 +218,7 @@ Options parse_args(int argc, char** argv) {
             std::printf("用法: radmusic_server [--root <dir>] [--host IP] [--port N] [--web <dir>] [--demo]\n"
                         "                      [--plugin-dir <dir>] [--no-plugin-autostart]\n"
                         "                      [--pluginapi-port N] [--no-pluginapi]\n"
+                        "                      [--lan-port N] [--lan-host IP] [--no-lan]\n"
                         "                      [--io-timeout ms]\n"
                         "                      [--log-level trace|debug|info|warn|error|off]\n"
                         "                      [--log-file <path>] [--no-log-console]\n");
@@ -618,6 +641,20 @@ PluginApi*& plugin_api() {
     return api;
 }
 
+// 插件运行依赖管理器（main 里装配；idle hook 推进安装，插件门控查 Python 是否就绪）
+DependencyManager*& dependency_manager() {
+    static DependencyManager* manager = nullptr;
+    return manager;
+}
+
+// 是否有启用的 Python 插件（决定启动时是否需要检测 Python 3）
+bool has_python_plugin(const PluginRegistry& plugins) {
+    for (const auto& manifest : plugins.manifests()) {
+        if (plugins.is_enabled(manifest.id) && command_uses_python(manifest.command)) return true;
+    }
+    return false;
+}
+
 // 注册一个已扫描到的插件：清单 → 注册表（音源还要包一层 RemoteSourcePlugin）→ 待拉起队列
 bool register_plugin_entry(const LibraryPaths& paths, PluginRegistry& plugins, const SettingsStore& settings,
                            PluginManifest manifest, const std::string& dir) {
@@ -731,59 +768,79 @@ int load_plugins(const Options& options, const LibraryPaths& paths, PluginRegist
 // 推进一个待就绪插件（由 idle hook 每轮调用一次）：
 //   Probe → 已注册 pluginapi 会话（新协议插件）或 /health 探活成功即视为就绪；否则尝试拉起；
 //   Wait  → 每轮检查一次，直到起来或超出预算（15 秒）。
+// 依赖未安装的 Python 插件不拉起（CreateProcess 找不到 python 会直接失败并把它踢出队列），
+// 留在队列里等自动安装 / 手动安装后的重新检测；同一轮里其它不依赖 Python 的插件照常推进。
 // 单轮最多阻塞 120ms，插件再慢也只影响它自己，不会把 HTTP 服务拖住。
 void step_plugin_autostart() {
     auto& queue = pending_plugins();
     if (queue.empty()) return;
-    PendingPlugin& item = queue.front();
-    PluginApi* api = plugin_api();
-    const std::string id = item.id;
-    const std::string endpoint = item.endpoint;
+    for (size_t index = 0; index < queue.size(); ++index) {
+        PendingPlugin& item = queue[index];
+        const std::string id = item.id;
+        const std::string endpoint = item.endpoint;
 
-    const bool registered = api != nullptr && api->has_session(id);
-    if (registered || (!endpoint.empty() && remote_source_ping(endpoint, 120))) {
-        if (item.stage == PendingPlugin::Stage::Probe && !endpoint.empty() && !registered) {
-            // 端口上已有健康实例（上次运行留下的，或用户自己起的）：记住它，退出时请求它一起关掉，
-            // 否则它会变成没人管的孤儿进程。
-            remember_adopted_plugin(endpoint);
+        if (item.stage == PendingPlugin::Stage::Probe && command_uses_python(item.command)) {
+            DependencyManager* deps = dependency_manager();
+            if (deps == nullptr || !deps->python_ready()) {
+                if (deps != nullptr) deps->detect_if_needed();
+                continue;   // 依赖未就绪：先跳过，等安装完成 / 重新检测后再拉起
+            }
         }
-        RM_LOG_INFO("plugins", "插件已就绪 " + id + (registered ? "（pluginapi 已注册）" : "（" + endpoint + "）"));
-        queue.erase(queue.begin());
-        return;
-    }
-    if (item.stage == PendingPlugin::Stage::Probe) {
-        if (!plugin_autostart_enabled() || item.command.empty()) {
-            RM_LOG_WARN("plugins", "插件未就绪 " + id + "，已注册但请求会失败；请手动启动插件进程");
-            queue.erase(queue.begin());
+
+        PluginApi* api = plugin_api();
+        const bool registered = api != nullptr && api->has_session(id);
+        if (registered || (!endpoint.empty() && remote_source_ping(endpoint, 120))) {
+            if (item.stage == PendingPlugin::Stage::Probe && !endpoint.empty() && !registered) {
+                // 端口上已有健康实例（上次运行留下的，或用户自己起的）：记住它，退出时请求它一起关掉，
+                // 否则它会变成没人管的孤儿进程。
+                remember_adopted_plugin(endpoint);
+            }
+            RM_LOG_INFO("plugins", "插件已就绪 " + id + (registered ? "（pluginapi 已注册）" : "（" + endpoint + "）"));
+            queue.erase(queue.begin() + static_cast<std::ptrdiff_t>(index));
             return;
         }
-        std::vector<std::pair<std::string, std::string>> env;
-        if (api != nullptr) {
-            const std::string token = api->issue_token(id);
-            env = {
-                {"RAD_PLUGINAPI_URL", api->url()},
-                {"RAD_PLUGINAPI_TOKEN", token},
-                {"RAD_PLUGIN_PAKAGENAME", id},
-                {"RAD_PLUGIN_DIR", item.cwd},
-                {"RAD_PLUGIN_DATA_DIR", item.data_dir},
-                {"RAD_PLUGIN_LOG_DIR", (std::filesystem::path(item.data_dir) / "logs").u8string()},
-                {"RAD_HOST_VERSION", version_string()},
-                {"RAD_PLUGIN_API_VERSION", "1"},
-            };
+        if (item.stage == PendingPlugin::Stage::Probe) {
+            if (!plugin_autostart_enabled() || item.command.empty()) {
+                RM_LOG_WARN("plugins", "插件未就绪 " + id + "，已注册但请求会失败；请手动启动插件进程");
+                queue.erase(queue.begin() + static_cast<std::ptrdiff_t>(index));
+                return;
+            }
+            std::vector<std::string> command = item.command;
+            if (command_uses_python(command)) {
+                DependencyManager* deps = dependency_manager();
+                if (deps == nullptr || !deps->python_ready()) continue;   // 上面已门控，这里兜底
+                // 用检测到的解释器绝对路径启动：桌面壳与终端的 PATH 可能不同
+                command[0] = deps->python_executable();
+            }
+            // 宿主托管账号：插件不再读写本地 cookie.txt，凭据随每次请求由宿主下发
+            std::vector<std::pair<std::string, std::string>> env = {{"RAD_ACCOUNT_MODE", "host"}};
+            if (api != nullptr) {
+                const std::string token = api->issue_token(id);
+                env.push_back({"RAD_PLUGINAPI_URL", api->url()});
+                env.push_back({"RAD_PLUGINAPI_TOKEN", token});
+                env.push_back({"RAD_PLUGIN_PAKAGENAME", id});
+                env.push_back({"RAD_PLUGIN_DIR", item.cwd});
+                env.push_back({"RAD_PLUGIN_DATA_DIR", item.data_dir});
+                env.push_back({"RAD_PLUGIN_LOG_DIR", (std::filesystem::path(item.data_dir) / "logs").u8string()});
+                env.push_back({"RAD_HOST_VERSION", version_string()});
+                env.push_back({"RAD_PLUGIN_API_VERSION", "1"});
+            }
+            const std::string log_dir = (std::filesystem::path(item.data_dir) / "logs").u8string();
+            if (spawn_plugin_process(command, item.cwd, endpoint, env, log_dir)) {
+                item.stage = PendingPlugin::Stage::Wait;
+                item.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+            } else {
+                RM_LOG_WARN("plugins", "插件拉起失败 " + id + "，已注册但请求会失败");
+                queue.erase(queue.begin() + static_cast<std::ptrdiff_t>(index));
+            }
+            return;
         }
-        const std::string log_dir = (std::filesystem::path(item.data_dir) / "logs").u8string();
-        if (spawn_plugin_process(item.command, item.cwd, endpoint, env, log_dir)) {
-            item.stage = PendingPlugin::Stage::Wait;
-            item.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-        } else {
-            RM_LOG_WARN("plugins", "插件拉起失败 " + id + "，已注册但请求会失败");
-            queue.erase(queue.begin());
+        // Wait 阶段：每轮只看队首等待中的插件，未到期限就等下一轮（不重复探活后面的插件）
+        if (std::chrono::steady_clock::now() >= item.deadline) {
+            RM_LOG_WARN("plugins", "插件拉起后 15 秒内没就绪 " + id + "，已注册但请求会失败");
+            queue.erase(queue.begin() + static_cast<std::ptrdiff_t>(index));
         }
         return;
-    }
-    if (std::chrono::steady_clock::now() >= item.deadline) {
-        RM_LOG_WARN("plugins", "插件拉起后 15 秒内没就绪 " + id + "，已注册但请求会失败");
-        queue.erase(queue.begin());
     }
 }
 
@@ -1041,6 +1098,20 @@ int main(int argc, char** argv) {
     // 设置页持久化（<root>/settings.json）：主题 / 音质偏好 / 视频源 / 插件启用状态
     SettingsStore settings_store(paths);
     settings_store.load();
+    // 宿主账户系统（本地账户 / 插件账户 / 曲库归属）
+    AccountStore account_store(paths);
+    if (auto loaded_accounts = account_store.load(); !loaded_accounts.ok()) {
+        RM_LOG_WARN("accounts", "账户数据加载失败（按空账户启动）: " + loaded_accounts.message);
+    }
+    set_account_store(&account_store);
+
+    // 局域网开放服务（独立监听端口 / 局域网账号与访问范围 / 设备与访问记录 / 客户端连接）
+    LanService lan_service(paths);
+    if (auto loaded_lan = lan_service.load(); !loaded_lan.ok()) {
+        RM_LOG_WARN("lan", "局域网配置加载失败（按默认配置启动）: " + loaded_lan.message);
+    }
+    lan_service.apply_cli_overrides(options.lan_disabled, options.lan_port_set, options.lan_port,
+                                    options.lan_host_set, options.lan_host);
 
     PluginRegistry plugins;
     if (options.demo) {
@@ -1048,6 +1119,11 @@ int main(int argc, char** argv) {
     }
     // 插件清单只读文件，很快，先加载；探活 / 拉起子进程由 idle hook 在服务跑起来之后逐轮推进。
     load_plugins(options, paths, plugins, settings_store);
+
+    // 插件运行依赖（Python 3）：自动安装包落在数据根下（<root>/deps/python），不污染系统环境。
+    // 检测放在日志初始化之后（日志可用才记得下检测结果），仍然早于 HTTP 服务与插件拉起。
+    DependencyManager dependencies(paths.root);
+    dependency_manager() = &dependencies;
 
     CoreEngine engine(paths, plugins);
 
@@ -1181,6 +1257,10 @@ int main(int argc, char** argv) {
     }
     RM_LOG_INFO("server", "服务启动中：root=" + paths.root.u8string() + " port=" + std::to_string(options.port));
 
+    // 打开应用时先检测插件运行依赖（Python 3）：缺失时暂缓拉起 Python 插件，
+    // 由界面提示是否自动下载（/music/dependencies）；安装完成后 idle hook 自动续跑插件队列。
+    if (has_python_plugin(plugins)) dependencies.detect();
+
     ApiDispatcher dispatcher(paths, plugins, engine, meta, index);
     dispatcher.set_cache(&cache);
     dispatcher.set_downloads(&downloads);
@@ -1190,6 +1270,15 @@ int main(int argc, char** argv) {
     dispatcher.set_albums(&albums);
     dispatcher.set_mvs(&mvs);
     dispatcher.set_settings(&settings_store);
+    dispatcher.set_dependencies(&dependencies);
+    dispatcher.set_accounts(&account_store);
+    dispatcher.set_lan(&lan_service);
+    // 局域网远程下载完成后：把临时文件导入本机曲库（失败由下载任务记录原因）
+    lan_service.set_import_callback([&dispatcher](const std::string& abs_path, const std::string& filename) {
+        ApiResponse imported = dispatcher.import_local_file(abs_path, filename);
+        if (imported.ok()) return Status::success();
+        return Status(imported.code, imported.message);
+    });
     dispatcher.set_merge(&merges);
     dispatcher.set_source_priority({"radish", "netease", "demo"});
     {
@@ -1311,23 +1400,30 @@ int main(int argc, char** argv) {
     server.set_io_timeout_ms(options.io_timeout_ms);
     const std::string web_root = options.web.empty() ? detect_web_root() : options.web;
     if (!web_root.empty()) server.set_static_root(web_root);
+    // 局域网独立端口：监听控制接到 HttpServer（第二监听 socket，只接 /lan/ 接口）
+    lan_service.set_listener_hooks(
+        [&server](const std::string& host, uint16_t port) { return server.bind_lan_listener(host, port); },
+        [&server]() { server.close_lan_listener(); },
+        [&server]() { return server.lan_port(); });
 
     // 下载队列驱动（单线程模型）：主循环每次空闲时推进一个排队任务，
     // 否则任务只会停在 queued 永不执行（前端表现为“下载无法进行”）。
     downloads.on_done = [&downloads](const DownloadTask&) { downloads.save(); };
     downloads.on_failed = [&downloads](const DownloadTask&) { downloads.save(); };
     server.set_idle_hook(
-        [&downloads, &migrator, &updater, &server, &plugin_service, &plugins]() {
+        [&downloads, &migrator, &updater, &server, &plugin_service, &plugins, &dependencies, &lan_service]() {
             plugin_service.drain();                    // 插件 → 宿主的 pluginapi 请求（主线程执行）
             for (const auto& pkg : plugin_service.sweep_sessions(30000)) {
                 // 心跳断了：标记崩溃隔离（调用该插件返回 1013），等用户重启或下次启动重连
                 plugins.mark_crashed(pkg);
                 RM_LOG_WARN("plugins", "插件 30 秒未心跳，已标记为未响应：" + pkg);
             }
+            dependencies.step();                       // 依赖（Python 3）下载 / 解压分片推进
             step_plugin_autostart();                   // 插件探活 / 拉起分步推进（每轮一个插件一步）
             if (downloads.step()) downloads.save();
             if (migrator.active()) migrator.step();   // 数据迁移分片推进（复制并保留旧数据）
             if (updater) updater->step();              // 检查更新 / 分片下载更新包（Android 未装配）
+            lan_service.step();                        // 局域网：设备心跳超时检测 / 客户端心跳 / 远程下载分片
             if (restart_requested.load()) {
                 RM_LOG_WARN("server", "收到重启请求，正在退出当前进程...");
                 server.stop();
@@ -1345,7 +1441,25 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // 局域网独立端口按配置启动（失败只记录日志并显示在管理页，不影响主服务）
+    if (lan_service.config().enabled) lan_service.start_listener();
     print_banner(options, paths, plugins, server.bound_address(), web_root, log_file);
+    {
+        const LanConfig& lan_cfg = lan_service.config();
+        if (lan_service.listener_running()) {
+            const uint16_t lan_port = lan_service.bound_port();
+            std::printf("  局域网开放: 已启用（端口 %u，接口 http://<本机IP>:%u/lan/v1）\n",
+                        static_cast<unsigned>(lan_port), static_cast<unsigned>(lan_port));
+            for (const auto& ip : LanService::local_ipv4_addresses()) {
+                std::printf("              http://%s:%u\n", ip.c_str(), static_cast<unsigned>(lan_port));
+            }
+        } else if (lan_cfg.enabled) {
+            std::printf("  局域网开放: 已启用但监听失败：%s\n", lan_service.listener_error().c_str());
+        } else {
+            std::printf("  局域网开放: 未开启（设置 → 局域网 或 --lan-port 开启）\n");
+        }
+        std::fflush(stdout);
+    }
     server.serve_forever(500);
     // 退出前收掉插件进程：它们是独立进程（Python / node），不主动关就会一直挂在后台
     // 占内存和端口。纯重启（数据迁移 / 手动重启）例外 —— 新实例会认领还在跑的插件。

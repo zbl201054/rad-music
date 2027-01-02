@@ -601,6 +601,10 @@ def netease_failure_note(code, fee=0):
 
 
 COOKIE_FILE = os.path.join(HERE, "cookie.txt")
+# 宿主托管账号模式（RAD_ACCOUNT_MODE=host）：
+# 凭据由宿主账户系统保存，随每次请求通过 params._host_account 下发；
+# 插件不再读写本地 cookie.txt，登录成功后把凭据放进 credential 字段回传宿主落库。
+HOST_MANAGED = os.environ.get("RAD_ACCOUNT_MODE", "").strip().lower() == "host"
 COOKIE_ATTRS = {"path", "domain", "expires", "max-age", "secure", "httponly",
                 "samesite", "version", "comment", "priority"}
 
@@ -663,7 +667,9 @@ class CookieJar(object):
 
 
 def save_cookie_file(text):
-    """原子写入 cookie.txt（先写 .tmp 再替换），失败只记录不抛"""
+    """原子写入 cookie.txt（先写 .tmp 再替换），失败只记录不抛；宿主托管模式下不写盘"""
+    if HOST_MANAGED:
+        return True
     body = str(text or "").strip()
     tmp = COOKIE_FILE + ".tmp"
     try:
@@ -708,6 +714,15 @@ class NeteaseClient(object):
     @property
     def cookie(self):
         return self.cookies.to_string()
+
+    def apply_host_account(self, cookie):
+        """宿主下发的插件账户凭据：替换内存 Cookie 罐并失效账号相关缓存"""
+        global HOST_MANAGED
+        HOST_MANAGED = True
+        text = str(cookie or "").strip()
+        if text != self.cookies.to_string():
+            self.cookies.replace(text)
+            self.invalidate_account_dependent()
 
     # ------------------------------------------------------------ HTTP
     def _headers(self):
@@ -943,6 +958,8 @@ class NeteaseClient(object):
                 "cookie_saved": self._persist_cookie(),
                 "login": account,
             })
+            if HOST_MANAGED:
+                data["credential"] = self.cookies.to_string()
         return data
 
     def login_cookie(self, cookie):
@@ -969,6 +986,8 @@ class NeteaseClient(object):
             "logged_in": True,
             "cookie_saved": self._persist_cookie(),
         })
+        if HOST_MANAGED:
+            data["credential"] = self.cookies.to_string()
         return data
 
     def login_phone(self, phone, password="", captcha="", country_code="86"):
@@ -1010,6 +1029,8 @@ class NeteaseClient(object):
             "logged_in": account["logged_in"],
             "cookie_saved": self._persist_cookie(),
         })
+        if HOST_MANAGED:
+            data["credential"] = self.cookies.to_string()
         return data
 
     def logout(self):
@@ -1020,12 +1041,13 @@ class NeteaseClient(object):
             log("调用 /api/logout 失败（忽略）: %s" % error.message)
         self.cookies.clear()
         removed = False
-        try:
-            if os.path.exists(COOKIE_FILE):
-                os.remove(COOKIE_FILE)
-                removed = True
-        except OSError as error:
-            log("删除 cookie.txt 失败: %s" % error)
+        if not HOST_MANAGED:
+            try:
+                if os.path.exists(COOKIE_FILE):
+                    os.remove(COOKIE_FILE)
+                    removed = True
+            except OSError as error:
+                log("删除 cookie.txt 失败: %s" % error)
         self.invalidate_account_dependent()
         return {
             "platform": "netease",
@@ -1039,7 +1061,9 @@ class NeteaseClient(object):
         text = self.cookies.to_string()
         names = self.cookies.names()
         account = self.account_cached() or {}
-        if str(os.environ.get("RAD_NETEASE_COOKIE", "")).strip():
+        if HOST_MANAGED:
+            source = "宿主账户"
+        elif str(os.environ.get("RAD_NETEASE_COOKIE", "")).strip():
             source = "环境变量 RAD_NETEASE_COOKIE"
         elif os.path.exists(COOKIE_FILE) and os.path.getsize(COOKIE_FILE) > 0:
             source = "cookie.txt"
@@ -1204,6 +1228,8 @@ class NeteaseClient(object):
         text = self.cookies.to_string()
         if not self.cookies.get("MUSIC_U"):
             return False
+        if HOST_MANAGED:
+            return True   # 宿主托管：凭据由宿主账户系统加密保管
         saved = save_cookie_file(text)
         if saved:
             log("登录凭据已写入 cookie.txt")
@@ -1266,10 +1292,18 @@ class NeteaseClient(object):
     # ------------------------------------------------------------ 音质与可用性
     @staticmethod
     def _track_bitrate(song, key):
-        track = song.get(key) or {}
-        if isinstance(track, dict):
-            return as_int(track.get("br") or track.get("bitrate"))
-        return as_int(track)
+        """读取某档位的码率：同时兼容新字段（hr/sq/h/m）和旧接口字段（hrMusic/sqMusic/hMusic/mMusic）"""
+        for field in (key, key + "Music"):
+            track = song.get(field)
+            if isinstance(track, dict):
+                value = as_int(track.get("br") or track.get("bitrate"))
+                if value > 0:
+                    return value
+            elif track not in (None, ""):
+                value = as_int(track)
+                if value > 0:
+                    return value
+        return 0
 
     def hardware_qualities(self, song):
         """该曲目在网易云侧存在的音质（不含账号权限过滤）"""
@@ -1637,8 +1671,54 @@ class NeteaseClient(object):
         self._collections.set("artist_songs|%s" % key, songs, 600.0)
         return songs
 
-    def artist_detail(self, raw_id, song_limit=20, album_limit=12, include_songs=True):
-        """歌手详情 + 热门歌曲 + 专辑列表"""
+    def artist_songs_page(self, artist_id, offset=0, limit=50, order="hot"):
+        """歌手歌曲分页：/api/v1/artist/songs 单次最多 100 首，可一直翻页拿全量（旧字段结构）"""
+        key = str(artist_id or "").strip()
+        text = str(order or "hot").strip().lower()
+        if text not in ("hot", "time"):
+            text = "hot"
+        limit = max(1, min(100, as_int(limit, 50)))
+        offset = max(0, as_int(offset, 0))
+        payload = self._http(
+            "/api/v1/artist/songs",
+            params={"id": int(key), "limit": limit, "offset": offset, "order": text},
+            action="获取歌手歌曲",
+        )
+        raw_songs = [song for song in (payload.get("songs") or []) if isinstance(song, dict)]
+        total = as_int(payload.get("total"), 0)
+        more = bool(payload.get("more"))
+        details = self.details([song.get("id") for song in raw_songs]) if raw_songs else {}
+        items = []
+        for song in raw_songs:
+            song_key = str(song.get("id") or "")
+            pair = details.get(song_key)
+            merged = dict(song)
+            privilege = song.get("privilege")
+            if pair and pair[0]:
+                detailed = pair[0]
+                if privilege is None:
+                    privilege = pair[1]
+                for field in ("dt", "al", "ar", "fee", "st", "mv", "mvid"):
+                    if not merged.get(field) and detailed.get(field):
+                        merged[field] = detailed.get(field)
+                if not merged.get("duration"):
+                    merged["duration"] = detailed.get("dt") or detailed.get("duration") or 0
+                # 旧字段有时只有 hMusic/mMusic，用新详情里的 hr/sq/h/m 补齐
+                for field in ("hr", "sq", "h", "m"):
+                    if not merged.get(field) and detailed.get(field):
+                        merged[field] = detailed.get(field)
+            if privilege is not None and not merged.get("privilege"):
+                merged["privilege"] = privilege
+            item = self.track_item(merged, privilege)
+            item["artist_id"] = key
+            items.append(item)
+        if total <= 0:
+            total = offset + len(items) + (1 if more else 0)
+        return items, total, more
+
+    def artist_detail(self, raw_id, song_limit=50, album_limit=12, include_songs=True,
+                      song_offset=0, song_order="hot"):
+        """歌手详情 + 热门歌曲（可翻页）+ 专辑列表"""
         artist_id = normalize_numeric_id(raw_id, extra_prefixes=("netease_artist_",))
         if not artist_id:
             raise PluginError(1007, "歌手 id 不合法: %s" % (raw_id or "(空)"))
@@ -1650,23 +1730,42 @@ class NeteaseClient(object):
         artist["brief_desc"] = raw.get("briefDesc") or artist.get("brief_desc") or ""
         artist["followed"] = bool(raw.get("followed"))
 
+        order_text = str(song_order or "hot").strip().lower()
+        if order_text not in ("hot", "time"):
+            order_text = "hot"
+        offset = max(0, as_int(song_offset, 0))
+        limit = max(0, as_int(song_limit, 50))
+        if limit > 100:
+            limit = 100
         songs = []
+        total = 0
+        has_more = False
         if include_songs:
-            hot = [song for song in (payload.get("hotSongs") or []) if isinstance(song, dict)]
-            if not hot:
-                hot = self.artist_top_songs(artist_id)
-            if song_limit and song_limit > 0:
-                hot = hot[:song_limit]
-            details = self.details([song.get("id") for song in hot])
-            for song in hot:
-                key = str(song.get("id"))
-                pair = details.get(key)
-                song_data = pair[0] if pair and pair[0] else song
-                privilege = pair[1] if pair else song.get("privilege")
-                item = self.track_item(song_data, privilege)
-                item["artist_id"] = artist_id
-                item["artist_name"] = artist["name"]
-                songs.append(item)
+            try:
+                page_songs, total, has_more = self.artist_songs_page(
+                    artist_id, offset=offset, limit=limit or 50, order=order_text)
+                songs = page_songs
+                if limit:
+                    songs = songs[:limit]
+            except PluginError as error:
+                # 分页接口异常时退回 hotSongs，保证页面至少有内容
+                log("歌手歌曲分页失败，退回 hotSongs：%s" % error.message)
+                hot = [song for song in (payload.get("hotSongs") or []) if isinstance(song, dict)]
+                if limit:
+                    hot = hot[offset:offset + limit] if offset else hot[:limit]
+                details = self.details([song.get("id") for song in hot])
+                songs = []
+                for song in hot:
+                    key = str(song.get("id"))
+                    pair = details.get(key)
+                    song_data = pair[0] if pair and pair[0] else song
+                    privilege = pair[1] if pair else song.get("privilege")
+                    item = self.track_item(song_data, privilege)
+                    item["artist_id"] = artist_id
+                    item["artist_name"] = artist["name"]
+                    songs.append(item)
+                total = max(len(payload.get("hotSongs") or []), offset + len(songs))
+                has_more = False
 
         albums = []
         if album_limit and album_limit > 0:
@@ -1694,7 +1793,11 @@ class NeteaseClient(object):
             "platform": "netease",
             "source_id": artist_id,
             "hot_songs": songs,
-            "hot_songs_total": len(payload.get("hotSongs") or []) or len(songs),
+            "hot_songs_total": total or len(songs),
+            "hot_songs_offset": offset,
+            "hot_songs_limit": limit,
+            "song_order": order_text,
+            "has_more": has_more,
             "albums": albums,
         })
         return result
@@ -2156,7 +2259,9 @@ def load_config():
 
 
 def load_cookie(config):
-    """Cookie 优先级：环境变量 > cookie.txt > config.json"""
+    """Cookie 优先级：环境变量 > cookie.txt > config.json（宿主托管模式下不读本地）"""
+    if HOST_MANAGED:
+        return ""
     cookie = os.environ.get("RAD_NETEASE_COOKIE", "").strip()
     if cookie:
         return cookie
@@ -2193,6 +2298,11 @@ def handle_request(payload):
     params = payload.get("params") or {}
     if not isinstance(params, dict):
         params = {}
+    host_account = params.get("_host_account")
+    if not isinstance(host_account, dict):
+        host_account = payload.get("_host_account")
+    if isinstance(host_account, dict) and CLIENT is not None:
+        CLIENT.apply_host_account(host_account.get("cookie") or "")
     item_id = str(params.get("id") or params.get("item_id") or payload.get("id") or "").strip()
     started = time.time()
 
@@ -2310,9 +2420,11 @@ def handle_request(payload):
         if op == "get_artist":
             return ok(CLIENT.artist_detail(
                 require_id(item_id, "歌手"),
-                song_limit=min(50, max(0, as_int(params.get("song_limit"), 20))),
+                song_limit=min(100, max(0, as_int(params.get("song_limit"), 50))),
                 album_limit=min(50, max(0, as_int(params.get("album_limit"), 12))),
                 include_songs=params.get("include_songs", True) is not False,
+                song_offset=max(0, as_int(params.get("song_offset"), 0)),
+                song_order=str(params.get("song_order") or "hot"),
             ))
 
         if op == "get_mv":
