@@ -35,6 +35,7 @@ using socket_t = SOCKET;
 constexpr socket_t kInvalidSocket = INVALID_SOCKET;
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -770,11 +771,90 @@ Status HttpClient::connect_to(const std::string& host, uint16_t port, int timeou
         return Status(ErrorCode::RequestFailed, "无法解析主机: " + host);
     }
 
+    // 非阻塞 connect + select 等超时：阻塞式 connect 在对方防火墙静默丢包（手机连电脑
+    // 时最常见）会卡住系统默认的 SYN 重传时间（约 1~2 分钟）。局域网客户端调用是在
+    // 服务的 core 线程里同步执行的，一旦卡住整个服务端（包括本机 UI）都会「没反应」。
+    const int budget_ms = timeout_ms > 0 ? timeout_ms : 3000;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(budget_ms);
+    int last_error = 0;
+    bool timed_out = false;
     Status status = Status(ErrorCode::RequestFailed, "无法连接: " + host + ":" + port_text);
     for (addrinfo* ai = result; ai != nullptr; ai = ai->ai_next) {
         const socket_t s = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (s == kInvalidSocket) continue;
-        if (::connect(s, ai->ai_addr, static_cast<int>(ai->ai_addrlen)) == 0) {
+        bool connected = false;
+#ifdef _WIN32
+        u_long nonblocking = 1;
+        ::ioctlsocket(s, FIONBIO, &nonblocking);
+#else
+        const int flags = ::fcntl(s, F_GETFL, 0);
+        if (flags >= 0) ::fcntl(s, F_SETFL, flags | O_NONBLOCK);
+#endif
+        const int rc = ::connect(s, ai->ai_addr, static_cast<int>(ai->ai_addrlen));
+        if (rc == 0) {
+            connected = true;
+        } else {
+            const int err = last_socket_error();
+#ifdef _WIN32
+            const bool pending = (err == WSAEWOULDBLOCK || err == WSAEINPROGRESS);
+#else
+            const bool pending = (err == EINPROGRESS || err == EWOULDBLOCK || err == EINTR);
+#endif
+            if (pending) {
+                for (;;) {
+                    const auto now = std::chrono::steady_clock::now();
+                    const long long remaining_ms =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                    if (remaining_ms <= 0) {
+                        timed_out = true;
+                        break;
+                    }
+                    fd_set write_set;
+                    fd_set error_set;
+                    FD_ZERO(&write_set);
+                    FD_ZERO(&error_set);
+                    FD_SET(s, &write_set);
+                    FD_SET(s, &error_set);
+                    timeval tv;
+                    tv.tv_sec = static_cast<long>(remaining_ms / 1000);
+                    tv.tv_usec = static_cast<long>((remaining_ms % 1000) * 1000);
+                    const int ready = ::select(static_cast<int>(s) + 1, nullptr, &write_set, &error_set, &tv);
+                    if (ready > 0) {
+                        int so_error = 0;
+#ifdef _WIN32
+                        int so_len = sizeof(so_error);
+#else
+                        socklen_t so_len = sizeof(so_error);
+#endif
+                        if (::getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_error), &so_len) != 0) {
+                            so_error = last_socket_error();
+                        }
+                        if (so_error == 0) connected = true;
+                        else last_error = so_error;
+                        break;
+                    }
+                    if (ready == 0) {
+                        timed_out = true;
+                        break;
+                    }
+#ifndef _WIN32
+                    if (last_socket_error() == EINTR) continue;
+#endif
+                    break;
+                }
+            } else {
+                last_error = err;
+            }
+        }
+        if (connected) {
+            // 恢复阻塞模式：send() 是阻塞写法，读超时由 read_response 的 select 控制。
+#ifdef _WIN32
+            u_long blocking = 0;
+            ::ioctlsocket(s, FIONBIO, &blocking);
+#else
+            const int restore = ::fcntl(s, F_GETFL, 0);
+            if (restore >= 0) ::fcntl(s, F_SETFL, restore & ~O_NONBLOCK);
+#endif
             impl_->socket = s;
             status = Status::success();
             break;
@@ -783,9 +863,17 @@ Status HttpClient::connect_to(const std::string& host, uint16_t port, int timeou
     }
     freeaddrinfo(result);
 
-    if (!status.ok()) return status;
-    (void)timeout_ms;   // 阻塞式连接；超时由调用方的 select 兜底
-    return Status::success();
+    if (!status.ok()) {
+        if (timed_out) {
+            return Status(ErrorCode::RequestFailed,
+                          "连接 " + host + ":" + port_text + " 超时（" + std::to_string(budget_ms) + " ms）");
+        }
+        if (last_error != 0) {
+            return Status(ErrorCode::RequestFailed,
+                          "无法连接 " + host + ":" + port_text + "（错误码 " + std::to_string(last_error) + "）");
+        }
+    }
+    return status;
 }
 
 Status HttpClient::send(std::string_view raw) {

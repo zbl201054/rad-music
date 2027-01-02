@@ -17,6 +17,17 @@
     <string name="action_next">Next</string>
 
     <string name="widget_description">Home screen widget: now playing with cover art, previous / play-pause / next controls</string>
+    <string name="widget_description_card">Large card widget: now playing controls with quick entries to Player / Discover / Search / Private FM</string>
+    <string name="widget_description_square">Square widget: centered cover, title and playback controls</string>
+    <string name="widget_description_mini">Mini widget: album cover with one-tap play / pause</string>
+    <string name="widget_label_standard">Rad Music · Bar</string>
+    <string name="widget_label_card">Rad Music · Card</string>
+    <string name="widget_label_square">Rad Music · Square</string>
+    <string name="widget_label_mini">Rad Music · Mini</string>
+    <string name="widget_entry_player">Player</string>
+    <string name="widget_entry_discover">Discover</string>
+    <string name="widget_entry_search">Search</string>
+    <string name="widget_entry_fm">FM</string>
     <string name="widget_idle_hint">Tap to open Rad Music and start playing</string>
     <string name="widget_cover_desc">Album cover</string>
 

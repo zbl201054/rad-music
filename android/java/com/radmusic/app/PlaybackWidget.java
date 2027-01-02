@@ -41,6 +41,25 @@ import java.util.concurrent.ThreadFactory;
 final class PlaybackWidget {
 
     static final String PREFS = "radmusic_widget";
+
+    /** 小部件样式：经典横条 / 大卡片（带功能入口）/ 方形 / 迷你 */
+    static final int STYLE_STANDARD = 0;
+    static final int STYLE_CARD = 1;
+    static final int STYLE_SQUARE = 2;
+    static final int STYLE_MINI = 3;
+    private static final int STYLE_COUNT = 4;
+    private static final Class<?>[] PROVIDERS = {
+            PlaybackWidgetProvider.class,
+            PlaybackWidgetCardProvider.class,
+            PlaybackWidgetSquareProvider.class,
+            PlaybackWidgetMiniProvider.class
+    };
+    private static final int[] LAYOUTS = {
+            R.layout.widget_playback,
+            R.layout.widget_playback_card,
+            R.layout.widget_playback_square,
+            R.layout.widget_playback_mini
+    };
     private static final String KEY_HAS = "has";
     private static final String KEY_PLAYING = "playing";
     private static final String KEY_TITLE = "title";
@@ -96,8 +115,7 @@ final class PlaybackWidget {
                        long positionMs, long durationMs, Bitmap artwork) {
         if (context == null) return;
         final Context app = context.getApplicationContext();
-        final int[] ids = widgetIds(app);
-        if (ids == null || ids.length == 0) return;
+        if (!hasWidgets(app)) return;
 
         // 封面变化：按引用比较（artworkCache 命中时是同一个 Bitmap 对象）
         if (artwork != sCoverSource) {
@@ -129,13 +147,7 @@ final class PlaybackWidget {
             sPositionMs = safePosition;
             persistState(app, hasTrack, playing, titleText, artistText, safeDuration, safePosition);
             sLastPositionPersistAt = now;
-            final RemoteViews views = buildViews(app, hasTrack, playing, titleText, artistText,
-                    safePosition, safeDuration, sCover);
-            try {
-                AppWidgetManager.getInstance(app).updateAppWidget(ids, views);
-            } catch (Throwable ignored) {
-                // 小部件宿主异常（桌面正在重启等）：下次状态变化会再推
-            }
+            pushAll(app, hasTrack, playing, titleText, artistText, safePosition, safeDuration, sCover);
             sLastPushAt = now;
             sLastPushKey = key;
             return;
@@ -148,13 +160,7 @@ final class PlaybackWidget {
         sLastPushAt = now;
         if (safeDuration > 0) {
             final int progress = (int) Math.max(0L, Math.min(1000L, safePosition * 1000L / safeDuration));
-            try {
-                RemoteViews partial = new RemoteViews(app.getPackageName(), R.layout.widget_playback);
-                partial.setProgressBar(R.id.widget_progress, 1000, progress, false);
-                AppWidgetManager.getInstance(app).partiallyUpdateAppWidget(ids, partial);
-            } catch (Throwable ignored) {
-                // 局部更新失败无妨，下次完整刷新会带上进度
-            }
+            pushProgress(app, progress);
         }
         if (now - sLastPositionPersistAt >= POSITION_PERSIST_INTERVAL_MS) {
             sLastPositionPersistAt = now;
@@ -207,24 +213,22 @@ final class PlaybackWidget {
         sCoverKey = coverKey == null ? "" : coverKey;
         sLastPushKey = "";
         sLastPushAt = 0L;
-        final int[] ids = widgetIds(app);
-        if (ids == null || ids.length == 0) return;
-        try {
-            AppWidgetManager.getInstance(app).updateAppWidget(ids,
-                    buildViews(app, sHasTrack, sPlaying, sTitle, sArtist, sPositionMs, sDurationMs, sCover));
-        } catch (Throwable ignored) {
-            // 忽略宿主异常
-        }
+        if (!hasWidgets(app)) return;
+        pushAll(app, sHasTrack, sPlaying, sTitle, sArtist, sPositionMs, sDurationMs, sCover);
         sLastPushKey = (sHasTrack ? "1" : "0") + (sPlaying ? "1" : "0") + "\u0001" + sTitle + "\u0001" +
                 sArtist + "\u0001" + sDurationMs + "\u0001" + (sHasTrack ? sCoverKey : "");
         sLastPushAt = System.currentTimeMillis();
     }
 
+    /** 小部件宿主回调（挂载 / 重建）：服务活着推实时状态，否则读落盘快照 */
+    static void refreshFromProvider(Context context) {
+        if (!PlaybackService.syncWidgetNow(context)) refresh(context);
+    }
+
     /** 无小部件被添加 / 移除时可调用（目前只用于释放静态封面引用） */
     static void onWidgetsChanged(Context context) {
         if (context == null) return;
-        final int[] ids = widgetIds(context.getApplicationContext());
-        if ((ids == null || ids.length == 0) && sCover != null) {
+        if (!hasWidgets(context.getApplicationContext()) && sCover != null) {
             sCover = null;
             sCoverSource = null;
             sCoverKey = "";
@@ -234,12 +238,51 @@ final class PlaybackWidget {
 
     // ------------------------------------------------------------ 渲染
 
-    private static int[] widgetIds(Context app) {
+    private static int[] widgetIds(Context app, int style) {
         try {
             return AppWidgetManager.getInstance(app)
-                    .getAppWidgetIds(new ComponentName(app, PlaybackWidgetProvider.class));
+                    .getAppWidgetIds(new ComponentName(app, PROVIDERS[style]));
         } catch (Throwable ignored) {
             return null;
+        }
+    }
+
+    private static boolean hasWidgets(Context app) {
+        for (int style = 0; style < STYLE_COUNT; style++) {
+            final int[] ids = widgetIds(app, style);
+            if (ids != null && ids.length > 0) return true;
+        }
+        return false;
+    }
+
+    private static void pushAll(Context app, boolean hasTrack, boolean playing, String title, String artist,
+                                long positionMs, long durationMs, Bitmap cover) {
+        final AppWidgetManager manager = AppWidgetManager.getInstance(app);
+        for (int style = 0; style < STYLE_COUNT; style++) {
+            final int[] ids = widgetIds(app, style);
+            if (ids == null || ids.length == 0) continue;
+            try {
+                manager.updateAppWidget(ids,
+                        buildViews(app, style, hasTrack, playing, title, artist, positionMs, durationMs, cover));
+            } catch (Throwable ignored) {
+                // 某个小部件宿主异常不挡其它样式更新
+            }
+        }
+    }
+
+    private static void pushProgress(Context app, int progress) {
+        final AppWidgetManager manager = AppWidgetManager.getInstance(app);
+        for (int style = 0; style < STYLE_COUNT; style++) {
+            if (style == STYLE_MINI) continue;
+            final int[] ids = widgetIds(app, style);
+            if (ids == null || ids.length == 0) continue;
+            try {
+                RemoteViews partial = new RemoteViews(app.getPackageName(), LAYOUTS[style]);
+                partial.setProgressBar(R.id.widget_progress, 1000, progress, false);
+                manager.partiallyUpdateAppWidget(ids, partial);
+            } catch (Throwable ignored) {
+                // 局部更新失败无妨，下次完整刷新会带上进度
+            }
         }
     }
 
@@ -252,9 +295,10 @@ final class PlaybackWidget {
         }
     }
 
-    private static RemoteViews buildViews(Context context, boolean hasTrack, boolean playing, String title,
-                                          String artist, long positionMs, long durationMs, Bitmap cover) {
-        final RemoteViews views = new RemoteViews(context.getPackageName(), R.layout.widget_playback);
+    private static RemoteViews buildViews(Context context, int style, boolean hasTrack, boolean playing,
+                                          String title, String artist, long positionMs, long durationMs,
+                                          Bitmap cover) {
+        final RemoteViews views = new RemoteViews(context.getPackageName(), LAYOUTS[style]);
         final String titleText = (hasTrack && title != null && !title.isEmpty())
                 ? title : context.getString(R.string.app_name);
         final String artistText;
@@ -265,8 +309,12 @@ final class PlaybackWidget {
         } else {
             artistText = artist;
         }
-        views.setTextViewText(R.id.widget_title, titleText);
-        views.setTextViewText(R.id.widget_artist, artistText);
+        if (style != STYLE_MINI) {
+            views.setTextViewText(R.id.widget_title, titleText);
+        }
+        if (style == STYLE_STANDARD || style == STYLE_CARD) {
+            views.setTextViewText(R.id.widget_artist, artistText);
+        }
 
         if (cover != null) {
             views.setViewVisibility(R.id.widget_cover, View.VISIBLE);
@@ -281,21 +329,43 @@ final class PlaybackWidget {
         views.setContentDescription(R.id.widget_toggle,
                 context.getString(playing ? R.string.action_pause : R.string.action_play));
 
-        if (hasTrack && durationMs > 0) {
-            views.setViewVisibility(R.id.widget_progress, View.VISIBLE);
-            final int progress = (int) Math.max(0L, Math.min(1000L, positionMs * 1000L / durationMs));
-            views.setProgressBar(R.id.widget_progress, 1000, progress, false);
-        } else {
-            views.setViewVisibility(R.id.widget_progress, View.INVISIBLE);
+        if (style != STYLE_MINI) {
+            if (hasTrack && durationMs > 0) {
+                views.setViewVisibility(R.id.widget_progress, View.VISIBLE);
+                final int progress = (int) Math.max(0L, Math.min(1000L, positionMs * 1000L / durationMs));
+                views.setProgressBar(R.id.widget_progress, 1000, progress, false);
+            } else {
+                views.setViewVisibility(R.id.widget_progress, View.INVISIBLE);
+            }
         }
 
-        views.setOnClickPendingIntent(R.id.widget_root, openAppIntent(context));
-        views.setOnClickPendingIntent(R.id.widget_prev,
-                serviceIntent(context, MediaBridge.ACTION_PREV, 31));
+        if (style == STYLE_STANDARD) {
+            views.setOnClickPendingIntent(R.id.widget_root, openAppIntent(context));
+        } else {
+            // 新样式：点封面 / 空白处直接进播放页，点入口按钮进对应页面
+            views.setOnClickPendingIntent(R.id.widget_root,
+                    openRouteIntent(context, "player", 140));
+            views.setOnClickPendingIntent(R.id.widget_cover,
+                    openRouteIntent(context, "player", 145));
+        }
+        if (style == STYLE_CARD) {
+            views.setOnClickPendingIntent(R.id.widget_entry_player,
+                    openRouteIntent(context, "player", 141));
+            views.setOnClickPendingIntent(R.id.widget_entry_discover,
+                    openRouteIntent(context, "discover", 142));
+            views.setOnClickPendingIntent(R.id.widget_entry_search,
+                    openRouteIntent(context, "search", 143));
+            views.setOnClickPendingIntent(R.id.widget_entry_fm,
+                    openRouteIntent(context, "fm", 144));
+        }
+        if (style != STYLE_MINI) {
+            views.setOnClickPendingIntent(R.id.widget_prev,
+                    serviceIntent(context, MediaBridge.ACTION_PREV, 31));
+            views.setOnClickPendingIntent(R.id.widget_next,
+                    serviceIntent(context, MediaBridge.ACTION_NEXT, 33));
+        }
         views.setOnClickPendingIntent(R.id.widget_toggle,
                 serviceIntent(context, playing ? MediaBridge.ACTION_PAUSE : MediaBridge.ACTION_PLAY, 32));
-        views.setOnClickPendingIntent(R.id.widget_next,
-                serviceIntent(context, MediaBridge.ACTION_NEXT, 33));
         return views;
     }
 
@@ -305,6 +375,15 @@ final class PlaybackWidget {
         int flags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
         return PendingIntent.getActivity(context, 21, open, flags);
+    }
+
+    private static PendingIntent openRouteIntent(Context context, String route, int requestCode) {
+        Intent open = new Intent(context, MainActivity.class);
+        open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        open.putExtra(MainActivity.EXTRA_ROUTE, route);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
+        return PendingIntent.getActivity(context, requestCode, open, flags);
     }
 
     /**

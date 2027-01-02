@@ -551,3 +551,18 @@ TEST_CASE(test_http_server_idle_hook_stop) {
     server.serve_forever(30);
     CHECK(!server.running());
 }
+
+// 连接超时必须生效：阻塞式 connect 在对方防火墙静默丢包时会卡住约 1~2 分钟，
+// 而局域网客户端调用在 core 线程里同步执行，会把整个服务端拖到「没反应」。
+TEST_CASE(test_http_connect_respects_timeout) {
+    HttpClient client;
+    const auto started = std::chrono::steady_clock::now();
+    // 192.0.2.0/24 是 TEST-NET-1，正常网络不可达（要么立刻失败，要么丢包等超时）
+    const Status status = client.connect_to("192.0.2.1", 8766, 600);
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - started)
+                                .count();
+    CHECK(!status.ok());
+    CHECK(!client.connected());
+    CHECK(elapsed_ms < 4000);
+}

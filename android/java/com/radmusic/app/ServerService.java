@@ -24,6 +24,31 @@ public class ServerService extends Service {
     static final String ACTION_STOP = "com.radmusic.app.STOP";
 
     private static final String TAG = "RadMusicService";
+    private android.net.wifi.WifiManager.MulticastLock multicastLock;
+
+    /** 局域网 UDP 自动发现需要 Wi-Fi 组播锁：没有它不少机型会把广播包直接丢掉 */
+    private void acquireMulticastLock() {
+        try {
+            if (multicastLock != null && multicastLock.isHeld()) return;
+            android.net.wifi.WifiManager wifi = (android.net.wifi.WifiManager)
+                    getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wifi == null) return;
+            multicastLock = wifi.createMulticastLock("radmusic-lan");
+            multicastLock.setReferenceCounted(false);
+            multicastLock.acquire();
+        } catch (Throwable t) {
+            Log.w(TAG, "获取 Wi-Fi 组播锁失败", t);
+        }
+    }
+
+    private void releaseMulticastLock() {
+        try {
+            if (multicastLock != null && multicastLock.isHeld()) multicastLock.release();
+        } catch (Throwable t) {
+            Log.w(TAG, "释放 Wi-Fi 组播锁失败", t);
+        }
+        multicastLock = null;
+    }
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -33,6 +58,7 @@ public class ServerService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            releaseMulticastLock();
             LocalServer.stop();
             stopForeground(true);
             stopSelf();
@@ -64,6 +90,7 @@ public class ServerService extends Service {
 
         // 解压前端资源、拉起原生进程都是耗时 I/O，放到后台线程做，
         // onStartCommand 立刻返回（主线程只负责 startForeground）。
+        acquireMulticastLock();
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -87,6 +114,7 @@ public class ServerService extends Service {
 
     @Override
     public void onDestroy() {
+        releaseMulticastLock();
         LocalServer.stop();
         com.radmusic.app.plugin.PluginBridge.stop();
         super.onDestroy();

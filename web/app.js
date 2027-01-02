@@ -771,13 +771,15 @@ function fadeGainTo(toGain, durationMs, onDone) {
   };
   fadeTimer = setInterval(step, 16);
   step();
-  // 后台定时器被极端节流时的兜底：到点直接把音量交给目标值（并让 onDone 只跑一次）
+  // 后台定时器被极端节流时的兜底：到点直接把音量交给目标值（并让 onDone 只跑一次）。
+  // 余量不能太大：后台暂停 / 播放的淡出淡入也走这里，兜底若晚 1.5 秒，
+  // 系统媒体面板 / 小部件按下暂停后声音还会多响一截。
   setTimeout(() => {
     if (token !== fadeToken || finished) return;
     setAudioGain(toGain);
     fadeToken += 1;
     finish();
-  }, durationMs + 1500);
+  }, durationMs + 180);
 }
 
 function fadeDurationMs() {
@@ -2006,6 +2008,9 @@ function onAudioProgress(event) {
   player.duration = (audio.duration && isFinite(audio.duration)) ? audio.duration * 1000 : player.duration;
   renderProgress();
   highlightLyric();
+  // 后台 WebView 会把 setInterval 节流到秒级甚至暂停：借着媒体事件本身也推进一次
+  // 无缝预取 / 接力检查，避免锁屏听专辑时下一首没预取、结尾出现停顿。
+  if (!player.loading) gaplessTick();
 }
 
 let lastEndedAt = 0;
@@ -2332,10 +2337,9 @@ export async function playItem(item, {quality = undefined, autoplay = true} = {}
         renderPlayer();
         try { noteReportStarted(item, state.settings.play_record_upload !== false); } catch (error) { /* 忽略 */ }
         if (fadeIn) {
-          // 后台不做淡入：定时器 / rAF 都可能被节流，音量会卡在 0（听不到声音）。
-          // 直接给目标音量，保证后台切歌一开声就是正常响度。
-          if (isPageHidden()) setAudioGain(targetGain());
-          else fadeGainTo(targetGain(), dur, null);
+          // 后台也做淡入：正在出声的页面不会被浏览器节流定时器，极端情况下
+          // fadeGainTo 还有到点兜底，不会卡在音量 0。
+          fadeGainTo(targetGain(), dur, null);
         } else {
           setAudioGain(targetGain());
         }
@@ -3359,8 +3363,8 @@ export function resume() {
   startAudioElement(audio).then(() => {
     player.playing = true; player.wantPlaying = true; renderPlayer(); syncControl('resume');
     const dur = fadeDurationMs();
-    // 后台不做淡入（定时器被节流时音量会卡在 0），直接给目标音量
-    if (dur > 0 && !isPageHidden()) fadeGainTo(targetGain(), dur, null);
+    // 系统媒体面板 / 小部件在后台触发的恢复也要淡入，不再按页面可见性跳过
+    if (dur > 0) fadeGainTo(targetGain(), dur, null);
     else setAudioGain(targetGain());
   }).catch((error) => {
     // 播放没起来：把状态和系统媒体面板一起拉回「暂停」，
@@ -3380,16 +3384,17 @@ export function pause() {
   const audio = player.audio;
   // 切歌解析途中按暂停：记住这个意图，playItem 解析完不要又把歌放起来
   if (player.loading) player.pausedWhileLoading = true;
-  // 后台不做淡出（定时器被节流时可能一直停不下来），直接暂停
-  if (audio && player.playing && dur > 0 && !isPageHidden()) {
-    fadeGainTo(0, dur, () => { if (player.audio) player.audio.pause(); });
+  // 后台（系统媒体面板 / 小部件）触发的暂停同样淡出：播放中的音频页面不会被
+  // 浏览器节流定时器，fadeGainTo 还有到点兜底，不会卡在半音量或一直不停。
+  if (audio && player.playing && dur > 0) {
+    fadeGainTo(0, dur, () => { if (player.audio === audio) audio.pause(); });
     // 兜底：淡出过程中一旦有别的操作调了 cancelFade()（例如用户拖音量），
     // 上面那个回调就永远不会执行 —— 声音还在放，但状态已经是「暂停」，
     // 系统媒体面板、进度条、歌词全都停在暂停态。这里按时间补一刀：
     // 只要期间没有重新播放（player.playing 仍为 false），到点就真的停。
     setTimeout(() => {
       if (!player.playing && player.audio === audio && !audio.paused) audio.pause();
-    }, dur + 80);
+    }, dur + 320);
   } else if (audio) {
     audio.pause();
   }
@@ -3927,6 +3932,9 @@ function bindMvStage() {
 // 以及新地址的首包解码。做法是在上一首还没结束时就把它解析好、缓冲好，结尾前 LEAD 秒
 // 直接接力播放。单曲循环不需要（下一首就是自己），顺序播放到最后一首也不需要。
 const GAPLESS_PREFETCH_WINDOW = 25;   // 秒：剩余多少秒开始预取（太早会白下载一整首）
+// 安卓 WebView / Chrome 会忽略非播放元素的 preload='auto'（省流量策略），预取元素根本不拉流，
+// 接力那一下仍要重新连网取首包 → 每首歌之间都有一顿。提前几秒静音起播强制缓冲再暂停回 0。
+const GAPLESS_ANDROID_PRIME_WINDOW = 6;
 
 const gapless = {
   token: 0,        // 预取代号：切歌 / 关闭开关时作废在途的异步结果
@@ -3939,6 +3947,9 @@ const gapless = {
   base: null,
   audio: null,     // 预取的临时元素（已经缓冲好、等待接力）
   loading: false,
+  primed: false,   // 安卓：已静音起播强制缓冲过
+  priming: false,
+  primeTimer: 0,
   timer: 0
 };
 
@@ -3983,6 +3994,9 @@ function gaplessCancel() {
   gapless.url = '';
   gapless.base = null;
   gapless.loading = false;
+  gapless.primed = false;
+  gapless.priming = false;
+  if (gapless.primeTimer) { clearTimeout(gapless.primeTimer); gapless.primeTimer = 0; }
   if (pending && pending !== player.audio) gaplessDispose(pending);
 }
 
@@ -4047,6 +4061,8 @@ async function gaplessPrefetch() {
     gapless.corsSafe = normalized.corsSafe;
     gapless.base = resolved.base;
     gapless.audio = audio;
+    gapless.primed = false;
+    gapless.priming = false;
     gapless.loading = false;
     try { audio.load(); } catch (e) { /* 忽略 */ }
   } catch (error) {
@@ -4055,6 +4071,61 @@ async function gaplessPrefetch() {
     gapless.index = -1;
     gapless.item = null;
     gapless.audio = null;
+  }
+}
+
+// 安卓：在上一首结束前几秒把预取元素静音起播一小会儿强制拉流，缓冲够几秒后暂停回 0。
+// 之后 gaplessAdvance 里的 play() 直接从已缓冲数据起播，不再等网络首包。
+function gaplessPrimeNext() {
+  if (!IS_ANDROID) return;
+  const audio = gapless.audio;
+  if (!audio || gapless.primed || gapless.priming || audio.error) return;
+  const token = gapless.token;
+  gapless.priming = true;
+  let timer = 0;
+  const bufferedEnd = () => {
+    try {
+      const ranges = audio.buffered;
+      return ranges && ranges.length ? ranges.end(ranges.length - 1) : 0;
+    } catch (error) { return 0; }
+  };
+  const cleanup = () => {
+    if (timer) { clearTimeout(timer); timer = 0; }
+    if (gapless.primeTimer) { clearTimeout(gapless.primeTimer); gapless.primeTimer = 0; }
+    audio.removeEventListener('progress', onProgress);
+    audio.removeEventListener('canplaythrough', onProgress);
+  };
+  const finish = () => {
+    if (gapless.token !== token || gapless.audio !== audio) return;
+    cleanup();
+    gapless.priming = false;
+    if (player.audio === audio) return;
+    try { audio.pause(); } catch (error) { /* 忽略 */ }
+    try { audio.currentTime = 0; } catch (error) { /* 忽略 */ }
+    audio.muted = false;
+    audio.volume = 0;
+    gapless.primed = true;
+  };
+  const onProgress = () => {
+    if (gapless.token !== token || gapless.audio !== audio) return;
+    if (audio.readyState >= 4 || bufferedEnd() >= 3) finish();
+  };
+  audio.muted = true;
+  audio.volume = 0;
+  audio.addEventListener('progress', onProgress);
+  audio.addEventListener('canplaythrough', onProgress);
+  timer = setTimeout(finish, 1200);
+  gapless.primeTimer = timer;
+  try {
+    const played = audio.play();
+    if (played && typeof played.then === 'function') {
+      played.then(() => {
+        if (gapless.token !== token || gapless.audio !== audio) return;
+        if (audio.readyState >= 4 || bufferedEnd() >= 3) finish();
+      }).catch(() => { finish(); });
+    }
+  } catch (error) {
+    finish();
   }
 }
 
@@ -4086,6 +4157,7 @@ async function gaplessAdvance() {
   player.position = 0;
   player.duration = item.duration ? item.duration * 1000 : 0;
   currentMediaCorsSafe = corsSafe;
+  audio.muted = false;   // 安卓静音预缓冲可能还没收尾，接力时必须确保出声
   audio.volume = targetGain();
   player.audio = audio;
   eqHandoff(audio, corsSafe);   // EQ 图还给新元素接一路输入
@@ -4109,8 +4181,12 @@ async function gaplessAdvance() {
   player.playing = true;
   player.wantPlaying = true;
   player.loading = false;
-  // 旧曲延后销毁：立刻 pause + 清 src + load() 会和新曲抢解码资源，开头几十毫秒会卡一下
-  if (old && old !== audio) setTimeout(() => { gaplessDispose(old); }, 1500);
+  // 旧曲先立刻暂停（否则会和已经起播的新曲同时出声，安卓上两个解码器抢资源还会让新曲开头卡顿），
+  // 清 src + load() 延后：立刻销毁解码器和下一首抢资源，开头几十毫秒会卡一下
+  if (old && old !== audio) {
+    try { old.pause(); } catch (error) { /* 忽略 */ }
+    setTimeout(() => { gaplessDispose(old); }, 1500);
+  }
   try { noteReportStarted(item, state.settings.play_record_upload !== false); } catch (error) { /* 忽略 */ }
   renderPlayer();
   renderProgress();
@@ -4151,6 +4227,10 @@ function gaplessTick() {
   if (!gapless.audio && !gapless.loading && remain <= GAPLESS_PREFETCH_WINDOW) {
     gaplessPrefetch();
     return;
+  }
+  if (gapless.audio && IS_ANDROID && !gapless.primed && !gapless.priming &&
+      remain <= GAPLESS_ANDROID_PRIME_WINDOW) {
+    gaplessPrimeNext();
   }
   if (gapless.audio && remain <= gaplessLead()) {
     if (gapless.audio.error) { gaplessCancel(); return; }
@@ -5123,6 +5203,17 @@ export async function openDependencyDialog(initialData = null) {
   if (dep.state === 'installing') scheduleDependencyPoll();
   return layer;
 }
+
+// 原生入口（桌面小部件 / 通知等）的深链：MainActivity 通过 evaluateJavascript 调 open(route)。
+// 返回 true 表示已识别并执行；false 交给原生清掉待处理路由（避免无限重试）。
+window.RadMusicRoute = {
+  open(route) {
+    const name = String(route || '');
+    if (name === 'player') { openPlayerPage(); return true; }
+    if (name && (VIEWS[name] || name === 'settings')) { navigate(name); return true; }
+    return false;
+  }
+};
 
 // ---------------------------------------------------------------- 启动
 async function init() {

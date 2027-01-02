@@ -1,7 +1,21 @@
 // 局域网开放（LAN）测试：配置与监听、账号 / 访客、访问范围、元数据与文件下载、
 // 插件调用与记录、设备在线 / 断连 / 踢下线、独立端口隔离、客户端连接与远程下载
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+#endif
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -39,6 +53,82 @@ void write_bytes(const std::filesystem::path& path, const std::string& content) 
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     out.write(content.data(), static_cast<std::streamsize>(content.size()));
     out.close();
+}
+
+#ifdef _WIN32
+using test_udp_socket = SOCKET;
+constexpr test_udp_socket kBadTestUdp = INVALID_SOCKET;
+void test_udp_close(test_udp_socket s) { if (s != INVALID_SOCKET) closesocket(s); }
+#else
+using test_udp_socket = int;
+constexpr test_udp_socket kBadTestUdp = -1;
+void test_udp_close(test_udp_socket s) { if (s >= 0) ::close(s); }
+#endif
+
+test_udp_socket test_udp_open_loopback(uint16_t* out_port) {
+#ifdef _WIN32
+    static const bool winsock_ok = []() {
+        WSADATA data;
+        return WSAStartup(MAKEWORD(2, 2), &data) == 0;
+    }();
+    if (!winsock_ok) return INVALID_SOCKET;
+#endif
+    test_udp_socket s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == kBadTestUdp) return kBadTestUdp;
+    sockaddr_in local;
+    std::memset(&local, 0, sizeof(local));
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    local.sin_port = 0;
+    if (::bind(s, reinterpret_cast<sockaddr*>(&local), sizeof(local)) != 0) {
+        test_udp_close(s);
+        return kBadTestUdp;
+    }
+    socklen_t len = sizeof(local);
+    ::getsockname(s, reinterpret_cast<sockaddr*>(&local), &len);
+    if (out_port != nullptr) *out_port = ntohs(local.sin_port);
+#ifdef _WIN32
+    DWORD timeout = 1500;
+    ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+#else
+    timeval timeout{};
+    timeout.tv_sec = 1;
+    timeout.tv_usec = 500000;
+    ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+#endif
+    return s;
+}
+
+void test_udp_send(test_udp_socket s, const std::string& ip, uint16_t port, const std::string& payload) {
+    sockaddr_in target;
+    std::memset(&target, 0, sizeof(target));
+    target.sin_family = AF_INET;
+    target.sin_port = htons(port);
+    if (::inet_pton(AF_INET, ip.c_str(), &target.sin_addr) != 1) return;
+    ::sendto(s, payload.data(), static_cast<int>(payload.size()), 0, reinterpret_cast<sockaddr*>(&target),
+             sizeof(target));
+}
+
+std::string test_udp_recv(test_udp_socket s) {
+    char buffer[1400];
+    sockaddr_in from;
+    socklen_t from_len = sizeof(from);
+    const int n = static_cast<int>(::recvfrom(s, buffer, sizeof(buffer) - 1, 0, reinterpret_cast<sockaddr*>(&from),
+                                              &from_len));
+    if (n <= 0) return std::string();
+    return std::string(buffer, static_cast<size_t>(n));
+}
+
+void test_send_broadcast_beacon(const std::string& from_ip, uint16_t to_port, const std::string& id,
+                                const std::string& name, uint16_t host_port, bool guest) {
+    json::Value beacon = json::Value::object();
+    beacon.set("id", id);
+    beacon.set("name", name);
+    beacon.set("port", static_cast<long long>(host_port));
+    beacon.set("guest", guest);
+    test_udp_socket s = test_udp_open_loopback(nullptr);
+    test_udp_send(s, from_ip, to_port, std::string("RADMUSIC_LAN_BEACON/1 ") + beacon.dump(-1));
+    test_udp_close(s);
 }
 
 Quality lan_lossless() {
@@ -172,6 +262,7 @@ struct LanFixture {
         api->set_importer(importer.get());
         lan = std::make_unique<LanService>(*paths);
         lan->load();
+        lan->set_discovery_port(0);   // 旧用例不参与 UDP 自动发现，避免受宿主网络环境影响
         api->set_lan(lan.get());
         lan->set_listener_hooks(
             [this](const std::string& host, uint16_t port) -> Status {
@@ -1455,4 +1546,129 @@ TEST_CASE(test_lan_client_connect_proxy_and_download) {
         CHECK_EQ(reloaded.hosts()[0].port, lan_port);
         CHECK_EQ(reloaded.client_device_id(), client.lan->client_device_id());
     }
+}
+
+TEST_CASE(test_lan_auto_discovery) {
+    // 1) 主机收到 UDP 探测包后立刻单播回信标（含名称 / 当前局域网端口）
+    {
+        LanFixture beacon_host("discover_beacon_host");
+        beacon_host.lan->set_discovery_port(19101);
+        CHECK(beacon_host.enable_lan(18767, true, true).ok());
+        json::Value patch = json::Value::object();
+        patch.set("server_name", std::string("书桌主机"));
+        CHECK(beacon_host.lan->update_config(patch).ok());
+        beacon_host.lan->step();   // 打开发现 socket，周期探测可忽略
+
+        test_udp_socket probe_socket = test_udp_open_loopback(nullptr);
+        CHECK(probe_socket != kBadTestUdp);
+        if (probe_socket != kBadTestUdp) {
+            test_udp_send(probe_socket, "127.0.0.1", 19101, "RADMUSIC_LAN_PROBE/1");
+            beacon_host.lan->step();   // 读探测包并单播回信标
+            const std::string reply = test_udp_recv(probe_socket);
+            CHECK(reply.rfind("RADMUSIC_LAN_BEACON/1 ", 0) == 0);
+            json::ParseError parse_error;
+            const json::Value parsed =
+                json::Value::parse(reply.substr(std::string("RADMUSIC_LAN_BEACON/1 ").size()), &parse_error);
+            CHECK(parsed.is_object());
+            CHECK_EQ(parsed.get_string("name"), std::string("书桌主机"));
+            CHECK_EQ(parsed.get_int("port"), 18767);
+            CHECK(parsed.get_bool("guest"));
+            CHECK(!parsed.get_string("id").empty());
+            test_udp_close(probe_socket);
+        }
+    }
+
+    // 2) 客户端收到信标 → 自动登记主机 → 自动访客登录 → 统计代理可用；删除后不再被自动加回
+    LanFixture host("discover_client_host");
+    host.lan->set_discovery_port(0);
+    json::Value host_patch = json::Value::object();
+    host_patch.set("enabled", true);
+    host_patch.set("host", std::string("127.0.0.1"));
+    host_patch.set("port", 18981);
+    host_patch.set("allow_register", true);
+    host_patch.set("guest_enabled", true);
+    host_patch.set("server_name", std::string("书房主机"));
+    CHECK(host.lan->update_config(host_patch).ok());
+    host.lan->set_guest_scope(scope_json(true, false, true, true, false, "none"));
+
+    HttpServer host_server("127.0.0.1", 0, *host.api);
+    CHECK(host_server.start().ok());
+    CHECK(host_server.bind_lan_listener("127.0.0.1", 0).ok());
+    const uint16_t lan_port = host_server.lan_port();
+    CHECK(lan_port != 0);
+    std::thread host_loop([&host_server]() { host_server.serve_forever(30); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    LanFixture client("discover_client_side");
+    client.lan->set_discovery_port(19102);
+    client.lan->step();   // 绑定发现端口
+
+    test_send_broadcast_beacon("127.0.0.1", 19102, "disc-host-001", "书房主机", lan_port, true);
+    std::string host_id;
+    bool authenticated = false;
+    for (int i = 0; i < 150; ++i) {
+        client.lan->step();
+        const auto hosts = client.lan->hosts();
+        if (!hosts.empty()) {
+            host_id = hosts[0].id;
+            if (hosts[0].authenticated) {
+                authenticated = true;
+                CHECK(hosts[0].auto_discovered);
+                CHECK(hosts[0].guest);
+                CHECK(hosts[0].online);
+                CHECK_EQ(hosts[0].name, std::string("书房主机"));
+                CHECK_EQ(hosts[0].host, std::string("127.0.0.1"));
+                CHECK_EQ(hosts[0].port, lan_port);
+                CHECK_EQ(hosts[0].remote_id, std::string("disc-host-001"));
+                break;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK(authenticated);
+    CHECK(!host_id.empty());
+    CHECK_EQ(client.lan->hosts().size(), static_cast<size_t>(1));
+
+    // 自动访客连接后：本机统计代理可以直接走这台主机（统计同步无需手动选主机）
+    if (!host_id.empty()) {
+        json::Value stats = json::Value::object();
+        stats.set("host_id", host_id);
+        const ApiResponse sync = call_lan(client, "POST /music/lan/client/stats", stats);
+        CHECK(sync.ok());
+
+        // 持久化包含自动发现 / 对端实例 id 信息
+        {
+            LanService reloaded(*client.paths);
+            CHECK(reloaded.load().ok());
+            CHECK_EQ(reloaded.hosts().size(), static_cast<size_t>(1));
+            CHECK(reloaded.hosts()[0].auto_discovered);
+            CHECK_EQ(reloaded.hosts()[0].remote_id, std::string("disc-host-001"));
+        }
+
+        // 用户主动删除：记住屏蔽，同一主机再次广播也不会被自动加回来
+        CHECK(call_lan(client, "DELETE /music/lan/client/hosts/" + host_id).ok());
+        test_send_broadcast_beacon("127.0.0.1", 19102, "disc-host-001", "书房主机", lan_port, true);
+        for (int i = 0; i < 8; ++i) {
+            client.lan->step();
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        CHECK(client.lan->hosts().empty());
+    }
+
+    // 3) 主机未开启局域网开放时不回应探测包
+    {
+        LanFixture closed_host("discover_closed_host");
+        closed_host.lan->set_discovery_port(19103);
+        closed_host.lan->step();
+        test_udp_socket probe_socket = test_udp_open_loopback(nullptr);
+        if (probe_socket != kBadTestUdp) {
+            test_udp_send(probe_socket, "127.0.0.1", 19103, "RADMUSIC_LAN_PROBE/1");
+            closed_host.lan->step();
+            CHECK(test_udp_recv(probe_socket).empty());
+            test_udp_close(probe_socket);
+        }
+    }
+
+    host_server.stop();
+    host_loop.join();
 }

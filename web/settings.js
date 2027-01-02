@@ -4962,8 +4962,9 @@ function lanHostSummaryHtml(h, selected) {
   const account = h.authenticated
     ? '<span class="md-chip">' + (h.guest ? '访客' : esc(h.display_name || h.username || '已登录')) + '</span>'
     : '<span class="md-chip">未登录</span>';
+  const auto = h.auto_discovered ? '<span class="md-chip">自动发现</span>' : '';
   return '<div class="field lan-host' + (selected ? ' selected' : '') + '" data-lan-host-row="' + esc(h.id) + '">' +
-    '<div class="field-info"><strong>' + esc(h.name || h.address) + ' ' + status + ' ' + account +
+    '<div class="field-info"><strong>' + esc(h.name || h.address) + ' ' + status + ' ' + account + ' ' + auto +
       (h.remote_name ? ' <span class="note">· ' + esc(h.remote_name) + '</span>' : '') + '</strong>' +
       '<span>' + esc(h.address || (h.host + ':' + h.port)) +
       (h.last_error ? ' · ' + esc(h.last_error) : '') + '</span></div>' +
@@ -5231,9 +5232,10 @@ async function renderLan(host, root) {
     '<div class="row" style="margin-bottom:8px"><button class="btn ghost small" id="lan-refresh-logs">' +
       icon('refresh', 14) + '刷新</button></div><div id="lan-logs-body">' + lanLogsHtml(logs) + '</div>');
 
+  const hostEmptyHtml = '<p class="note" style="margin:0">还没有发现远程设备。同一局域网内开启「局域网开放」的客户端会自动出现在这里（识别后自动以访客身份连接）；也可以手动填写地址添加。</p>';
   const hostsHtml = hosts.length
     ? hosts.map((h) => lanHostSummaryHtml(h, selectedHost && h.id === selectedHost.id)).join('')
-    : '<p class="note" style="margin:0">还没有添加远程设备。在下方填写其它客户端开启的局域网地址（IP:端口）。</p>';
+    : hostEmptyHtml;
 
   const clientCard = card('连接到其他客户端（调用对方的曲库与插件）',
     '本机作为调用方，连接同一局域网内开启了「局域网开放」的其它客户端：在对方主机上登录账号或注册新账号，也可直接使用访客账号；' +
@@ -5246,6 +5248,8 @@ async function renderLan(host, root) {
       '<input class="acc-input" id="lan-host-address" type="text" placeholder="对方地址，如 192.168.1.10:8766" style="flex:1 1 220px" />' +
       '<input class="acc-input" id="lan-host-name" type="text" placeholder="备注名称（可选）" style="flex:0 1 160px" />' +
       '<button class="btn primary" id="lan-add-host">' + icon('plus', 16) + '添加设备</button>' +
+      '<button class="btn" id="lan-discover-host" title="在局域网内广播搜索开启了局域网开放的主机（也会自动发现）">' +
+        icon('search', 16) + '搜索局域网主机</button>' +
     '</div>' +
     '<div id="lan-client-hosts-list">' + hostsHtml + '</div>' +
     '<div class="lan-client-panel" id="lan-client-panel">' + lanClientPanelHtml(selectedHost) + '</div>' +
@@ -5437,48 +5441,72 @@ async function renderLan(host, root) {
     lanView.authMode = 'login';
     renderLan(host, root);
   };
-  $$('[data-lan-host-select]', host).forEach((btn) => btn.addEventListener('click', () => selectHost(btn.dataset.lanHostSelect)));
-  $$('[data-lan-host-remove]', host).forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const id = btn.dataset.lanHostRemove;
-      const ok = await confirmDialog({title: '删除远程设备', message: '会同时清除保存的登录令牌与该设备的下载任务。', okLabel: '删除', danger: true});
-      if (!ok) return;
-      const resp = await api('DELETE', '/music/lan/client/hosts/' + encodeURIComponent(id));
-      toast(resp.code === 0 ? '设备已删除' : lanErr(resp), resp.code === 0 ? 'ok' : 'error');
-      renderLan(host, root);
-    });
-  });
-  $$('[data-lan-host-connect]', host).forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const resp = await api('POST', '/music/lan/client/connect', {host_id: btn.dataset.lanHostConnect});
-      toast(resp.code === 0 ? '连接正常' + (resp.data && resp.data.info && resp.data.info.name ? '：' + resp.data.info.name : '')
-        : lanErr(resp), resp.code === 0 ? 'ok' : 'error');
-      renderLan(host, root);
-    });
-  });
-  $$('[data-lan-host-status]', host).forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const id = btn.dataset.lanHostStatus;
-      const resp = await api('POST', '/music/lan/client/status', {host_id: id});
-      if (resp.code === 0) {
-        if (!resp.data.online) toast(lanErr({message: resp.data.message || '设备已断连'}), 'error');
-        else if (!resp.data.authenticated && resp.data.message) toast(resp.data.message, 'warn');
-        else if (resp.data.authenticated) toast('设备在线，登录状态有效', 'ok');
-        else toast('设备在线，尚未登录', 'info');
+  // 主机列表会随 UDP 自动发现动态变化：用事件委托保证列表重绘后按钮仍可用
+  const hostsListEl = $('#lan-client-hosts-list', host);
+  if (hostsListEl) {
+    hostsListEl.dataset.hostSig = lanHostsSignature(hosts);
+    hostsListEl.dataset.selState = lanHostStateSig(selectedHost);
+    hostsListEl.addEventListener('click', async (event) => {
+      const btn = event.target && event.target.closest ? event.target.closest('button') : null;
+      if (!btn) return;
+      if (btn.dataset.lanHostSelect) {
+        selectHost(btn.dataset.lanHostSelect);
+        return;
+      }
+      if (btn.dataset.lanHostRemove) {
+        const id = btn.dataset.lanHostRemove;
+        const ok = await confirmDialog({title: '删除远程设备', message: '会同时清除保存的登录令牌与该设备的下载任务；删除后该设备不会再次被自动发现（仍可手动添加）。', okLabel: '删除', danger: true});
+        if (!ok) return;
+        const resp = await api('DELETE', '/music/lan/client/hosts/' + encodeURIComponent(id));
+        toast(resp.code === 0 ? '设备已删除' : lanErr(resp), resp.code === 0 ? 'ok' : 'error');
         renderLan(host, root);
-      } else {
-        toast(lanErr(resp), 'error');
+        return;
+      }
+      if (btn.dataset.lanHostConnect) {
+        const resp = await api('POST', '/music/lan/client/connect', {host_id: btn.dataset.lanHostConnect});
+        toast(resp.code === 0 ? '连接正常' + (resp.data && resp.data.info && resp.data.info.name ? '：' + resp.data.info.name : '')
+          : lanErr(resp), resp.code === 0 ? 'ok' : 'error');
+        renderLan(host, root);
+        return;
+      }
+      if (btn.dataset.lanHostStatus) {
+        const id = btn.dataset.lanHostStatus;
+        const resp = await api('POST', '/music/lan/client/status', {host_id: id});
+        if (resp.code === 0) {
+          if (!resp.data.online) toast(lanErr({message: resp.data.message || '设备已断连'}), 'error');
+          else if (!resp.data.authenticated && resp.data.message) toast(resp.data.message, 'warn');
+          else if (resp.data.authenticated) toast('设备在线，登录状态有效', 'ok');
+          else toast('设备在线，尚未登录', 'info');
+          renderLan(host, root);
+        } else {
+          toast(lanErr(resp), 'error');
+        }
+        return;
+      }
+      if (btn.dataset.lanHostLogout) {
+        const id = btn.dataset.lanHostLogout;
+        const resp = await api('POST', '/music/lan/client/logout', {host_id: id});
+        toast(resp.code === 0 ? '已退出该设备登录' : lanErr(resp), resp.code === 0 ? 'ok' : 'error');
+        renderLan(host, root);
       }
     });
-  });
-  $$('[data-lan-host-logout]', host).forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const id = btn.dataset.lanHostLogout;
-      const resp = await api('POST', '/music/lan/client/logout', {host_id: id});
-      toast(resp.code === 0 ? '已退出该设备登录' : lanErr(resp), resp.code === 0 ? 'ok' : 'error');
-      renderLan(host, root);
+  }
+  const discoverBtn = $('#lan-discover-host', host);
+  if (discoverBtn) {
+    discoverBtn.addEventListener('click', async () => {
+      discoverBtn.disabled = true;
+      const resp = await api('POST', '/music/lan/client/discover', {});
+      toast(resp.code === 0 ? '正在搜索局域网主机，发现后会自动出现在列表里' : lanErr(resp),
+        resp.code === 0 ? 'ok' : 'error');
+      setTimeout(() => {
+        if (document.body.contains(host)) {
+          lanRefreshClientHosts(host, root);
+          const again = $('#lan-discover-host', host);
+          if (again) again.disabled = false;
+        }
+      }, 900);
     });
-  });
+  }
   lanViewUpdateJobs(host, jobs);
   const refreshJobs = $('#lan-refresh-jobs', host);
   if (refreshJobs) {
@@ -5671,6 +5699,47 @@ function lanViewUpdateJobs(hostEl, jobs) {
   });
 }
 
+function lanHostsSignature(hosts) {
+  return JSON.stringify((hosts || []).map((h) => ({
+    id: h.id, name: h.name, host: h.host, port: h.port, online: !!h.online,
+    authenticated: !!h.authenticated, guest: !!h.guest, auto: !!h.auto_discovered,
+    err: h.last_error || ''
+  })));
+}
+
+function lanHostStateSig(host) {
+  if (!host) return '';
+  return [host.id, host.authenticated ? 1 : 0, host.online ? 1 : 0, host.guest ? 1 : 0,
+    host.username || '', host.display_name || '', host.remote_name || '', host.auto_discovered ? 1 : 0].join('|');
+}
+
+// 轮询刷新客户端主机列表：UDP 自动发现 / 自动访客登录可能随时改变在线与登录状态
+async function lanRefreshClientHosts(hostEl, rootEl) {
+  const listEl = $('#lan-client-hosts-list', hostEl);
+  if (!listEl) return;
+  const resp = await api('GET', '/music/lan/client/hosts', null, {skipAuthEvent: true});
+  if (resp.code !== 0 || !resp.data || !Array.isArray(resp.data.hosts)) return;
+  const hosts = resp.data.hosts;
+  if (!lanView.selectedHostId && hosts.length) {
+    lanView.selectedHostId = hosts[0].id;
+    renderLan(hostEl, rootEl);
+    return;
+  }
+  const sig = lanHostsSignature(hosts);
+  if (sig !== (listEl.dataset.hostSig || '')) {
+    listEl.dataset.hostSig = sig;
+    listEl.innerHTML = hosts.length
+      ? hosts.map((h) => lanHostSummaryHtml(h, h.id === lanView.selectedHostId)).join('')
+      : '<p class="note" style="margin:0">还没有发现远程设备。同一局域网内开启「局域网开放」的客户端会自动出现在这里（识别后自动以访客身份连接）；也可以手动填写地址添加。</p>';
+  }
+  const selected = hosts.find((h) => h.id === lanView.selectedHostId) || null;
+  const stateSig = lanHostStateSig(selected);
+  if (selected && stateSig !== (listEl.dataset.selState || '')) {
+    // 选中主机的登录 / 在线状态变了（例如后台自动访客登录成功）：重绘面板
+    renderLan(hostEl, rootEl);
+  }
+}
+
 function startLanPoll(hostEl, rootEl) {
   stopLanPoll();
   lanPollTimer = setInterval(async () => {
@@ -5682,6 +5751,7 @@ function startLanPoll(hostEl, rootEl) {
       api('GET', '/music/lan/devices', null, {skipAuthEvent: true}),
       api('GET', '/music/lan/client/downloads', null, {skipAuthEvent: true})
     ]);
+    lanRefreshClientHosts(hostEl, rootEl);
     if (devicesResp.code === 0) {
       const body = $('#lan-devices-body', hostEl);
       if (body) {

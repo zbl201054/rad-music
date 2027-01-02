@@ -17,6 +17,17 @@
     <string name="action_next">下一首</string>
 
     <string name="widget_description">桌面小部件：显示正在播放的歌曲与封面，可直接切歌 / 播放暂停</string>
+    <string name="widget_description_card">大卡片小部件：歌曲信息、播控与播放页 / 发现 / 搜索 / 私人 FM 快捷入口</string>
+    <string name="widget_description_square">方形小部件：居中封面、歌名与播控按钮</string>
+    <string name="widget_description_mini">迷你小部件：专辑封面 + 一键播放 / 暂停</string>
+    <string name="widget_label_standard">Rad Music · 播放条</string>
+    <string name="widget_label_card">Rad Music · 大卡片</string>
+    <string name="widget_label_square">Rad Music · 方形</string>
+    <string name="widget_label_mini">Rad Music · 迷你</string>
+    <string name="widget_entry_player">播放页</string>
+    <string name="widget_entry_discover">发现</string>
+    <string name="widget_entry_search">搜索</string>
+    <string name="widget_entry_fm">私人FM</string>
     <string name="widget_idle_hint">点按打开 Rad Music，开始播放</string>
     <string name="widget_cover_desc">专辑封面</string>
 

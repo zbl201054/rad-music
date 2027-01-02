@@ -9,6 +9,8 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- 局域网自动发现（UDP 广播）需要持有 Wi-Fi 组播锁，否则很多机型收不到/发不出广播包 -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
@@ -55,17 +57,54 @@
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
 
-        <!-- 桌面小部件：控制按钮直接指向 PlaybackService，和通知栏按钮共用同一条指令链路 -->
+        <!-- 桌面小部件：提供四种样式，控制按钮直接指向 PlaybackService，
+             和通知栏按钮共用同一条指令链路 -->
         <receiver
             android:name=".PlaybackWidgetProvider"
             android:exported="true"
-            android:label="@string/widget_description">
+            android:label="@string/widget_label_standard">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"
                 android:resource="@xml/playback_widget_info" />
+        </receiver>
+
+        <receiver
+            android:name=".PlaybackWidgetCardProvider"
+            android:exported="true"
+            android:label="@string/widget_label_card">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/playback_widget_card_info" />
+        </receiver>
+
+        <receiver
+            android:name=".PlaybackWidgetSquareProvider"
+            android:exported="true"
+            android:label="@string/widget_label_square">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/playback_widget_square_info" />
+        </receiver>
+
+        <receiver
+            android:name=".PlaybackWidgetMiniProvider"
+            android:exported="true"
+            android:label="@string/widget_label_mini">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/playback_widget_mini_info" />
         </receiver>
     </application>
 </manifest>
