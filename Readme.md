@@ -15,7 +15,7 @@
 </p>
 
 **仓库地址**：[GitHub](https://github.com/zbl201054/rad-music) · [Gitee 镜像](https://gitee.com/bolin2010/rad-music)  
-**当前发布**：`v0.20.0`（正式版）
+**当前发布**：`v0.21.2`（正式版）· `v0.22.0-canary`（金丝雀预览）
 
 ---
 
@@ -43,7 +43,7 @@
 
 适合想要「双击就用、有窗口、系统媒体控件」的用户。
 
-1. 下载 `rad-music-v0.20.0-win64-desktop-setup.exe`。
+1. 下载 `rad-music-v0.21.2-win64-desktop-setup.exe`。
 2. 双击安装。安装向导可选简体中文 / English，安装位置可改，默认在 `%LOCALAPPDATA%\Programs\RadMusic`，普通权限安装不需要 UAC。
 3. 安装完成后会自动启动 Rad Music；以后从开始菜单或桌面快捷方式打开即可。
 4. 想收开发预览更新：进入 **设置 → 版本 → 频道**，选「开发版」（或「金丝雀」）。
@@ -129,7 +129,7 @@ Linux / macOS 用 `make`/`cmake` 即可，产物名不带 `.exe`。改过 `.hpp`
 - **Windows 卸载**：通过安装包添加的「卸载 Rad Music」入口；安装时会询问是否一并删除曲库。免安装版直接删目录即可。
 - **数据位置**：默认在安装目录旁的 `radmusic-data/`（桌面端）或服务端 `--root` 指定的目录。升级不会动曲库、设置和 Cookie。
 
-> v0.20.0 包含：清缓存不再丢掉在线曲目（曲库元数据搬出 cache）、曲库封面自动补齐并落盘、安卓 WebView 后台播放不再卡顿爆音，以及 v0.19.0 的插件框架重构（pluginapi / rdp 加密包 / 权限系统）与 MD3 界面 + Liquid Glass dock。
+> v0.21.2 包含：启动自动检测更新（桌面 / 安卓弹窗提醒，GitHub 不可达自动回退 Gitee）、私人 FM 与听歌报告自动偏好、网易云 / 哔哩哔哩播放记录上报、三套组件主题（MD3 Expressive / Miuix / Fluent 2）、主页双布局、最近播放、听歌统计与竖屏悬浮 Dock，以及 v0.20.0 的曲库封面自动补齐、清缓存不再丢歌。预览用户可切「金丝雀」频道尝鲜 v0.22.0-canary（账号系统 / 局域网开放 / 跨设备听歌统计同步）。
 
 ### 常见问题
 
@@ -177,7 +177,7 @@ Rad Music is a self-hostable music library that unifies local files and online s
 - **Android**: install `*-android-arm64.apk`. Local mode ships built-in Java source plugins; connecting to a desktop service reuses its sources and cookies.
 - **From source**: see [From source](#从源码构建) above, or read [Technical.md](Technical.md#从源码构建与运行细节).
 
-Prebuilt packages: [GitHub Releases](https://github.com/zbl201054/rad-music/releases/tag/v0.20.0) · [Gitee mirror](https://gitee.com/bolin2010/rad-music/releases).  
+Prebuilt packages: [GitHub Releases](https://github.com/zbl201054/rad-music/releases/tag/v0.21.2) · [Gitee mirror](https://gitee.com/bolin2010/rad-music/releases).  
 Architecture, API, data format, plugins, tests and the full changelog live in [Technical.md](Technical.md).
 
 Licensed under [MITNC-1.1](LICENSE) (MIT + No Capture License, source-available, not OSI open source).
