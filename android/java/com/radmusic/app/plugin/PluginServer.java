@@ -15,6 +15,11 @@ import java.net.Socket;
 import java.nio.charset.Charset;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 插件 HTTP 服务（跑在 app 进程内的线程里，只监听 127.0.0.1）。
@@ -37,6 +42,27 @@ final class PluginServer {
     private ServerSocket serverSocket;
     private Thread acceptThread;
     private volatile boolean running;
+
+    /**
+     * 请求处理线程池：连接不再「一连接一线程」地无限新建。
+     *
+     * 每个 /media 是在线音频的流式代理，一条连接会占住线程直到这一整段音频传完，
+     * 所以不能用小固定池（会把并发流和 /request 搜索请求互相堵死）；这里用
+     * 0 核心 + 32 上限的弹性池：空闲 30s 自动回收，突发时按需扩到最多 32 条并发。
+     * 线程用守护线程，随进程退出；超出上限的新连接直接关闭，返回可预期的快速失败。
+     */
+    private static final int MAX_WORKERS = 32;
+    private final ThreadPoolExecutor workers = new ThreadPoolExecutor(
+            0, MAX_WORKERS, 30L, TimeUnit.SECONDS,
+            new SynchronousQueue<Runnable>(),
+            new ThreadFactory() {
+                @Override
+                public Thread newThread(Runnable runnable) {
+                    Thread thread = new Thread(runnable, "plugin-" + source.platform() + "-req");
+                    thread.setDaemon(true);
+                    return thread;
+                }
+            });
 
     PluginServer(int port, Source source) {
         this.port = port;
@@ -83,23 +109,36 @@ final class PluginServer {
             }
             serverSocket = null;
         }
+        workers.shutdownNow();
     }
 
     private void acceptLoop() {
         while (running) {
             try {
                 final Socket socket = serverSocket.accept();
-                Thread worker = new Thread(new Runnable() {
-                    @Override
-                    public void run() {
-                        handle(socket);
+                try {
+                    workers.execute(new Runnable() {
+                        @Override
+                        public void run() {
+                            handle(socket);
+                        }
+                    });
+                } catch (RejectedExecutionException rejected) {
+                    // 并发连接已满：立刻关掉这条连接，别让它继续占 fd
+                    Http.log("插件请求线程已满，拒绝连接");
+                    try {
+                        socket.close();
+                    } catch (IOException ignored) {
+                        // 忽略
                     }
-                }, "plugin-req");
-                worker.setDaemon(true);
-                worker.start();
+                }
             } catch (IOException e) {
                 if (running) Http.log("accept 失败：" + e.getMessage());
                 else break;
+            } catch (Throwable t) {
+                // 线程池已关闭（服务停止中）等情况不要打崩 accept 线程
+                if (!running) break;
+                Http.log("accept 异常：" + t);
             }
         }
     }

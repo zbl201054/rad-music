@@ -8,9 +8,11 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -220,9 +222,25 @@ public:
 private:
     const LibraryPaths& paths_;
     const MergeStore* merge_ = nullptr;
+
     // 全库扫描查找（同曲同质 / location 冲突检测）；返回 (path, base)
     std::vector<std::pair<MetaPath, BaseInfo>> scan_matching(
         const std::function<bool(const BaseInfo&)>& pred) const;
+
+    // sha / platform:id → MetaPath 的内存索引。
+    // 旧实现在每次 find_by_sha 时都要遍历整棵 meta 目录并逐个解析 base.json（O(N) 磁盘 I/O），
+    // 播放本地音频的每个 Range 请求（/music/audio/{sha}）都会触发一次 —— 曲库越大起播 / 拖动
+    // 越慢。这里改为首次查找时扫描一遍建索引，写操作同步维护；索引未命中时再重建一次以
+    // 兜住外部改动（迁移 / 手工改文件）。查找与写入由 lookup_mutex_ 串行化，可跨线程调用。
+    mutable std::mutex lookup_mutex_;
+    mutable bool lookup_ready_ = false;
+    mutable std::unordered_map<std::string, MetaPath> lookup_by_sha_;
+    mutable std::unordered_map<std::string, MetaPath> lookup_by_platform_id_;
+    mutable std::unordered_map<std::string, std::string> lookup_path_to_sha_;   // 路径键 → sha
+
+    void rebuild_lookup_locked() const;
+    void index_apply_locked(const MetaPath& path, const BaseInfo& base);
+    void index_remove_locked(const MetaPath& path);
 };
 
 // 文本文件工具（供其它模块复用）

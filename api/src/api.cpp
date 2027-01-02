@@ -13,15 +13,18 @@
 #include <system_error>
 #include <vector>
 
+#include "radmusic/accounts.hpp"
 #include "radmusic/cache.hpp"
 #include "radmusic/backup.hpp"
 #include "radmusic/collections.hpp"
 #include "radmusic/crypto.hpp"
+#include "radmusic/dependency.hpp"
 #include "radmusic/decrypt.hpp"
 #include "radmusic/download.hpp"
 #include "radmusic/groupkey.hpp"
 #include "radmusic/httpclient.hpp"
 #include "radmusic/identify.hpp"
+#include "radmusic/lan.hpp"
 #include "radmusic/log.hpp"
 #include "radmusic/merge.hpp"
 #include "radmusic/migrate.hpp"
@@ -201,7 +204,10 @@ EqState EqState::from_json(const json::Value& v) {
 
 ApiDispatcher::ApiDispatcher(const LibraryPaths& paths, PluginRegistry& plugins, CoreEngine& engine,
                              MetaCache& meta, LibraryIndex& index)
-    : paths_(paths), plugins_(plugins), engine_(engine), meta_(meta), index_(index) {}
+    : paths_(paths), plugins_(plugins), engine_(engine), meta_(meta), index_(index),
+      listen_stats_(paths.root / "listen-stats.json") {
+    (void)listen_stats_.load();   // 文件缺失 / 损坏时从空状态开始，不阻断启动
+}
 
 Status ApiDispatcher::set_eq(const EqState& state) {
     eq_ = state;
@@ -218,12 +224,57 @@ ApiResponse ApiDispatcher::handle(const ApiRequest& request_in) {
     if (request.path_segments.empty()) request.path_segments = split_path(request.path);
     const std::string path = request.path;
     const std::vector<std::string>& seg = request.path_segments;
+    // /lan/v1/...：局域网远程接口（局域网独立端口；令牌鉴权 + 账号访问范围，不走本机账户门禁）
+    if (!seg.empty() && seg[0] == "lan") return h_lan_public(request);
     // /music/<group>[/<rest>...]
     if (seg.size() < 2 || seg[0] != "music") {
         return ApiResponse::failure(ErrorCode::RequestFailed, "未知路径: " + path);
     }
     const std::string& group = seg[1];
 
+    // ---- 本地账户鉴权 + 曲库访问权门禁（accounts 路由自行处理登录态） ----
+    // shutdown 豁免：桌面壳关窗时用 POST /music/shutdown 优雅退出，它是原生代码发的请求，
+    // 不带任何账户令牌；登录锁开启后若被门禁拦下，优雅关闭永远失败，只能等超时被强杀
+    // （插件的收尾通知全部跳过）。服务只监听 127.0.0.1，且 shutdown 需要
+    // {"confirm":"SHUTDOWN"} 确认短语，这里豁免是安全的。
+    if (accounts_ != nullptr && group != "accounts" && group != "shutdown") {
+        if (!accounts_->initialized()) {
+            return ApiResponse::failure(ErrorCode::Unauthorized,
+                                        "尚未注册本地账户，请先完成首次注册并设置密码");
+        }
+        std::string active_account;
+        if (accounts_->require_login()) {
+            auto resolved = accounts_->resolve_session(request.account_token);
+            if (!resolved.has_value()) {
+                return ApiResponse::failure(ErrorCode::Unauthorized, "未登录或会话已过期，请重新登录");
+            }
+            active_account = *resolved;
+        } else {
+            active_account = accounts_->context_account();
+            if (active_account.empty() || !accounts_->account_exists(active_account)) {
+                active_account = accounts_->owner_account_id();
+            }
+        }
+        accounts_->set_context_account(active_account);
+        static const char* const kLibraryGroups[] = {
+            "library", "playlist", "album", "mv", "import", "identify", "download",
+            "share", "backup", "convert",
+        };
+        bool touches_library = false;
+        for (const char* name : kLibraryGroups) {
+            if (group == name) {
+                touches_library = true;
+                break;
+            }
+        }
+        if (touches_library && accounts_->library_access_level(active_account) == "none") {
+            return ApiResponse::failure(ErrorCode::PermissionDenied,
+                                        "曲库未向当前账户开放，请让曲库所有者在 设置 → 账号 → 曲库权限 中开放");
+        }
+    }
+
+    if (group == "accounts") return h_accounts(request);
+    if (group == "lan") return h_lan(request);
     if (group == "load") return h_load(request);
     if (group == "start") return h_play(request, "start");
     if (group == "pause") return h_play(request, "pause");
@@ -271,6 +322,8 @@ ApiResponse ApiDispatcher::handle(const ApiRequest& request_in) {
     if (group == "shutdown") return h_shutdown(request);
     // 检查更新（GET /music/update，POST /music/update/{check|download|apply}）
     if (group == "update") return h_update(request);
+    // 插件运行依赖（GET /music/dependencies，POST /music/dependencies/{install|cancel|recheck}）
+    if (group == "dependencies" || group == "deps") return h_dependencies(request);
     // 「打开所在文件夹」：下载完成后在资源管理器里定位文件
     if (group == "open-folder" || group == "openfolder" || group == "reveal") return h_open_folder(request);
     // 歌单分享 / 曲库导出导入（v0.13）
@@ -285,6 +338,8 @@ ApiResponse ApiDispatcher::handle(const ApiRequest& request_in) {
     if (group == "langs" || group == "language") return h_langs(request);
     // 格式转换（ffmpeg 功能插件）
     if (group == "convert" || group == "transcode") return h_convert(request);
+    // 听歌统计跨设备同步（手机端连接电脑端后共用一份听歌报告）
+    if (group == "listen-stats" || group == "listenstats") return h_listen_stats(request);
 
     return ApiResponse::failure(ErrorCode::RequestFailed, "未知接口: " + path);
 }
@@ -557,13 +612,21 @@ ApiResponse ApiDispatcher::h_request(const ApiRequest& request) {
 
     const json::Value* params = request.body.find("params");
     json::Value empty = json::Value::object();
-    auto result = plugin->request(op, params ? *params : empty);
+    json::Value forwarded = params ? *params : empty;
+    // 宿主托管账号：把当前本地账户可用的插件凭据注入到 _host_account（远程插件在 remote_source 也会再补一次，幂等）
+    if (AccountStore* store = account_store(); store != nullptr) {
+        forwarded = store->augment_plugin_params(plugin->manifest().id, op, forwarded);
+    }
+    auto result = plugin->request(op, forwarded);
     if (!result.ok()) return ApiResponse::from_status(result.status());
 
+    json::Value value = result.value();
+    // 宿主托管模式：插件回传的 login_* 凭据只交给宿主账户模块落库，绝不下发前端
+    if (value.is_object() && value.contains("credential")) value.erase("credential");
     json::Value data = json::Value::object();
     data.set("source", source);
     data.set("op", op);
-    data.set("result", result.value());
+    data.set("result", value);
     return ApiResponse::success(data);
 }
 
@@ -2930,6 +2993,7 @@ ApiResponse ApiDispatcher::h_plugin_settings(const ApiRequest& request) {
             // 插件返回的 data 是个对象，混入宿主的元信息
             const json::Value& remote = result.value();
             if (remote.is_object()) {
+                if (const json::Value* v = remote.find("credential")) (void)v;   // 凭据不下发
                 if (const json::Value* v = remote.find("login"); v && !v->is_null()) data.set("login", *v);
                 if (const json::Value* v = remote.find("cookie_file"); v && v->is_string()) data.set("cookie_file", *v);
                 if (const json::Value* v = remote.find("config_file"); v && v->is_string()) data.set("config_file", *v);
@@ -2953,6 +3017,45 @@ ApiResponse ApiDispatcher::h_plugin_settings(const ApiRequest& request) {
         data.set("warning", plugins_.is_enabled(id)
             ? std::string("该插件未提供设置项")
             : std::string("该插件已禁用，启用后可见设置"));
+    }
+
+    // 宿主账户系统：该插件的账号摘要与当前账户可见的插件账户（设置页插件详情用）
+    if (accounts_ != nullptr) {
+        const std::string viewer = accounts_->context_account();
+        bool account_capable = false;
+        for (const auto& cap : manifest->capabilities) {
+            if (cap == "check_login" || cap == "login_cookie" || cap == "login_qr_start" ||
+                cap == "login_phone" || cap == "login_qr_check") {
+                account_capable = true;
+                break;
+            }
+        }
+        if (account_capable) {
+            json::Value summary = json::Value::object();
+            summary.set("plugin_id", id);
+            json::Value accounts_list = json::Value::array();
+            const PluginAccountInfo* active_item = nullptr;
+            for (const auto& item : accounts_->visible_plugin_accounts(viewer)) {
+                if (item.plugin_id != id) continue;
+                accounts_list.push_back(accounts_->plugin_account_json(item, viewer));
+            }
+            active_item = accounts_->select_plugin_account(viewer, id);
+            summary.set("total", static_cast<long long>(accounts_list.size()));
+            summary.set("accounts", accounts_list);
+            summary.set("active", active_item ? accounts_->plugin_account_json(*active_item, viewer)
+                                              : json::Value());
+            data.set("account_summary", summary);
+            // 插件登录态以宿主当前选中的插件账户的登录态为准（前端不再直接展示插件本地 cookie 状态）
+            if (active_item != nullptr && active_item->profile.is_object() &&
+                active_item->profile.get_bool("logged_in", false)) {
+                data.set("login", active_item->profile);
+            } else if (active_item == nullptr) {
+                json::Value empty_login = json::Value::object();
+                empty_login.set("logged_in", false);
+                empty_login.set("cookie_present", false);
+                data.set("login", empty_login);
+            }
+        }
     }
 
     // 持久化到宿主 settings.json 的 plugin_settings[id]（便于内置插件 / 声明式插件也能存值）
@@ -3136,6 +3239,54 @@ static json::Value unavailable_update_status(const AppSettings* settings) {
     data.set("threads", static_cast<long long>(values.update_threads));
     data.set("parallel", false);
     return data;
+}
+
+// GET  /music/dependencies            插件运行依赖状态（Python 3 是否就绪 / 安装进度）
+// POST /music/dependencies/install    开始自动下载安装（body: {url?} 自定义直链）
+// POST /music/dependencies/cancel     取消下载安装
+// POST /music/dependencies/recheck    重新检测（手动装完 Python 后无需重启）
+ApiResponse ApiDispatcher::h_dependencies(const ApiRequest& request) {
+    const std::string action = request.segment(2);
+    auto python_dependents = [this]() {
+        std::vector<PythonDependent> dependents;
+        for (const auto& manifest : plugins_.manifests()) {
+            if (!plugins_.is_enabled(manifest.id)) continue;
+            if (!command_uses_python(manifest.command)) continue;
+            dependents.push_back(PythonDependent{manifest.id, manifest.name});
+        }
+        return dependents;
+    };
+    if (dependencies_ == nullptr) {
+        // 未装配（安卓 / 测试宿主）：没有 Python 插件需要依赖管理
+        if (!action.empty()) {
+            return ApiResponse::failure(ErrorCode::RequestFailed, "当前宿主未启用依赖管理");
+        }
+        json::Value data = json::Value::object();
+        data.set("required", false);
+        data.set("ready", true);
+        data.set("required_by", json::Value::array());
+        data.set("dependencies", json::Value::array());
+        return ApiResponse::success(data);
+    }
+    if (action.empty() || action == "status") {
+        return ApiResponse::success(dependencies_->status_json(python_dependents()));
+    }
+    if (request.method != "POST") {
+        return ApiResponse::failure(ErrorCode::RequestFailed, "dependencies/" + action + " 仅支持 POST");
+    }
+    if (action == "install") {
+        std::string error;
+        if (!dependencies_->begin_install(request.body.get_string("url"), &error)) {
+            return ApiResponse::failure(ErrorCode::RequestFailed, error.empty() ? "无法开始下载依赖" : error);
+        }
+    } else if (action == "cancel") {
+        dependencies_->cancel_install();
+    } else if (action == "recheck") {
+        dependencies_->detect();
+    } else {
+        return ApiResponse::failure(ErrorCode::RequestFailed, "未知的依赖操作: " + action);
+    }
+    return ApiResponse::success(dependencies_->status_json(python_dependents()));
 }
 
 ApiResponse ApiDispatcher::h_update(const ApiRequest& request) {
@@ -4746,6 +4897,685 @@ ApiResponse ApiDispatcher::h_langs(const ApiRequest& request) {
     return ApiResponse::success(data);
 }
 
+// 本地账户会话 / 曲库权限的前置校验（供 HTTP 层原始字节上传路径调用）
+ApiResponse ApiDispatcher::authorize_upload(const std::string& token, bool library_write) {
+    if (accounts_ == nullptr) return ApiResponse::success();
+    if (!accounts_->initialized()) {
+        return ApiResponse::failure(ErrorCode::Unauthorized, "尚未注册本地账户，请先完成首次注册并设置密码");
+    }
+    std::string active_account;
+    if (accounts_->require_login()) {
+        auto resolved = accounts_->resolve_session(token);
+        if (!resolved.has_value()) {
+            return ApiResponse::failure(ErrorCode::Unauthorized, "未登录或会话已过期，请重新登录");
+        }
+        active_account = *resolved;
+    } else {
+        active_account = accounts_->context_account();
+        if (active_account.empty() || !accounts_->account_exists(active_account)) {
+            active_account = accounts_->owner_account_id();
+        }
+    }
+    accounts_->set_context_account(active_account);
+    if (library_write && accounts_->library_access_level(active_account) == "none") {
+        return ApiResponse::failure(ErrorCode::PermissionDenied,
+                                    "曲库未向当前账户开放，请让曲库所有者在 设置 → 账号 → 曲库权限 中开放");
+    }
+    return ApiResponse::success();
+}
+
+namespace {
+
+bool account_plugin_capable(const PluginManifest& manifest) {
+    for (const auto& cap : manifest.capabilities) {
+        if (cap == "check_login" || cap == "login_cookie" || cap == "login_qr_start" ||
+            cap == "login_qr_check" || cap == "login_phone") {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string manifest_platform(const PluginManifest& manifest) {
+    return manifest.platforms.empty() ? manifest.id : manifest.platforms.front();
+}
+
+void strip_account_secrets(json::Value& value) {
+    if (!value.is_object()) return;
+    value.erase("credential");
+    value.erase("cookie");
+    value.erase("_host_account");
+}
+
+std::vector<std::string> json_string_list(const json::Value* value) {
+    std::vector<std::string> out;
+    if (value == nullptr || !value->is_array()) return out;
+    for (const auto& item : value->as_array()) {
+        if (item.is_string() && !item.as_string().empty()) out.push_back(item.as_string());
+    }
+    return out;
+}
+
+}  // namespace
+
+// /music/accounts 系列：账号设置项的后端（本地账户 / 插件账户 / 曲库归属）
+ApiResponse ApiDispatcher::h_accounts(const ApiRequest& request) {
+    if (accounts_ == nullptr) {
+        return ApiResponse::failure(ErrorCode::RequestFailed, "宿主账户模块未装配");
+    }
+    const std::string sub = request.segment(2);    // status / register / login / logout / plugins / library / create / update ...
+    const std::string seg3 = request.segment(3);
+    const std::string seg4 = request.segment(4);
+
+    // ---- 解析当前登录账户（会话仅存在宿主内存；未开启登录锁时回退到最近账户 / 所有者） ----
+    auto resolved = accounts_->resolve_session(request.account_token);
+    const bool lock_disabled = accounts_->initialized() && !accounts_->require_login();
+    std::string current;
+    if (resolved.has_value()) {
+        current = *resolved;
+    } else if (lock_disabled) {
+        current = accounts_->context_account();
+        if (current.empty() || !accounts_->account_exists(current)) current = accounts_->owner_account_id();
+    }
+    const bool authed = resolved.has_value() || lock_disabled;
+    if (!current.empty()) accounts_->set_context_account(current);
+
+    auto auth_failure = [&]() {
+        return ApiResponse::failure(ErrorCode::Unauthorized, "未登录或会话已过期，请重新登录");
+    };
+    auto account_of = [&](const std::string& id) -> const LocalAccountInfo* {
+        return accounts_->find_account(id);
+    };
+    auto require_admin = [&]() -> const LocalAccountInfo* {
+        const LocalAccountInfo* me = account_of(current);
+        return (me != nullptr && me->is_admin()) ? me : nullptr;
+    };
+    auto find_source = [&](const std::string& plugin_id) -> std::shared_ptr<ISourcePlugin> {
+        for (const auto& source : plugins_.enabled_sources()) {
+            if (source != nullptr && source->manifest().id == plugin_id) return source;
+        }
+        return nullptr;
+    };
+    auto request_plugin = [&](const std::shared_ptr<ISourcePlugin>& source, const std::string& plugin_id,
+                              const std::string& op, const json::Value& params) {
+        json::Value forwarded = accounts_->augment_plugin_params(plugin_id, op, params);
+        return source->request(op, forwarded);
+    };
+    auto import_legacy_cookies = [&](const std::string& owner_id) {
+        // 老版本插件把 Cookie 存在插件目录的 cookie.txt：首次建立本地账户时迁移进宿主账户
+        for (const auto& manifest : plugins_.manifests()) {
+            if (!account_plugin_capable(manifest) || manifest.dir.empty()) continue;
+            const std::filesystem::path cookie_file = std::filesystem::path(manifest.dir) / "cookie.txt";
+            std::error_code ec;
+            if (!std::filesystem::exists(cookie_file, ec)) continue;
+            auto text = read_text_file(cookie_file);
+            if (!text.ok()) continue;
+            std::string cookie = text.value();
+            while (!cookie.empty() && (cookie.back() == '\n' || cookie.back() == '\r' || cookie.back() == ' ')) {
+                cookie.pop_back();
+            }
+            if (cookie.empty()) continue;
+            auto added = accounts_->add_plugin_account(owner_id, manifest.id, manifest_platform(manifest),
+                                                       "从插件迁移", cookie, json::Value::object());
+            if (added.ok()) {
+                const std::filesystem::path archived = cookie_file.string() + ".imported";
+                std::filesystem::rename(cookie_file, archived, ec);
+            }
+        }
+    };
+
+    // ------------------------------------------------------------ 状态（公开）
+    if (sub == "status") {
+        json::Value data = json::Value::object();
+        data.set("initialized", accounts_->initialized());
+        data.set("require_login", accounts_->require_login());
+        data.set("authenticated", authed);
+        if (!current.empty()) {
+            if (const LocalAccountInfo* me = account_of(current)) {
+                data.set("account", accounts_->public_account_json(*me));
+                data.set("library_access", accounts_->library_access_level(current));
+                const LocalAccountInfo* owner = account_of(accounts_->library_owner());
+                data.set("library_owner_name", owner ? (owner->display_name.empty() ? owner->username
+                                                                                     : owner->display_name)
+                                                     : std::string());
+                // 当前会话信息：本机会话默认永不失效；管理员可在设置页改固定失效日期
+                if (auto session = accounts_->find_session(request.account_token)) {
+                    json::Value session_data = json::Value::object();
+                    session_data.set("local", session->local);
+                    session_data.set("expires_at", session->expires_at);
+                    session_data.set("created_at", session->created_at);
+                    data.set("session", session_data);
+                }
+            }
+        }
+        return ApiResponse::success(data);
+    }
+
+    // ------------------------------------------------------------ 首次 / 追加注册
+    if (sub == "register" && request.method == "POST") {
+        const bool first = !accounts_->initialized();
+        if (!first) {
+            if (!authed) return auth_failure();
+            if (require_admin() == nullptr) {
+                return ApiResponse::failure(ErrorCode::PermissionDenied, "只有管理员可以新增本地账户");
+            }
+        }
+        auto created = accounts_->create_account(
+            request.body.get_string("username"), request.body.get_string("password"),
+            request.body.get_string("display_name"),
+            first ? std::string("owner") : request.body.get_string("role", "member"));
+        if (!created.ok()) return ApiResponse::from_status(created.status());
+        json::Value data = json::Value::object();
+        data.set("account", accounts_->public_account_json(created.value()));
+        if (first) {
+            accounts_->ensure_library_owner(created.value().id);
+            accounts_->set_context_account(created.value().id);
+            import_legacy_cookies(created.value().id);
+            data.set("token", accounts_->create_session(created.value().id, request.client_ip));
+            data.set("first_account", true);
+        }
+        return ApiResponse::success(data);
+    }
+
+    // ------------------------------------------------------------ 登录 / 退出
+    if (sub == "login" && request.method == "POST") {
+        auto verified = accounts_->verify_login(request.body.get_string("username"),
+                                                request.body.get_string("password"));
+        if (!verified.ok()) return ApiResponse::from_status(verified.status());
+        const std::string token = accounts_->create_session(verified.value().id, request.client_ip);
+        accounts_->set_context_account(verified.value().id);
+        json::Value data = json::Value::object();
+        data.set("token", token);
+        data.set("account", accounts_->public_account_json(verified.value()));
+        data.set("library", accounts_->library_info_json(verified.value().id));
+        return ApiResponse::success(data);
+    }
+    if (sub == "logout" && request.method == "POST") {
+        if (!request.account_token.empty()) accounts_->destroy_session(request.account_token);
+        json::Value data = json::Value::object();
+        data.set("logged_out", true);
+        return ApiResponse::success(data);
+    }
+
+    // 以下接口都需要登录（或未启用登录锁时的当前回退账户）
+    if (!authed || current.empty()) return auth_failure();
+    const LocalAccountInfo* me = account_of(current);
+    if (me == nullptr) return auth_failure();
+
+    // ------------------------------------------------------------ 总览（本地账户 + 当前账户 + 曲库）
+    if (sub.empty() && request.method == "GET") {
+        json::Value data = json::Value::object();
+        data.set("current", accounts_->public_account_json(*me));
+        json::Value list = json::Value::array();
+        for (const auto& item : accounts_->accounts()) list.push_back(accounts_->public_account_json(item));
+        data.set("accounts", list);
+        data.set("require_login", accounts_->require_login());
+        data.set("is_admin", me->is_admin());
+        data.set("library", accounts_->library_info_json(current));
+        if (auto session = accounts_->find_session(request.account_token)) {
+            json::Value session_data = json::Value::object();
+            session_data.set("local", session->local);
+            session_data.set("expires_at", session->expires_at);
+            session_data.set("created_at", session->created_at);
+            data.set("session", session_data);
+        }
+        return ApiResponse::success(data);
+    }
+
+    // ------------------------------------------------------------ 登录会话管理（管理员）
+    // 本机会话默认永不失效；远程会话 30 天活跃窗口。管理员可为单个会话指定固定失效日期
+    // （或改回默认策略），也可以直接吊销。列表只下发 8 位令牌前缀用于定位，不泄露完整令牌。
+    const long long now_epoch = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    auto prefix_find_session = [&](const std::string& prefix) -> std::optional<SessionInfo> {
+        if (prefix.empty()) return std::nullopt;
+        for (const SessionInfo& item : accounts_->sessions()) {
+            if (item.token == prefix || item.token.rfind(prefix, 0) == 0) return item;
+        }
+        return std::nullopt;
+    };
+    if (sub == "sessions" && seg3.empty() && request.method == "GET") {
+        if (require_admin() == nullptr) {
+            return ApiResponse::failure(ErrorCode::PermissionDenied, "只有管理员可以查看登录会话");
+        }
+        json::Value list = json::Value::array();
+        for (const SessionInfo& session : accounts_->sessions()) {
+            const bool expired = session.expires_at > 0 && now_epoch > session.expires_at;
+            if (expired) continue;   // 已过期只是尚未被惰性清理的会话不展示
+            const LocalAccountInfo* owner = account_of(session.account_id);
+            json::Value item = json::Value::object();
+            item.set("token_prefix", session.token.substr(0, 8));
+            item.set("account_id", session.account_id);
+            item.set("account_name", owner ? (owner->display_name.empty() ? owner->username : owner->display_name)
+                                           : std::string());
+            item.set("account_username", owner ? owner->username : std::string());
+            item.set("created_at", session.created_at);
+            item.set("last_seen", session.last_seen);
+            item.set("expires_at", session.expires_at);
+            item.set("local", session.local);
+            item.set("current", session.token == request.account_token);
+            list.push_back(item);
+        }
+        json::Value data = json::Value::object();
+        data.set("items", list);
+        data.set("ttl_days", 30);
+        return ApiResponse::success(data);
+    }
+    if (sub == "sessions" && seg3 == "set-expiry" && request.method == "POST") {
+        if (require_admin() == nullptr) {
+            return ApiResponse::failure(ErrorCode::PermissionDenied, "只有管理员可以修改会话失效日期");
+        }
+        auto found = prefix_find_session(request.body.get_string("token_prefix"));
+        if (!found.has_value()) {
+            return ApiResponse::failure(ErrorCode::RequestFailed, "会话不存在或已失效");
+        }
+        const long long expires_at = request.body.get_int("expires_at", 0);
+        if (expires_at > 0 && expires_at <= now_epoch) {
+            return ApiResponse::failure(ErrorCode::InvalidMetadata, "失效日期必须晚于当前时间（吊销请用「下线」）");
+        }
+        Status updated = accounts_->set_session_expiry(found->token, expires_at);
+        if (!updated.ok()) return ApiResponse::from_status(updated);
+        json::Value data = json::Value::object();
+        data.set("updated", true);
+        data.set("token_prefix", found->token.substr(0, 8));
+        data.set("expires_at", expires_at);
+        return ApiResponse::success(data);
+    }
+    if (sub == "sessions" && seg3 == "revoke" && request.method == "POST") {
+        if (require_admin() == nullptr) {
+            return ApiResponse::failure(ErrorCode::PermissionDenied, "只有管理员可以下线登录会话");
+        }
+        auto found = prefix_find_session(request.body.get_string("token_prefix"));
+        if (!found.has_value()) {
+            return ApiResponse::failure(ErrorCode::RequestFailed, "会话不存在或已失效");
+        }
+        accounts_->destroy_session(found->token);
+        json::Value data = json::Value::object();
+        data.set("revoked", true);
+        return ApiResponse::success(data);
+    }
+
+    // ------------------------------------------------------------ 本地账户管理
+    if (sub == "create" && request.method == "POST") {
+        if (require_admin() == nullptr) {
+            return ApiResponse::failure(ErrorCode::PermissionDenied, "只有管理员可以新增本地账户");
+        }
+        auto created = accounts_->create_account(request.body.get_string("username"),
+                                                 request.body.get_string("password"),
+                                                 request.body.get_string("display_name"),
+                                                 request.body.get_string("role", "member"));
+        if (!created.ok()) return ApiResponse::from_status(created.status());
+        json::Value data = json::Value::object();
+        data.set("account", accounts_->public_account_json(created.value()));
+        return ApiResponse::success(data);
+    }
+    if (sub == "update" && request.method == "POST") {
+        const std::string target_id = request.body.get_string("id", current);
+        const bool admin = require_admin() != nullptr;
+        if (target_id != current && !admin) {
+            return ApiResponse::failure(ErrorCode::PermissionDenied, "只有管理员可以修改其它本地账户");
+        }
+        const std::string role = admin ? request.body.get_string("role") : std::string();
+        Status updated = accounts_->update_account(target_id, request.body.get_string("display_name"), role);
+        if (!updated.ok()) return ApiResponse::from_status(updated);
+        const LocalAccountInfo* target = account_of(target_id);
+        if (target == nullptr) return ApiResponse::failure(ErrorCode::RequestFailed, "本地账户不存在");
+        json::Value data = json::Value::object();
+        data.set("account", accounts_->public_account_json(*target));
+        return ApiResponse::success(data);
+    }
+    if (sub == "password" && request.method == "POST") {
+        Status changed = accounts_->change_password(current, request.body.get_string("old_password"),
+                                                    request.body.get_string("new_password"), true);
+        if (!changed.ok()) return ApiResponse::from_status(changed);
+        json::Value data = json::Value::object();
+        data.set("changed", true);
+        return ApiResponse::success(data);
+    }
+    if (sub == "reset-password" && request.method == "POST") {
+        if (require_admin() == nullptr) {
+            return ApiResponse::failure(ErrorCode::PermissionDenied, "只有管理员可以重置密码");
+        }
+        const std::string target_id = request.body.get_string("id");
+        if (target_id.empty() || account_of(target_id) == nullptr) {
+            return ApiResponse::failure(ErrorCode::RequestFailed, "本地账户不存在");
+        }
+        Status changed = accounts_->change_password(target_id, "", request.body.get_string("new_password"), false);
+        if (!changed.ok()) return ApiResponse::from_status(changed);
+        json::Value data = json::Value::object();
+        data.set("reset", true);
+        return ApiResponse::success(data);
+    }
+    if (sub == "settings" && request.method == "POST") {
+        if (require_admin() == nullptr) {
+            return ApiResponse::failure(ErrorCode::PermissionDenied, "只有管理员可以修改登录设置");
+        }
+        if (request.body.contains("require_login")) {
+            accounts_->set_require_login(request.body.get_bool("require_login", true));
+            auto saved = accounts_->save();
+            if (!saved.ok()) return ApiResponse::from_status(saved);
+        }
+        json::Value data = json::Value::object();
+        data.set("require_login", accounts_->require_login());
+        return ApiResponse::success(data);
+    }
+    if (sub == "library") {
+        if (request.method == "POST") {
+            const std::vector<std::string> shared = json_string_list(request.body.find("shared_with"));
+            Status updated = accounts_->set_library_sharing(current, shared);
+            if (!updated.ok()) return ApiResponse::from_status(updated);
+        }
+        return ApiResponse::success(accounts_->library_info_json(current));
+    }
+    if (request.method == "DELETE" && !sub.empty()) {
+        if (require_admin() == nullptr) {
+            return ApiResponse::failure(ErrorCode::PermissionDenied, "只有管理员可以删除本地账户");
+        }
+        if (sub == current) {
+            return ApiResponse::failure(ErrorCode::PermissionDenied, "不能删除当前登录的账户");
+        }
+        Status removed = accounts_->delete_account(sub);
+        if (!removed.ok()) return ApiResponse::from_status(removed);
+        json::Value data = json::Value::object();
+        data.set("deleted", true);
+        data.set("id", sub);
+        return ApiResponse::success(data);
+    }
+
+    // ------------------------------------------------------------ 插件账户
+    if (sub == "plugins") {
+        // 新增 / 登录插件账户：POST /music/accounts/plugins/login-cookie | qr-start | qr-check
+        if (request.method == "POST" && (seg3 == "login-cookie" || seg3 == "qr-start" || seg3 == "qr-check")) {
+            const std::string plugin_id = request.body.get_string("plugin_id");
+            const PluginManifest* manifest = plugins_.manifest_of(plugin_id);
+            if (manifest == nullptr) {
+                return ApiResponse::failure(ErrorCode::PluginNotFound, "插件不存在: " + plugin_id);
+            }
+            if (!account_plugin_capable(*manifest)) {
+                return ApiResponse::failure(ErrorCode::UnsupportedCapability, "该插件不提供账号登录能力");
+            }
+            const std::string platform = manifest_platform(*manifest);
+            auto source = find_source(plugin_id);
+            if (source == nullptr) {
+                return ApiResponse::failure(ErrorCode::PluginDisabled, "插件未启用或尚未就绪: " + plugin_id);
+            }
+            const std::string existing_id = request.body.get_string("account_id");
+            if (!existing_id.empty()) {
+                const PluginAccountInfo* existing = accounts_->find_plugin_account(existing_id);
+                if (existing == nullptr || existing->owner != current || existing->plugin_id != plugin_id) {
+                    return ApiResponse::failure(ErrorCode::PermissionDenied, "只能修改自己的插件账户");
+                }
+            }
+
+            if (seg3 == "login-cookie") {
+                const std::string cookie = request.body.get_string("cookie");
+                if (cookie.empty()) {
+                    return ApiResponse::failure(ErrorCode::InvalidMetadata, "请填写 Cookie");
+                }
+                json::Value params = json::Value::object();
+                params.set("cookie", cookie);
+                auto login = request_plugin(source, plugin_id, "login_cookie", params);
+                if (!login.ok()) return ApiResponse::from_status(login.status());
+                json::Value value = login.value();
+                if (value.is_object() && value.contains("logged_in") && !value.get_bool("logged_in", false)) {
+                    return ApiResponse::failure(ErrorCode::Unauthorized, "Cookie 未通过校验，请确认未过期");
+                }
+                std::string credential = value.get_string("credential");
+                if (credential.empty()) {
+                    return ApiResponse::failure(ErrorCode::RequestFailed,
+                                                "插件未回传登录凭据（请确认插件版本支持宿主托管账号）");
+                }
+                json::Value profile = value.is_object() ? value : json::Value::object();
+                strip_account_secrets(profile);
+                if (!profile.get_bool("logged_in", false) && profile.is_object()) {
+                    profile.set("logged_in", true);
+                }
+                const std::string label = request.body.get_string("label");
+                Result<PluginAccountInfo> saved = existing_id.empty()
+                    ? accounts_->add_plugin_account(current, plugin_id, platform, label, credential, profile)
+                    : Result<PluginAccountInfo>::failure(ErrorCode::RequestFailed, "");
+                if (!existing_id.empty()) {
+                    Status up1 = accounts_->update_plugin_account(existing_id, label, credential, true);
+                    if (!up1.ok()) return ApiResponse::from_status(up1);
+                    Status up2 = accounts_->update_plugin_profile(existing_id, profile);
+                    if (!up2.ok()) return ApiResponse::from_status(up2);
+                    accounts_->set_forced_plugin_account("");
+                    Status act = accounts_->set_active_plugin_account(current, plugin_id, existing_id);
+                    if (!act.ok()) return ApiResponse::from_status(act);
+                    const PluginAccountInfo* item = accounts_->find_plugin_account(existing_id);
+                    saved = item ? Result<PluginAccountInfo>::success(*item)
+                                 : Result<PluginAccountInfo>::failure(ErrorCode::RequestFailed, "插件账户不存在");
+                }
+                if (!saved.ok()) return ApiResponse::from_status(saved.status());
+                json::Value data = json::Value::object();
+                data.set("account", accounts_->plugin_account_json(saved.value(), current));
+                data.set("login", profile);
+                return ApiResponse::success(data);
+            }
+
+            if (seg3 == "qr-start") {
+                auto started = request_plugin(source, plugin_id, "login_qr_start", json::Value::object());
+                if (!started.ok()) return ApiResponse::from_status(started.status());
+                json::Value data = started.value();
+                strip_account_secrets(data);
+                return ApiResponse::success(data);
+            }
+
+            // qr-check
+            const std::string key = request.body.get_string("key");
+            if (key.empty()) return ApiResponse::failure(ErrorCode::InvalidMetadata, "缺少二维码 key");
+            json::Value params = json::Value::object();
+            params.set("key", key);
+            auto polled = request_plugin(source, plugin_id, "login_qr_check", params);
+            if (!polled.ok()) return ApiResponse::from_status(polled.status());
+            json::Value value = polled.value();
+            const std::string status = value.get_string("status", value.get_string("state"));
+            json::Value out = value.is_object() ? value : json::Value::object();
+            const std::string credential = out.get_string("credential");
+            strip_account_secrets(out);
+            if ((status == "success" || out.get_bool("logged_in", false)) && !credential.empty()) {
+                json::Value profile = value.is_object() ? value : json::Value::object();
+                if (const json::Value* login_state = profile.find("login"); login_state && login_state->is_object()) {
+                    profile = *login_state;
+                }
+                strip_account_secrets(profile);
+                if (!profile.is_object()) profile = json::Value::object();
+                const std::string label = request.body.get_string("label");
+                const PluginAccountInfo* result_item = nullptr;
+                if (existing_id.empty()) {
+                    auto added = accounts_->add_plugin_account(current, plugin_id, platform, label, credential, profile);
+                    if (!added.ok()) return ApiResponse::from_status(added.status());
+                    result_item = accounts_->find_plugin_account(added.value().id);
+                } else {
+                    Status up1 = accounts_->update_plugin_account(existing_id, label, credential, true);
+                    if (!up1.ok()) return ApiResponse::from_status(up1);
+                    Status up2 = accounts_->update_plugin_profile(existing_id, profile);
+                    if (!up2.ok()) return ApiResponse::from_status(up2);
+                    Status act = accounts_->set_active_plugin_account(current, plugin_id, existing_id);
+                    if (!act.ok()) return ApiResponse::from_status(act);
+                    result_item = accounts_->find_plugin_account(existing_id);
+                }
+                out.set("status", "success");
+                if (result_item != nullptr) out.set("account", accounts_->plugin_account_json(*result_item, current));
+            }
+            return ApiResponse::success(out);
+        }
+
+        // GET /music/accounts/plugins：可见插件账户 + 支持账号的插件列表
+        if (request.method == "GET") {
+            const std::string filter = request.query_value("plugin_id", request.body.get_string("plugin_id"));
+            json::Value items = json::Value::array();
+            for (const auto& item : accounts_->visible_plugin_accounts(current)) {
+                if (!filter.empty() && item.plugin_id != filter) continue;
+                items.push_back(accounts_->plugin_account_json(item, current));
+            }
+            json::Value plugins_list = json::Value::array();
+            for (const auto& manifest : plugins_.manifests()) {
+                if (!account_plugin_capable(manifest)) continue;
+                if (!filter.empty() && manifest.id != filter) continue;
+                json::Value p = json::Value::object();
+                p.set("id", manifest.id);
+                p.set("name", manifest.name.empty() ? manifest.id : manifest.name);
+                p.set("platform", manifest_platform(manifest));
+                p.set("version", manifest.version);
+                p.set("enabled", plugins_.is_enabled(manifest.id));
+                p.set("ready", find_source(manifest.id) != nullptr);
+                bool cookie = false, qr = false, phone = false;
+                for (const auto& cap : manifest.capabilities) {
+                    if (cap == "login_cookie") cookie = true;
+                    if (cap == "login_qr_start") qr = true;
+                    if (cap == "login_phone") phone = true;
+                }
+                if (qr) {
+                    bool has_check = false;
+                    for (const auto& cap : manifest.capabilities) {
+                        if (cap == "login_qr_check") has_check = true;
+                    }
+                    qr = has_check;
+                }
+                json::Value methods = json::Value::object();
+                methods.set("cookie", cookie);
+                methods.set("qr", qr);
+                methods.set("phone", phone);
+                p.set("login_methods", methods);
+                plugins_list.push_back(p);
+            }
+            json::Value active = json::Value::object();
+            if (me->active_plugin_accounts.is_object()) {
+                for (const auto& kv : me->active_plugin_accounts.as_object()) {
+                    active.set(kv.first, kv.second);
+                }
+            }
+            json::Value data = json::Value::object();
+            data.set("items", items);
+            data.set("plugins", plugins_list);
+            data.set("active", active);
+            return ApiResponse::success(data);
+        }
+        if (seg3.empty()) {
+            return ApiResponse::failure(ErrorCode::RequestFailed, "未知插件账户操作");
+        }
+    }
+
+    // /music/accounts/plugins/{id}/{action} 与 DELETE /music/accounts/plugins/{id}
+    if (!seg3.empty()) {
+        const std::string plugin_account_id = seg3;
+        const std::string action = seg4;
+        const PluginAccountInfo* item = accounts_->find_plugin_account(plugin_account_id);
+        if (item == nullptr) {
+            return ApiResponse::failure(ErrorCode::RequestFailed, "插件账户不存在");
+        }
+        if (!accounts_->can_use_plugin_account(current, *item)) {
+            return ApiResponse::failure(ErrorCode::PermissionDenied, "无权访问该插件账户");
+        }
+        const PluginManifest* manifest = plugins_.manifest_of(item->plugin_id);
+        const std::string platform = manifest ? manifest_platform(*manifest) : item->platform;
+
+        auto refresh_account_json = [&]() {
+            const PluginAccountInfo* latest = accounts_->find_plugin_account(plugin_account_id);
+            json::Value data = json::Value::object();
+            data.set("account", latest ? accounts_->plugin_account_json(*latest, current) : json::Value());
+            return data;
+        };
+
+        if (request.method == "DELETE" && action.empty()) {
+            if (item->owner != current) {
+                return ApiResponse::failure(ErrorCode::PermissionDenied, "只有插件账户的所有者可以删除");
+            }
+            Status removed = accounts_->remove_plugin_account(plugin_account_id, current);
+            if (!removed.ok()) return ApiResponse::from_status(removed);
+            json::Value data = json::Value::object();
+            data.set("deleted", true);
+            data.set("id", plugin_account_id);
+            return ApiResponse::success(data);
+        }
+        if (request.method != "POST") {
+            return ApiResponse::failure(ErrorCode::RequestFailed, "不支持的请求方法");
+        }
+        if (action == "activate") {
+            Status act = accounts_->set_active_plugin_account(current, item->plugin_id, plugin_account_id);
+            if (!act.ok()) return ApiResponse::from_status(act);
+            json::Value data = refresh_account_json();
+            data.set("active", true);
+            return ApiResponse::success(data);
+        }
+        if (action == "access") {
+            if (item->owner != current) {
+                return ApiResponse::failure(ErrorCode::PermissionDenied, "只有插件账户的所有者可以修改访问权限");
+            }
+            const std::string mode = request.body.get_string("mode", "private");
+            const std::vector<std::string> shared = json_string_list(request.body.find("shared_with"));
+            Status updated = accounts_->set_plugin_access(plugin_account_id, current, mode, shared);
+            if (!updated.ok()) return ApiResponse::from_status(updated);
+            return ApiResponse::success(refresh_account_json());
+        }
+        if (action == "update") {
+            if (item->owner != current) {
+                return ApiResponse::failure(ErrorCode::PermissionDenied, "只有插件账户的所有者可以修改");
+            }
+            const std::string label = request.body.get_string("label");
+            const std::string cookie = request.body.get_string("cookie");
+            if (!cookie.empty()) {
+                auto source = find_source(item->plugin_id);
+                if (source == nullptr) {
+                    return ApiResponse::failure(ErrorCode::PluginDisabled, "插件未启用或尚未就绪");
+                }
+                json::Value params = json::Value::object();
+                params.set("cookie", cookie);
+                auto login = request_plugin(source, item->plugin_id, "login_cookie", params);
+                if (!login.ok()) return ApiResponse::from_status(login.status());
+                json::Value value = login.value();
+                const std::string credential = value.get_string("credential");
+                if (credential.empty()) {
+                    return ApiResponse::failure(ErrorCode::RequestFailed, "插件未回传登录凭据");
+                }
+                json::Value profile = value.is_object() ? value : json::Value::object();
+                strip_account_secrets(profile);
+                Status up1 = accounts_->update_plugin_account(plugin_account_id, label, credential, true);
+                if (!up1.ok()) return ApiResponse::from_status(up1);
+                Status up2 = accounts_->update_plugin_profile(plugin_account_id, profile);
+                if (!up2.ok()) return ApiResponse::from_status(up2);
+                json::Value data = refresh_account_json();
+                data.set("login", profile);
+                return ApiResponse::success(data);
+            }
+            Status up = accounts_->update_plugin_account(plugin_account_id, label, "", false);
+            if (!up.ok()) return ApiResponse::from_status(up);
+            return ApiResponse::success(refresh_account_json());
+        }
+        if (action == "check" || action == "logout") {
+            auto source = find_source(item->plugin_id);
+            if (source == nullptr) {
+                return ApiResponse::failure(ErrorCode::PluginDisabled, "插件未启用或尚未就绪");
+            }
+            accounts_->set_forced_plugin_account(plugin_account_id);
+            json::Value params = json::Value::object();
+            if (action == "check") {
+                params.set("refresh", true);
+                auto checked = request_plugin(source, item->plugin_id, "check_login", params);
+                accounts_->set_forced_plugin_account("");
+                if (!checked.ok()) return ApiResponse::from_status(checked.status());
+                json::Value profile = checked.value();
+                strip_account_secrets(profile);
+                Status up = accounts_->update_plugin_profile(plugin_account_id, profile);
+                if (!up.ok()) return ApiResponse::from_status(up);
+                json::Value data = refresh_account_json();
+                data.set("login", profile);
+                return ApiResponse::success(data);
+            }
+            // logout：通知插件清除内存态（凭据仍由宿主保管，仅作为退出登录 / 清理用）
+            auto result = request_plugin(source, item->plugin_id, "logout", params);
+            accounts_->set_forced_plugin_account("");
+            json::Value data = refresh_account_json();
+            data.set("logged_out", result.ok());
+            return ApiResponse::success(data);
+        }
+        return ApiResponse::failure(ErrorCode::RequestFailed, "未知插件账户操作: " + action);
+    }
+
+    return ApiResponse::failure(ErrorCode::RequestFailed, "未知账户接口: " + request.path);
+}
+
 ApiResponse ApiDispatcher::h_settings(const ApiRequest& request) {
     if (!settings_) {
         AppSettings defaults;
@@ -4764,6 +5594,40 @@ ApiResponse ApiDispatcher::h_settings(const ApiRequest& request) {
         }
     }
     return ApiResponse::success(settings_->values().to_json());
+}
+
+// 听歌统计跨设备同步（listen_stats.hpp）：
+// 手机端连接电脑端后，各设备把本地听歌统计推送上来按设备分桶合并，拿回合并后的
+// 全量状态整体回填本地。桌面 / 手机浏览器直连本机走 /music/listen-stats/*；
+// 局域网远程走 /lan/v1/stats（鉴权）与 /music/lan/client/stats（客户端代理）。
+ApiResponse ApiDispatcher::h_listen_stats(const ApiRequest& request) {
+    const std::string& method = request.method;
+    const std::string action = request.segment(2);
+
+    // GET /music/listen-stats → 合并后的全量状态（只拉不推）
+    if (action.empty() && method == "GET") {
+        return ApiResponse::success(listen_stats_.state_json());
+    }
+
+    // POST /music/listen-stats/sync → 提交本机贡献，返回合并后状态
+    if (action == "sync" && method == "POST") {
+        std::string device_id = request.body.get_string("device_id", request.device_id);
+        std::string device_name = request.body.get_string("device_name", request.device_name);
+        if (device_id.empty()) device_id = "local";
+        if (device_name.empty()) device_name = "本机";
+        json::Value merged = listen_stats_.sync(device_id, device_name, request.body);
+        merged.set("device_id", device_id);
+        return ApiResponse::success(merged);
+    }
+
+    // POST /music/listen-stats/clear → 清空服务端统计（下次同步各端重新上传）
+    if (action == "clear" && method == "POST") {
+        const Status cleared = listen_stats_.clear();
+        if (!cleared.ok()) return ApiResponse::from_status(cleared);
+        return ApiResponse::success(listen_stats_.state_json());
+    }
+
+    return ApiResponse::failure(ErrorCode::RequestFailed, "未知听歌统计接口: " + request.path);
 }
 
 }  // namespace radmusic

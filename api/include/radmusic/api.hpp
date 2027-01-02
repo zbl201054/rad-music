@@ -15,6 +15,7 @@
 #include "radmusic/engine.hpp"
 #include "radmusic/error.hpp"
 #include "radmusic/json.hpp"
+#include "radmusic/listen_stats.hpp"
 #include "radmusic/plugin.hpp"
 #include "radmusic/search.hpp"
 #include "radmusic/shell.hpp"
@@ -31,6 +32,9 @@ class AlbumStore;        // collections.hpp（v0.10）
 class MvStore;           // collections.hpp（v0.10）
 class SettingsStore;     // settings.hpp（宿主设置）
 class UpdateService;     // update.hpp（检查更新）
+class DependencyManager; // dependency.hpp（插件运行依赖：Python 3）
+class AccountStore;      // accounts.hpp（宿主账户系统：本地账户 / 插件账户 / 曲库权限）
+class LanService;        // lan.hpp（局域网开放：独立端口、远程账号 / 权限 / 设备与访问记录、客户端连接）
 
 // 导入服务接口（由 import 模块实现，见 import.hpp）
 class ImportService {
@@ -48,6 +52,12 @@ struct ApiRequest {
     std::vector<std::pair<std::string, std::string>> query;      // 查询参数
     json::Value body = json::Value::object();
     std::vector<std::string> path_segments;                      // /music/download/{id} 的 id 等
+    std::string account_token;                                   // 本地账户会话令牌（HTTP 层从请求头 / query 解析）
+    // 局域网请求上下文（HTTP 层从对端地址与请求头解析；局域网远程接口鉴权用）
+    std::string client_ip;                                       // 对端 IP
+    std::string device_id;                                       // X-Rad-Device-Id（客户端持久设备标识）
+    std::string device_name;                                     // X-Rad-Device-Name（展示名）
+    std::string lan_token;                                       // X-Rad-Lan-Token / Authorization: Bearer / ?token=
 
     std::string query_value(std::string_view key, std::string def = std::string()) const;
     std::string segment(size_t index, std::string def = std::string()) const;
@@ -125,6 +135,14 @@ public:
     }
     // 检查更新（update.hpp：/music/update* 系列）
     void set_update(UpdateService* service) { update_ = service; }
+    // 插件运行依赖（dependency.hpp：/music/dependencies 系列）
+    void set_dependencies(DependencyManager* manager) { dependencies_ = manager; }
+    // 宿主账户系统（accounts.hpp：/music/accounts 系列 + 全局鉴权与曲库权限门禁）
+    void set_accounts(AccountStore* accounts) { accounts_ = accounts; }
+    // 局域网开放服务（lan.hpp：/lan/v1 远程接口 + /music/lan 管理接口与客户端连接代理）
+    void set_lan(LanService* lan) { lan_ = lan; }
+    // 听歌统计跨设备同步（listen_stats.hpp：/music/listen-stats 读写 + /lan/v1/stats 远程同步）
+    ListenStatsStore& listen_stats() { return listen_stats_; }
 
     // 外部插件目录（--plugin-dir），供 /music/plugins/{id}/panel 等定位面板文件
     void set_plugin_dirs(std::vector<std::filesystem::path> dirs) { plugin_dirs_ = std::move(dirs); }
@@ -141,6 +159,10 @@ public:
     ApiResponse handle(const ApiRequest& request);
     // 便捷调用：解析 "GET /music/status?sha=xxx" 形式
     ApiResponse call(std::string_view method_and_path, const json::Value& body = json::Value::object());
+    // HTTP 层在原始字节上传（绕过 JSON 路由）前调用：校验登录态与曲库权限
+    ApiResponse authorize_upload(const std::string& token, bool library_write = true);
+    // 把本机磁盘上的音频文件导入曲库（局域网远程下载完成后调用；不整文件读进内存）
+    ApiResponse import_local_file(const std::string& abs_path, const std::string& filename);
 
     // 2.9 调音状态
     const EqState& eq() const { return eq_; }
@@ -246,6 +268,23 @@ private:
     ApiResponse h_open_folder(const ApiRequest&);
     // 检查更新（update.hpp）：GET /music/update，POST /music/update/{check|download|apply}
     ApiResponse h_update(const ApiRequest&);
+    // 插件运行依赖（dependency.hpp）：
+    //   GET  /music/dependencies                 → 依赖状态（Python 3 是否就绪、安装进度）
+    //   POST /music/dependencies/install         → 开始自动下载安装（body: {url?}）
+    //   POST /music/dependencies/cancel          → 取消下载
+    //   POST /music/dependencies/recheck         → 重新检测（手动安装后不需要重启）
+    ApiResponse h_dependencies(const ApiRequest&);
+    // 宿主账户系统（accounts.hpp）：
+    //   GET  /music/accounts/status                       （公开）是否需要注册 / 登录
+    //   POST /music/accounts/register|login|logout        注册 / 登录 / 退出
+    //   GET  /music/accounts                              本地账户 + 当前账户 + 曲库权限总览
+    //   POST /music/accounts/{create|update|password|delete|settings}
+    //   GET  /music/accounts/plugins                      当前账户可见的插件账户 + 插件账号能力
+    //   POST /music/accounts/plugins/{login-cookie|qr-start|qr-check}
+    //   POST /music/accounts/plugins/{id}/{activate|check|update|access|logout}
+    //   DELETE /music/accounts/plugins/{id}
+    //   GET/POST /music/accounts/library                  曲库归属与开放范围
+    ApiResponse h_accounts(const ApiRequest&);
     // v0.13 歌单分享 / 曲库导出（share.hpp）：
     //   GET  /music/share/playlist?id=  → .rdl 内容
     //   POST /music/share/export        → 导出音频文件或 .rdm 音频包
@@ -261,6 +300,18 @@ private:
     //   POST /music/convert/start    → {tracks:[{sha,...}], format, bitrate, ...} 曲目 sha → 绝对路径后交给插件
     //   POST /music/convert/cancel   → 取消当前批次
     ApiResponse h_convert(const ApiRequest&);
+    // 局域网开放（lan.hpp）：
+    //   /lan/v1/*         远程接口（局域网端口；令牌鉴权 + 账号访问范围）
+    //   /music/lan/*      本机管理接口（配置 / 设备 / 记录 / 账号权限 / 客户端连接代理）
+    ApiResponse h_lan_public(const ApiRequest& request);
+    ApiResponse h_lan(const ApiRequest& request);
+    // 听歌统计跨设备同步（listen_stats.hpp）：
+    //   GET  /music/listen-stats            合并后的全量状态（本机直连）
+    //   POST /music/listen-stats/sync       提交本机脏数据 → 返回合并后状态（本机直连）
+    //   POST /music/listen-stats/clear      清空服务端统计
+    //   /lan/v1/stats[/sync]                远程（局域网令牌鉴权）
+    //   /music/lan/client/stats[/sync]      客户端代理 → 远程主机的 /lan/v1/stats
+    ApiResponse h_listen_stats(const ApiRequest& request);
     // 原始字节导入（.rdl / .rdm / 普通音频），由 HTTP 层在解析 JSON 之前直接调用
 
     const LibraryPaths& paths_;
@@ -280,6 +331,11 @@ private:
     MergeStore* merge_ = nullptr;
     DataMigrator* migrator_ = nullptr;
     UpdateService* update_ = nullptr;
+    DependencyManager* dependencies_ = nullptr;
+    AccountStore* accounts_ = nullptr;
+    LanService* lan_ = nullptr;
+    // 听歌统计跨设备同步存储：<数据根>/listen-stats.json（单线程访问）
+    ListenStatsStore listen_stats_;
     // 搜索补海报的内存备忘（platform|id → covers/ 相对路径）：同一首歌不重复下载
     std::map<std::string, std::string> search_cover_memo_;
     std::string data_config_path_;   // 保存所选数据根的文件（宿主注入）

@@ -6,7 +6,7 @@ import {
   state, player, $, $$, openModal, closeModal, confirmDialog, promptDialog,
   saveSettings, loadSettings, applySettings, refreshConnection, loadLibrary,
   stop as stopPlayback, NAV_ITEMS, ROUTE_META, animateContentSwap, isHandheld,
-  renderNav, refreshNavPlugins
+  renderNav, refreshNavPlugins, openDependencyDialog
 } from './app.js';
 import { CORE_NAV_ITEMS, buildNavModel } from './core/nav-model.js';
 import { pluginIconMarkup, hydratePluginIcons } from './ui/plugin-icon.js';
@@ -21,6 +21,7 @@ import {
 import { buildSkinFile, parseSkinFile, downloadBytes, safeFileName } from './skinfile.js';
 import { downloadExportFile } from './share.js';
 import { drawQr } from './qr.js';
+import { logoutLocalAccount } from './auth.js';
 import {
   listSkins, getSkin, saveSkin, removeSkin, updateSkinMeta, updateSkinContent, skinFilePayload,
   currentSkinId, setCurrentSkinId, shrinkDataUrl, makeThumb, MAX_SKINS
@@ -54,12 +55,14 @@ const SETTINGS_GROUPS = [
 ];
 
 const TABS = [
+  {id: 'accounts', name: '账号', icon: 'user', desc: '本地账户、插件账号与曲库权限', group: 'personal'},
   {id: 'appearance', name: '外观', icon: 'palette', desc: '主题、皮肤与自定义配色', group: 'personal'},
   {id: 'language', name: '语言', icon: 'globe', desc: '界面语言与语言包', group: 'personal'},
   {id: 'playback', name: '播放体验', icon: 'play', desc: '音量、淡入淡出与循环', group: 'personal'},
   {id: 'audio', name: '调音', icon: 'equalizer', desc: '均衡器与音效', group: 'personal'},
   {id: 'sources', name: '音源', icon: 'globe', desc: '音源平台与可选音质', group: 'content'},
   {id: 'plugins', name: '插件', icon: 'plugin', desc: '安装、启用与插件登录', group: 'content'},
+  {id: 'lan', name: '局域网', icon: 'link', desc: '局域网开放、设备、账号权限与连接其它客户端', group: 'content'},
   {id: 'cache', name: '缓存', icon: 'folder', desc: '下载目录与缓存清理', group: 'content'},
   {id: 'data', name: '数据', icon: 'trash', desc: '曲库迁移、备份与重置', group: 'system'},
   {id: 'logs', name: '日志', icon: 'list', desc: '运行记录与问题诊断', group: 'system'},
@@ -205,6 +208,7 @@ export async function renderSettingsView(root, params = {}) {
   // 重建 DOM 前先停掉上个页面的轮询，否则定时器还攥着已经移除的节点
   stopMigratePoll();
   stopUpdatePoll();
+  stopLanPoll();
   updateHost = null;
 
   root.innerHTML = '<div class="settings-layout" data-mobile-detail="' + (mobileDetail ? '1' : '0') +
@@ -288,6 +292,7 @@ function renderTab(root) {
   // 切换标签页时停掉上一个页面的轮询（迁移进度 / 更新进度 / 插件扫码）
   stopMigratePoll();
   stopUpdatePoll();
+  stopLanPoll();
   if (pluginQrStop) {
     try { pluginQrStop(); } catch (error) { /* 定时器已停：忽略 */ }
     pluginQrStop = null;
@@ -298,11 +303,13 @@ function renderTab(root) {
   const renderer = TABS.find((tab) => tab.id === activeTab);
   if (!renderer) return;
   const map = {
+    accounts: renderAccounts,
     appearance: renderAppearance,
     language: renderLanguage,
     playback: renderPlayback,
     sources: renderSources,
     plugins: renderPlugins,
+    lan: renderLan,
     audio: renderAudio,
     cache: renderCache,
     logs: renderLogs,
@@ -2168,9 +2175,39 @@ const PERMISSION_LABELS = {
 };
 
 async function renderPlugins(host) {
-  const result = await api('GET', '/music/plugins');
+  const [result, depsResult] = await Promise.all([
+    api('GET', '/music/plugins'),
+    api('GET', '/music/dependencies').catch(() => null),
+  ]);
   const plugins = (result.code === 0 && result.data && result.data.plugins) || [];
   const waiting = plugins.filter((plugin) => (plugin.pending_permissions || []).length);
+  const deps = depsResult && depsResult.code === 0 && depsResult.data ? depsResult.data : null;
+  const dependencyCard = (() => {
+    if (!deps || !deps.required) return '';
+    const dep = (deps.dependencies || [])[0] || {};
+    const inst = dep.install || {};
+    const names = (deps.required_by || []).map((item) => item.name || item.id).filter(Boolean).join('、');
+    if (dep.ready || dep.state === 'ok') {
+      const where = dep.source === 'managed' ? '应用内置（数据目录）' : '系统已安装';
+      return card('运行依赖', 'Python 插件（音源 / 格式转换）启动所需的运行时。',
+        '<div class="dep-settings-row">' +
+          '<span class="dep-settings-ico ok">' + icon('check', 18) + '</span>' +
+          '<div class="dep-settings-text"><strong>Python ' + esc(dep.version || '') + ' 已就绪</strong>' +
+            '<span>' + esc(where) + (dep.path ? ' · ' + esc(dep.path) : '') + '</span></div>' +
+        '</div>');
+    }
+    const installing = dep.state === 'installing' || inst.running;
+    const failed = dep.state === 'failed';
+    const label = installing ? '查看进度' : (failed ? '查看 / 重试' : '安装依赖');
+    return card('运行依赖缺失', '插件所需的 Python 3 运行时尚未安装，相关插件已暂停启动（' + esc(names) + '）。',
+      '<div class="dep-settings-row">' +
+        '<span class="dep-settings-ico ' + (failed ? 'danger' : 'warn') + '">' + icon('warning', 18) + '</span>' +
+        '<div class="dep-settings-text"><strong>' + (failed ? '上次安装失败' : (installing ? '正在下载安装…' : '未检测到 Python 3')) + '</strong>' +
+          '<span>' + esc(failed ? (inst.error || '请重试或手动安装') : (installing ? (inst.message || '正在下载…') : '自动下载约 10.6 MB，解压到应用数据目录')) + '</span></div>' +
+        '<button class="btn ' + (failed || !installing ? 'primary ' : '') + 'small" data-dep-open type="button">' +
+          icon('download', 16) + esc(label) + '</button>' +
+      '</div>');
+  })();
 
   const rows = plugins.map((plugin) => {
     const kind = pluginCategory(plugin);
@@ -2208,6 +2245,7 @@ async function renderPlugins(host) {
     : '';
 
   host.innerHTML =
+    dependencyCard +
     pendingCard +
     card('已安装插件', '点任意一项进入插件设置：启用状态、权限授权、账号登录与行为参数。',
       plugins.length
@@ -2269,6 +2307,9 @@ async function renderPlugins(host) {
   });
   $$('[data-pending-open]', host).forEach((button) => {
     button.addEventListener('click', () => openPluginDetail(button.dataset.pendingOpen));
+  });
+  $$('[data-dep-open]', host).forEach((button) => {
+    button.addEventListener('click', () => openDependencyDialog());
   });
   $$('[data-plugin-toggle]', host).forEach((input) => {
     input.addEventListener('click', (event) => event.stopPropagation());
@@ -4407,7 +4448,9 @@ function projectIntroCard(info) {
       '<dt>许可</dt><dd>开源，具体条款见仓库 LICENSE</dd>' +
     '</dl>' +
     '<div class="row" style="gap:10px;margin-top:12px;flex-wrap:wrap">' +
-      '<button class="btn primary" data-about-link="https://github.com/zbl201054/rad-music">' +
+      '<button class="btn primary" data-about-link="https://radmusic.pages.dev/">' +
+        icon('globe', 16) + '项目官网</button>' +
+      '<button class="btn" data-about-link="https://github.com/zbl201054/rad-music">' +
         icon('link', 16) + 'GitHub 仓库</button>' +
       '<button class="btn" data-about-link="https://gitee.com/bolin2010/rad-music">' + icon('link', 16) + 'Gitee 镜像</button>' +
       '<button class="btn ghost" data-about-link="https://github.com/zbl201054/rad-music/releases">' + icon('download', 16) + '发布页</button>' +
@@ -4432,7 +4475,7 @@ function developerCard() {
       '<button class="btn ghost" data-about-link="https://github.com/zbl201054">' + icon('link', 16) + 'GitHub 主页</button>' +
       '<button class="btn ghost" data-about-link="https://github.com/zbl201054/rad-music/issues">' + icon('warning', 16) + '反馈问题</button>' +
     '</div>' +
-    '<p class="note" style="margin-top:10px">博客：zengbolin.wordpress.com　·　仓库：github.com/zbl201054/rad-music　·　镜像：gitee.com/bolin2010/rad-music</p>');
+    '<p class="note" style="margin-top:10px">官网：radmusic.pages.dev　·　博客：zengbolin.wordpress.com　·　仓库：github.com/zbl201054/rad-music　·　镜像：gitee.com/bolin2010/rad-music</p>');
 }
 
 async function renderAbout(host, root) {
@@ -4702,6 +4745,1523 @@ function openPermissionPrompt(pluginId, name, pending, onDone) {
   });
 }
 
+// ---------------------------------------------------------------- 局域网
+// 局域网开放（服务端）：独立端口 / 设备 / 账号访问范围 / 登录与插件访问记录 / 运行日志；
+// 客户端侧：连接其它客户端（登录 / 注册 / 访客）→ 浏览并下载对方曲库、调用对方开放的插件。
+let lanPollTimer = null;
+const lanView = {
+  selectedHostId: '',
+  recordsType: 'login',
+  authMode: 'login',
+  library: null,      // {hostId, q, data}
+  plugins: null,      // {hostId, items}
+  invoke: null        // {ok, text}
+};
+
+function stopLanPoll() {
+  if (lanPollTimer) {
+    clearInterval(lanPollTimer);
+    lanPollTimer = null;
+  }
+}
+
+function lanErr(resp) {
+  if (!resp) return '未知错误';
+  if (resp.message) return String(resp.message);
+  return errText(resp);
+}
+
+function lanTime(seconds) {
+  if (!seconds) return '—';
+  try { return new Date(Number(seconds) * 1000).toLocaleString(); } catch (error) { return String(seconds); }
+}
+
+function lanTimeMs(ms) {
+  if (!ms) return '—';
+  try { return new Date(Number(ms)).toLocaleString(); } catch (error) { return String(ms); }
+}
+
+const LAN_SCOPE_FIELDS = [
+  ['library_query', '曲目元数据查询', '允许浏览曲库列表、查看曲目详情'],
+  ['library_download', '曲目文件下载', '允许下载音频文件到调用方本机（支持断点续传）'],
+  ['library_lyric', '歌词读取', '允许读取 LRC 歌词'],
+  ['library_cover', '封面读取', '允许读取本地封面图片'],
+  ['plugin_use', '插件调用', '允许调用主机开放的插件（受下方插件范围限制）']
+];
+
+function lanScopeEditorHtml(targetId, scope, plugins) {
+  const s = scope || {};
+  const mode = s.plugin_mode === 'all' || s.plugin_mode === 'selected' ? s.plugin_mode : 'none';
+  const ids = Array.isArray(s.plugin_ids) ? s.plugin_ids : [];
+  const pluginBoxes = plugins.length
+    ? plugins.map((p) =>
+      '<label class="lan-check"><input type="checkbox" data-scope-plugin="' + esc(p.id) + '"' +
+      (ids.includes(p.id) ? ' checked' : '') + ' />' + esc(p.name || p.id) +
+      ' <span class="note">' + esc(p.id) + '</span></label>').join('')
+    : '<span class="note">当前宿主没有已安装的插件</span>';
+  return '<div class="lan-scope" data-lan-scope="' + esc(targetId) + '">' +
+    '<div class="lan-scope-checks">' + LAN_SCOPE_FIELDS.map(([key, label, desc]) =>
+      '<label class="lan-check" title="' + esc(desc) + '"><input type="checkbox" data-scope-key="' + key + '"' +
+      (s[key] ? ' checked' : '') + ' /><span>' + esc(label) + '</span></label>').join('') + '</div>' +
+    '<div class="lan-scope-plugins"><span class="note">可调用的插件</span>' +
+      '<select data-scope-mode style="width:auto;flex:0 0 auto">' +
+        '<option value="none"' + (mode === 'none' ? ' selected' : '') + '>不使用插件</option>' +
+        '<option value="all"' + (mode === 'all' ? ' selected' : '') + '>全部已开放插件</option>' +
+        '<option value="selected"' + (mode === 'selected' ? ' selected' : '') + '>仅指定插件</option>' +
+      '</select><span class="lan-plugin-ids">' + pluginBoxes + '</span></div>' +
+  '</div>';
+}
+
+function lanReadScope(container) {
+  const scope = {};
+  container.querySelectorAll('[data-scope-key]').forEach((input) => {
+    scope[input.dataset.scopeKey] = !!input.checked;
+  });
+  const modeEl = container.querySelector('[data-scope-mode]');
+  scope.plugin_mode = modeEl ? modeEl.value : 'none';
+  scope.plugin_ids = [];
+  container.querySelectorAll('[data-scope-plugin]').forEach((input) => {
+    if (input.checked) scope.plugin_ids.push(input.dataset.scopePlugin);
+  });
+  if (!scope.plugin_use) scope.plugin_mode = 'none';
+  return scope;
+}
+
+function lanScopeSummary(scope) {
+  const s = scope || {};
+  const chip = (on, text) => '<span class="md-chip' + (on ? ' primary' : '') + '">' + esc(text) + (on ? ' ✓' : ' ✗') + '</span>';
+  const mode = s.plugin_mode === 'all' ? '全部插件'
+    : s.plugin_mode === 'selected' ? '指定插件 ' + (Array.isArray(s.plugin_ids) ? s.plugin_ids.length : 0) + ' 个'
+    : '插件关闭';
+  return chip(!!s.library_query, '元数据') + chip(!!s.library_download, '下载') +
+    chip(!!s.library_lyric, '歌词') + chip(!!s.library_cover, '封面') +
+    (s.plugin_use && s.plugin_mode !== 'none'
+      ? '<span class="md-chip primary">插件 ✓ ' + esc(mode) + '</span>'
+      : '<span class="md-chip">插件 ✗</span>');
+}
+
+function lanDeviceRowHtml(d) {
+  const chips = '<span class="md-chip' + (d.online ? ' primary' : '') + '">' + (d.online ? '在线' : '离线') + '</span>' +
+    '<span class="md-chip">' + (d.guest ? '访客' : esc(d.display_name || d.account || d.account_name || '账号')) + '</span>' +
+    (d.kicked ? '<span class="md-chip">已被断开</span>' : '');
+  const parts = [
+    'IP ' + (d.ip || '—'),
+    '最近活跃 ' + lanTime(d.last_seen),
+    '请求 ' + Number(d.requests || 0) + ' 次'
+  ];
+  if (Number(d.downloads || 0) > 0) parts.push('下载 ' + Number(d.downloads) + ' 次（' + fmtBytes(d.bytes_sent) + '）');
+  if (d.disconnect_reason) parts.push(d.disconnect_reason);
+  return '<div class="field lan-device"><div class="field-info"><strong><span class="lan-dot' +
+    (d.online ? ' online' : '') + '"></span>' + esc(d.name || d.id) + ' ' + chips + '</strong>' +
+    '<span>' + esc(d.id) + ' · ' + esc(parts.join(' · ')) + '</span></div>' +
+    (d.online ? '<div class="field-control"><button class="btn ghost small danger" data-lan-kick="' +
+      esc(d.id) + '">断开</button></div>' : '') + '</div>';
+}
+
+function lanDevicesHtml(devices) {
+  if (!devices || !devices.length) {
+    return '<p class="note" style="margin:0">暂无设备连接。其它客户端在「局域网」页连接到本机后会显示在这里。</p>';
+  }
+  return devices.map(lanDeviceRowHtml).join('');
+}
+
+function lanAccountBlockHtml(item, isGuest, plugins) {
+  const id = isGuest ? 'guest' : item.id;
+  const title = isGuest ? '访客账号（guest）' : (item.display_name || item.username);
+  const sub = isGuest
+    ? '未注册的调用方可用访客身份直接访问；默认仅开放元数据查询'
+    : '@' + item.username + (item.enabled ? '' : ' · 已停用') + ' · 当前会话 ' + Number(item.sessions || 0) + ' 个' +
+      (item.last_login_at ? ' · 最近登录 ' + lanTime(item.last_login_at) : '');
+  return '<div class="lan-account" data-lan-account="' + esc(id) + '">' +
+    '<div class="acc-subhead"><strong>' + esc(title) + '</strong><span>' + esc(sub) + '</span>' +
+      '<div class="row" style="gap:6px;margin-left:auto">' +
+        (isGuest ? '' : '<label class="lan-inline-check"><input type="checkbox" data-lan-account-enabled' +
+          (item.enabled ? ' checked' : '') + ' />启用</label>') +
+        '<button class="btn ghost small" data-lan-save-scope="' + esc(id) + '">保存范围</button>' +
+        (isGuest ? '' : '<button class="btn ghost small" data-lan-reset-pass="' + esc(id) + '">重置密码</button>' +
+          '<button class="btn ghost small danger" data-lan-delete-account="' + esc(id) + '">删除</button>') +
+      '</div></div>' +
+    lanScopeEditorHtml(id, item.scope || {}, plugins) + '</div>';
+}
+
+function lanRecordRowHtml(rec) {
+  const when = lanTimeMs(rec.ts);
+  let title = '';
+  const extra = [];
+  if (rec.type === 'plugin') {
+    title = (rec.plugin_id || '') + (rec.op ? ' · ' + rec.op : '');
+    if (rec.plugin_name) extra.push(rec.plugin_name);
+    if (rec.duration_ms != null) extra.push(Number(rec.duration_ms) + ' ms');
+  } else if (rec.type === 'download') {
+    title = rec.title || rec.sha || '';
+    if (rec.sha) extra.push('sha ' + String(rec.sha).slice(0, 12) + '…');
+    if (rec.bytes) extra.push(fmtBytes(rec.bytes));
+  } else if (rec.type === 'login') {
+    const actionLabel = { register: '注册', login: '登录', guest: '访客登录', logout: '退出登录' }[rec.action] || rec.action || '';
+    title = (rec.guest ? '访客' : (rec.account_name || rec.account || '')) + ' · ' + actionLabel;
+  } else if (rec.type === 'device') {
+    const actionLabel = { connect: '设备连接', disconnect: '设备断开', reconnect: '设备重新连接' }[rec.action] || rec.action || '';
+    title = (rec.device_name || rec.device_id || '') + ' · ' + actionLabel;
+  } else {
+    title = rec.action || rec.type || '';
+  }
+  const who = [];
+  if (rec.type !== 'device' && rec.device_name) who.push(rec.device_name);
+  if (rec.ip) who.push(rec.ip);
+  if (rec.type === 'plugin' || rec.type === 'download') {
+    if (rec.account_name) who.push(rec.account_name);
+    else if (rec.account) who.push(rec.account);
+  }
+  const badge = rec.type === 'device'
+    ? '<span class="md-chip">' + esc(rec.action || 'device') + '</span>'
+    : '<span class="md-chip' + (rec.ok ? ' primary' : '') + '"' + (rec.ok ? '' : ' style="color:var(--md-error)"') + '>' +
+      (rec.ok ? '成功' : '失败') + '</span>';
+  return '<div class="lan-record"><div class="lan-record-head">' + badge + '<strong>' + esc(title) + '</strong>' +
+    '<span class="lan-time">' + esc(when) + '</span></div>' +
+    '<div class="lan-record-sub">' + esc(who.concat(extra).join(' · ')) +
+    (rec.message ? ' · ' + esc(rec.message) : '') + '</div></div>';
+}
+
+function lanRecordsHtml(items) {
+  if (!items || !items.length) return '<p class="note" style="margin:0">暂无记录。</p>';
+  return items.map(lanRecordRowHtml).join('');
+}
+
+function lanLogsHtml(records) {
+  if (!records || !records.length) return '<p class="note" style="margin:0">暂无运行日志。</p>';
+  return '<div class="log-list" style="max-height:260px">' + records.slice().reverse().map((record) =>
+    '<div class="log-row"><span class="t">' + esc(String(record.time || '').split(' ').pop() || '') + '</span>' +
+    '<span class="lvl ' + esc(String(record.level || '').toLowerCase()) + '">' + esc(record.level || '') + '</span>' +
+    '<span class="cat">' + esc(record.category || '') + '</span>' +
+    '<span class="msg">' + esc(record.message || '') + '</span></div>').join('') + '</div>';
+}
+
+function lanJobsHtml(jobs) {
+  if (!jobs || !jobs.length) return '<p class="note" style="margin:6px 0 0">暂无远程下载任务。</p>';
+  const labels = {queued: '排队中', downloading: '下载中', importing: '导入曲库中', done: '已完成', failed: '失败'};
+  return jobs.map((job) => {
+    const percent = Math.max(0, Math.min(100, Number(job.percent || 0)));
+    const pctText = job.total > 0 ? percent.toFixed(0) + '%' : (job.state === 'done' ? '100%' : '—');
+    return '<div class="lan-job' + (job.state === 'failed' ? ' failed' : '') + '">' +
+      '<div class="lan-job-head"><strong>' + esc(job.title || job.sha) + '</strong>' +
+      '<span class="md-chip' + (job.state === 'done' ? ' primary' : '') + '"' +
+      (job.state === 'failed' ? ' style="color:var(--md-error)"' : '') + '>' + esc(labels[job.state] || job.state) + '</span>' +
+      '<span class="note" style="margin-left:auto">' + esc(job.host_name || '') + ' · ' + esc(pctText) + '</span>' +
+      '<button class="btn ghost small" data-lan-job-remove="' + esc(job.id) + '">移除</button></div>' +
+      (job.state === 'failed'
+        ? '<div class="lan-job-error">' + esc(job.error || '下载失败') + '</div>'
+        : '<div class="lan-job-bar"><i style="width:' + percent + '%"></i></div>') +
+      '</div>';
+  }).join('');
+}
+
+function lanHostSummaryHtml(h, selected) {
+  const status = h.online
+    ? '<span class="md-chip primary">在线</span>'
+    : '<span class="md-chip" style="color:var(--md-error)">离线</span>';
+  const account = h.authenticated
+    ? '<span class="md-chip">' + (h.guest ? '访客' : esc(h.display_name || h.username || '已登录')) + '</span>'
+    : '<span class="md-chip">未登录</span>';
+  return '<div class="field lan-host' + (selected ? ' selected' : '') + '" data-lan-host-row="' + esc(h.id) + '">' +
+    '<div class="field-info"><strong>' + esc(h.name || h.address) + ' ' + status + ' ' + account +
+      (h.remote_name ? ' <span class="note">· ' + esc(h.remote_name) + '</span>' : '') + '</strong>' +
+      '<span>' + esc(h.address || (h.host + ':' + h.port)) +
+      (h.last_error ? ' · ' + esc(h.last_error) : '') + '</span></div>' +
+    '<div class="field-control lan-host-actions">' +
+      '<button class="btn ghost small' + (selected ? ' primary' : '') + '" data-lan-host-select="' + esc(h.id) + '">' +
+        (selected ? '已选择' : '查看') + '</button>' +
+      '<button class="btn ghost small" data-lan-host-connect="' + esc(h.id) + '">检测连接</button>' +
+      '<button class="btn ghost small" data-lan-host-status="' + esc(h.id) + '">刷新状态</button>' +
+      (h.authenticated ? '<button class="btn ghost small" data-lan-host-logout="' + esc(h.id) + '">退出登录</button>' : '') +
+      '<button class="btn ghost small danger" data-lan-host-remove="' + esc(h.id) + '">删除</button>' +
+    '</div></div>';
+}
+
+function lanTrackRowHtml(item) {
+  const meta = [];
+  if (item.author) meta.push(item.author);
+  if (item.album) meta.push(item.album);
+  if (item.quality_id) meta.push(item.quality_id);
+  if (item.duration) meta.push(fmtTime(Number(item.duration) * 1000));
+  if (item.has_file) meta.push(item.size ? fmtBytes(item.size) : '有文件');
+  const action = item.downloadable
+    ? '<button class="btn small primary" data-lan-download="' + esc(item.sha) + '">' + icon('download', 14) + '下载到本机</button>'
+    : '<span class="note">' + (item.has_file ? '未开放下载' : '无本地文件') + '</span>';
+  return '<div class="field lan-track"><div class="field-info"><strong>' + esc(item.name || item.sha) + '</strong>' +
+    '<span>' + esc(meta.join(' · ')) + '</span></div><div class="field-control">' + action + '</div></div>';
+}
+
+function lanClientLibraryHtml() {
+  const lib = lanView.library;
+  if (!lib) return '<p class="note" style="margin:8px 0 0">点击「搜索」加载对方曲库（留空关键词会列出全部曲目）。</p>';
+  const items = Array.isArray(lib.data && lib.data.items) ? lib.data.items : [];
+  if (!items.length) return '<p class="note" style="margin:8px 0 0">没有找到曲目。</p>';
+  return '<p class="note" style="margin:8px 0 4px">共 ' + Number(lib.data.total || items.length) + ' 首，当前显示 ' + items.length + ' 首</p>' +
+    items.map(lanTrackRowHtml).join('');
+}
+
+function lanClientPluginHtml(host) {
+  const pluginState = lanView.plugins && lanView.plugins.hostId === host.id ? lanView.plugins : null;
+  const items = pluginState && Array.isArray(pluginState.items) ? pluginState.items : [];
+  let body = '';
+  if (!pluginState) {
+    body = '<p class="note" style="margin:6px 0 0">该账号有插件权限时，可获取对方开放的插件并调用其能力（如搜索、取播放地址）。</p>';
+  } else if (!items.length) {
+    body = '<p class="note" style="margin:6px 0 0">对方没有向当前账号开放任何插件。</p>';
+  } else {
+    body = '<div class="lan-invoke-row"><select id="lan-plugin-select" style="width:auto;flex:0 0 auto">' +
+      items.map((p) => '<option value="' + esc(p.id) + '">' + esc(p.name || p.id) + '（' + esc(p.id) + '）</option>').join('') +
+      '</select><input id="lan-plugin-op" type="text" placeholder="操作 op，如 search" value="' +
+      esc((items[0].ops && items[0].ops[0]) || '') + '" />' +
+      '<button class="btn small primary" id="lan-plugin-invoke">调用</button></div>' +
+      '<textarea id="lan-plugin-params" class="lan-params" rows="2" placeholder=\'参数 JSON，例如 {"keyword":"夜曲"}\'>{}</textarea>';
+  }
+  let result = '';
+  if (lanView.invoke) {
+    result = '<pre class="lan-invoke-result' + (lanView.invoke.ok ? '' : ' failed') + '">' +
+      esc(lanView.invoke.text) + '</pre>';
+  }
+  return body + result;
+}
+
+function lanClientAuthHtml(host) {
+  const mode = lanView.authMode || 'login';
+  const isGuest = mode === 'guest';
+  const isRegister = mode === 'register';
+  return '<div class="lan-login">' +
+    '<div class="row" style="gap:10px;flex-wrap:wrap">' +
+      '<span class="seg" data-lan-auth-mode>' +
+        '<button data-mode="login"' + (mode === 'login' ? ' class="active"' : '') + '>账号登录</button>' +
+        '<button data-mode="register"' + (mode === 'register' ? ' class="active"' : '') + '>注册账号</button>' +
+        '<button data-mode="guest"' + (mode === 'guest' ? ' class="active"' : '') + '>访客访问</button>' +
+      '</span>' +
+      '<span class="note">' + (isGuest
+        ? '以访客身份访问：无需注册，权限由对方主机配置的访客范围决定'
+        : (isRegister ? '在对方主机上注册一个新的局域网账号（注册成功即自动登录）'
+          : '使用对方主机上的局域网账号登录')) + '</span>' +
+    '</div>' +
+    (isGuest ? '' :
+      '<div class="lan-login-fields">' +
+        '<input id="lan-auth-username" class="acc-input" type="text" placeholder="用户名" autocomplete="off" />' +
+        (isRegister ? '<input id="lan-auth-display" class="acc-input" type="text" placeholder="显示名称（可选）" />' : '') +
+        '<input id="lan-auth-password" class="acc-input" type="password" placeholder="密码（至少 6 位）" />' +
+      '</div>') +
+    '<div class="row" style="gap:10px;margin-top:10px">' +
+      '<button class="btn primary" id="lan-auth-submit">' + (isGuest ? '以访客身份访问' : (isRegister ? '注册并登录' : '登录')) + '</button>' +
+    '</div>' +
+    '<div class="note" id="lan-auth-msg" style="margin-top:8px;color:var(--md-error)" hidden></div>' +
+  '</div>';
+}
+
+function lanClientPanelHtml(host) {
+  if (!host) {
+    return '<p class="note" style="margin:10px 0 0">请先在上方添加其它客户端设备，再点击「查看」连接它的曲库与插件。</p>';
+  }
+  const head = '<div class="lan-client-head"><div><strong>' + esc(host.name || host.address) + '</strong>' +
+    '<span class="note"> · ' + esc(host.address) + (host.remote_name ? ' · ' + esc(host.remote_name) : '') + '</span></div>' +
+    '<div class="row" style="gap:6px;flex-wrap:wrap">' + lanScopeSummary(host.scope) + '</div></div>';
+  if (!host.authenticated) {
+    return head + lanClientAuthHtml(host);
+  }
+  const lib = lanView.library && lanView.library.hostId === host.id ? lanView.library : null;
+  return head +
+    '<div class="row" style="gap:10px;margin-top:10px;flex-wrap:wrap">' +
+      '<input id="lan-lib-q" class="acc-input" type="text" placeholder="搜索对方曲库曲名 / 歌手 / 专辑（留空列出全部）" value="' +
+        esc(lib ? lib.q : '') + '" style="flex:1 1 220px" />' +
+      '<button class="btn" id="lan-lib-search">' + icon('search', 16) + '搜索</button>' +
+    '</div>' +
+    '<div id="lan-lib-results" class="lan-lib-results">' + lanClientLibraryHtml() + '</div>' +
+    '<div class="acc-subhead" style="margin-top:14px"><strong>调用对方开放的插件</strong>' +
+      '<span>仅能调用对方已开放、且当前账号有权限的插件操作</span>' +
+      '<button class="btn small" id="lan-plugin-load" style="margin-left:auto">' + icon('refresh', 14) + '获取插件列表</button></div>' +
+    '<div id="lan-plugin-box">' + lanClientPluginHtml(host) + '</div>';
+}
+
+function bindLanKickButtons(hostEl, rootEl) {
+  $$('[data-lan-kick]', hostEl).forEach((btn) => {
+    if (btn.dataset.lanKickBound) return;
+    btn.dataset.lanKickBound = '1';
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.lanKick;
+      const ok = await confirmDialog({title: '断开设备', message: '断开后该设备需要重新登录；正在进行的下载会立即失效。', okLabel: '断开', danger: true});
+      if (!ok) return;
+      const resp = await api('POST', '/music/lan/devices/' + encodeURIComponent(id) + '/disconnect', {});
+      toast(resp.code === 0 ? '设备已断开' : lanErr(resp), resp.code === 0 ? 'ok' : 'error');
+      renderLan(hostEl, rootEl);
+    });
+  });
+}
+
+async function renderLan(host, root) {
+  stopLanPoll();
+  host.innerHTML = '<div class="empty"><strong>加载中…</strong></div>';
+  const seq = pluginDetailSeq;
+  const recordsType = lanView.recordsType || 'login';
+  const [overviewResp, hostsResp, recordsResp, logsResp, jobsResp] = await Promise.all([
+    api('GET', '/music/lan'),
+    api('GET', '/music/lan/client/hosts'),
+    api('GET', '/music/lan/records?type=' + encodeURIComponent(recordsType) + '&limit=100'),
+    api('GET', '/music/logs?lines=100'),
+    api('GET', '/music/lan/client/downloads')
+  ]);
+  if (seq !== pluginDetailSeq) return;
+  if (overviewResp.code !== 0) {
+    host.innerHTML = '<div class="set-card"><h4>打不开局域网设置</h4>' +
+      '<p class="hint">' + esc(lanErr(overviewResp)) + '</p>' +
+      '<div class="row" style="margin-top:8px"><button class="btn" id="lan-retry">重试</button></div></div>';
+    const retry = $('#lan-retry', host);
+    if (retry) retry.addEventListener('click', () => renderLan(host, root));
+    return;
+  }
+  const data = overviewResp.data || {};
+  const config = data.config || {};
+  const runtime = data.runtime || {};
+  const stats = data.stats || {};
+  const plugins = Array.isArray(data.plugins) ? data.plugins : [];
+  const accounts = Array.isArray(data.accounts) ? data.accounts : [];
+  const guest = data.guest || {};
+  const hosts = hostsResp.code === 0 && hostsResp.data && Array.isArray(hostsResp.data.hosts) ? hostsResp.data.hosts : [];
+  const records = recordsResp.code === 0 && recordsResp.data && Array.isArray(recordsResp.data.items) ? recordsResp.data.items : [];
+  const logs = logsResp.code === 0 && logsResp.data && Array.isArray(logsResp.data.records) ? logsResp.data.records : [];
+  const jobs = jobsResp.code === 0 && jobsResp.data && Array.isArray(jobsResp.data.items) ? jobsResp.data.items : [];
+  const hostDeviceName = (hostsResp.code === 0 && hostsResp.data && hostsResp.data.device_name) || 'Rad Music 客户端';
+
+  if (!lanView.selectedHostId || !hosts.some((item) => item.id === lanView.selectedHostId)) {
+    lanView.selectedHostId = hosts.length ? hosts[0].id : '';
+    lanView.library = null;
+    lanView.plugins = null;
+    lanView.invoke = null;
+  }
+  const selectedHost = hosts.find((item) => item.id === lanView.selectedHostId) || null;
+
+  const openSet = new Set(Array.isArray(config.open_plugins) ? config.open_plugins : []);
+  const pluginPicker = plugins.length
+    ? plugins.map((p) =>
+      '<label class="lan-check"><input type="checkbox" data-lan-open-plugin value="' + esc(p.id) + '"' +
+      (openSet.has(p.id) ? ' checked' : '') + ' /><span>' + esc(p.name || p.id) +
+      ' <span class="note">' + esc(p.id) + (p.enabled ? '' : '（已禁用）') + '</span></span></label>').join('')
+    : '<span class="note">未发现已安装插件</span>';
+
+  const running = !!runtime.running;
+  const statusChip = running
+    ? '<span class="md-chip primary">运行中 · 端口 ' + esc(String(runtime.bound_port || config.port)) + '</span>'
+    : (config.enabled ? '<span class="md-chip" style="color:var(--md-error)">监听失败</span>'
+      : '<span class="md-chip">未开启</span>');
+  const urlList = Array.isArray(runtime.urls) && runtime.urls.length
+    ? runtime.urls.map((u) => '<code class="lan-url">' + esc(u) + '</code>').join('')
+    : '<span class="note">开启后这里会显示可供局域网访问的地址</span>';
+  const listenError = runtime.listen_error
+    ? '<div class="lan-error" id="lan-config-error">' + esc(runtime.listen_error) + '</div>' : '';
+
+  const serverCard = card('局域网开放（本机作为主机）',
+    '在独立端口上开放局域网接口：其它客户端可注册 / 登录本机局域网账号或使用访客账号，' +
+    '按账号访问范围查询曲库元数据、下载曲目文件并调用主机开放的插件。',
+    '<div class="field"><div class="field-info"><strong>运行状态 ' + statusChip + '</strong>' +
+      '<span>' + (running ? '局域网地址' : '当前配置端口 ' + esc(String(config.port || ''))) + '</span>' +
+      '<div class="lan-urls">' + urlList + '</div></div></div>' +
+    listenError +
+    '<div class="field"><div class="field-info"><strong>启用局域网开放</strong>' +
+      '<span>关闭后立即停止监听独立端口，已登录的远程设备无法继续访问</span></div>' +
+      '<div class="field-control"><label class="switch"><input type="checkbox" id="lan-enabled"' +
+      (config.enabled ? ' checked' : '') + ' /><span></span></label></div></div>' +
+    '<div class="field"><div class="field-info"><strong>监听端口</strong>' +
+      '<span>独立于本机主服务（8765）的访问端口，可自定义 1-65535；修改后立即重新监听，失败会保留原端口</span></div>' +
+      '<div class="field-control"><input class="acc-input" id="lan-port" type="number" min="1" max="65535" step="1" style="width:120px" value="' +
+        esc(String(config.port || 8766)) + '" /></div></div>' +
+    '<div class="field"><div class="field-info"><strong>监听地址</strong>' +
+      '<span>默认 0.0.0.0 表示允许局域网内其它设备访问；填 127.0.0.1 则只允许本机访问</span></div>' +
+      '<div class="field-control"><input class="acc-input" id="lan-host" type="text" style="width:140px" value="' +
+        esc(config.host || '0.0.0.0') + '" /></div></div>' +
+    '<div class="field"><div class="field-info"><strong>主机名称</strong>' +
+      '<span>展示给远程客户端的设备名称（留空显示为「Rad Music 主机」）</span></div>' +
+      '<div class="field-control"><input class="acc-input" id="lan-name" type="text" style="width:180px" placeholder="Rad Music 主机" value="' +
+        esc(config.server_name || '') + '" /></div></div>' +
+    '<div class="field"><div class="field-info"><strong>允许自助注册</strong>' +
+      '<span>允许远程调用方自行注册局域网账号；关闭后只能由主机管理员在下方创建账号</span></div>' +
+      '<div class="field-control"><label class="switch"><input type="checkbox" id="lan-allow-register"' +
+      (config.allow_register ? ' checked' : '') + ' /><span></span></label></div></div>' +
+    '<div class="field"><div class="field-info"><strong>允许访客访问</strong>' +
+      '<span>允许未注册的调用方用访客账号访问（访客权限在下方「访客账号」单独配置）</span></div>' +
+      '<div class="field-control"><label class="switch"><input type="checkbox" id="lan-guest-enabled"' +
+      (config.guest_enabled ? ' checked' : '') + ' /><span></span></label></div></div>' +
+    '<div class="field" style="align-items:flex-start"><div class="field-info"><strong>开放到局域网的插件</strong>' +
+      '<span>只有勾选的插件才允许远程调用；每个账号还需在访问范围里单独授权，且登录 / 凭据类敏感操作始终禁止</span>' +
+      '<div class="lan-checks">' + pluginPicker + '</div></div></div>' +
+    '<div class="row" style="margin-top:10px;gap:10px;flex-wrap:wrap">' +
+      '<button class="btn primary" id="lan-save-config">' + icon('check', 16) + '保存并应用</button>' +
+      '<span class="note">修改端口 / 地址 / 开关后点此生效</span></div>');
+
+  const devicesCard = card('当前连接设备',
+    '最近 ' + LanServiceWindowHint() + '内有请求的远程设备视为在线；心跳超时、主动退出或被主机断开都会记录为设备断连。',
+    '<div class="row" style="margin-bottom:6px;gap:10px;flex-wrap:wrap">' +
+      '<span class="md-chip primary">在线 ' + Number(stats.online_devices || 0) + '</span>' +
+      '<span class="md-chip">共 ' + Number(stats.devices_total || 0) + ' 台</span>' +
+      '<span class="md-chip">会话 ' + Number(stats.sessions || 0) + '</span>' +
+      '<button class="btn ghost small" id="lan-refresh-devices" style="margin-left:auto">' + icon('refresh', 14) + '刷新</button>' +
+    '</div><div id="lan-devices-body">' + lanDevicesHtml(data.devices) + '</div>');
+
+  const accountsCard = card('局域网账号与访问范围',
+    '针对每个账号（含访客）配置可访问的资源：曲目元数据查询、曲目文件下载、歌词、封面，以及可调用的插件（不使用 / 全部已开放插件 / 仅指定插件）。' +
+    '密码使用 PBKDF2 加盐摘要存储，不落明文。',
+    lanAccountBlockHtml(guest, true, plugins) +
+    accounts.map((item) => lanAccountBlockHtml(item, false, plugins)).join('') +
+    '<form id="lan-account-create" class="lan-create" autocomplete="off">' +
+      '<div class="acc-subhead"><strong>新增局域网账号</strong><span>调用方可在其它客户端用这个账号登录本机</span></div>' +
+      '<div class="acc-create-grid">' +
+        '<input class="acc-input" id="lan-new-username" type="text" placeholder="用户名（2-32 个字符）" />' +
+        '<input class="acc-input" id="lan-new-display" type="text" placeholder="显示名称（可选）" />' +
+        '<input class="acc-input" id="lan-new-password" type="password" placeholder="初始密码（至少 6 位）" />' +
+        '<button class="btn primary" type="submit">新增账号</button>' +
+      '</div>' +
+      '<p class="note" style="margin:8px 0 0">新账号默认开放元数据查询 / 歌词 / 封面，关闭文件下载与插件调用；创建后可在上方逐项调整。</p>' +
+    '</form>');
+
+  const recordTabs = [
+    ['login', '账号登录记录'], ['plugin', '插件访问记录'], ['download', '下载记录'], ['device', '设备事件']
+  ];
+  const recordsCard = card('访问记录', '记录保存在宿主数据目录，最多保留最近 600 条；失败访问（密码错误、权限不足、下载失败等）同样会记录。',
+    '<div class="row" style="gap:10px;flex-wrap:wrap;margin-bottom:8px">' +
+      '<span class="seg" data-lan-records-seg>' + recordTabs.map(([id, label]) =>
+        '<button data-records-type="' + id + '"' + (recordsType === id ? ' class="active"' : '') + '>' + label + '</button>').join('') +
+      '</span>' +
+      '<button class="btn ghost small" id="lan-refresh-records" style="margin-left:auto">' + icon('refresh', 14) + '刷新</button>' +
+    '</div><div id="lan-records-body" class="lan-records">' + lanRecordsHtml(records) + '</div>');
+
+  const logsCard = card('服务端运行日志', '最近 100 条宿主运行日志（含局域网相关事件）；更多日志可在「日志」页查看。',
+    '<div class="row" style="margin-bottom:8px"><button class="btn ghost small" id="lan-refresh-logs">' +
+      icon('refresh', 14) + '刷新</button></div><div id="lan-logs-body">' + lanLogsHtml(logs) + '</div>');
+
+  const hostsHtml = hosts.length
+    ? hosts.map((h) => lanHostSummaryHtml(h, selectedHost && h.id === selectedHost.id)).join('')
+    : '<p class="note" style="margin:0">还没有添加远程设备。在下方填写其它客户端开启的局域网地址（IP:端口）。</p>';
+
+  const clientCard = card('连接到其他客户端（调用对方的曲库与插件）',
+    '本机作为调用方，连接同一局域网内开启了「局域网开放」的其它客户端：在对方主机上登录账号或注册新账号，也可直接使用访客账号；' +
+    '可访问的内容取决于对方给该账号配置的访问范围。',
+    '<div class="field"><div class="field-info"><strong>本机设备标识</strong>' +
+      '<span>登录远程主机时会展示给对方（当前：' + esc(hostDeviceName) + '）</span></div>' +
+      '<div class="field-control"><input class="acc-input" id="lan-device-name" type="text" style="width:170px" value="' +
+        esc(hostDeviceName) + '" /><button class="btn small" id="lan-save-device-name">保存</button></div></div>' +
+    '<div class="lan-add-host">' +
+      '<input class="acc-input" id="lan-host-address" type="text" placeholder="对方地址，如 192.168.1.10:8766" style="flex:1 1 220px" />' +
+      '<input class="acc-input" id="lan-host-name" type="text" placeholder="备注名称（可选）" style="flex:0 1 160px" />' +
+      '<button class="btn primary" id="lan-add-host">' + icon('plus', 16) + '添加设备</button>' +
+    '</div>' +
+    '<div id="lan-client-hosts-list">' + hostsHtml + '</div>' +
+    '<div class="lan-client-panel" id="lan-client-panel">' + lanClientPanelHtml(selectedHost) + '</div>' +
+    '<div class="acc-subhead" style="margin-top:16px"><strong>远程下载任务</strong>' +
+      '<span>下载完成后自动导入本机曲库；对方离线、权限不足或文件缺失会在这里显示失败原因</span>' +
+      '<button class="btn ghost small" id="lan-refresh-jobs" style="margin-left:auto">' + icon('refresh', 14) + '刷新</button></div>' +
+    '<div id="lan-jobs-body">' + lanJobsHtml(jobs) + '</div>');
+
+  host.innerHTML = serverCard + devicesCard + accountsCard + clientCard + recordsCard + logsCard;
+
+  // ---- 服务端配置保存
+  const saveConfigBtn = $('#lan-save-config', host);
+  if (saveConfigBtn) {
+    saveConfigBtn.addEventListener('click', async () => {
+      const openPlugins = $$('[data-lan-open-plugin]:checked', host).map((input) => input.value);
+      const payload = {
+        enabled: $('#lan-enabled', host).checked,
+        port: Number($('#lan-port', host).value || 0),
+        host: String($('#lan-host', host).value || '0.0.0.0').trim(),
+        server_name: String($('#lan-name', host).value || '').trim(),
+        allow_register: $('#lan-allow-register', host).checked,
+        guest_enabled: $('#lan-guest-enabled', host).checked,
+        open_plugins: openPlugins
+      };
+      saveConfigBtn.disabled = true;
+      const resp = await api('POST', '/music/lan/config', payload);
+      saveConfigBtn.disabled = false;
+      if (resp.code !== 0) {
+        toast(lanErr(resp), 'error');
+      } else {
+        const rt = (resp.data && resp.data.runtime) || {};
+        toast(rt.running ? '已保存，正在监听端口 ' + rt.bound_port : '设置已保存', 'ok');
+      }
+      renderLan(host, root);
+    });
+  }
+
+  // ---- 设备刷新 / 断开
+  const refreshDevices = async () => {
+    const resp = await api('GET', '/music/lan/devices');
+    const body = $('#lan-devices-body', host);
+    if (body && resp.code === 0) body.innerHTML = lanDevicesHtml((resp.data && resp.data.items) || []);
+    bindLanKickButtons(host, root);
+  };
+  bindLanKickButtons(host, root);
+  const refreshDevicesBtn = $('#lan-refresh-devices', host);
+  if (refreshDevicesBtn) refreshDevicesBtn.addEventListener('click', refreshDevices);
+
+  // ---- 账号范围 / 启用 / 改密 / 删除 / 新增
+  $$('[data-lan-save-scope]', host).forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.lanSaveScope;
+      const block = host.querySelector('[data-lan-account="' + id + '"]');
+      const scopeEl = block && block.querySelector('[data-lan-scope]');
+      if (!scopeEl) return;
+      const scope = lanReadScope(scopeEl);
+      const resp = await api('POST', '/music/lan/accounts/' + encodeURIComponent(id), {scope});
+      toast(resp.code === 0 ? '访问范围已保存' : lanErr(resp), resp.code === 0 ? 'ok' : 'error');
+      if (resp.code === 0) renderLan(host, root);
+    });
+  });
+  $$('[data-lan-account-enabled]', host).forEach((input) => {
+    input.addEventListener('change', async () => {
+      const block = input.closest('[data-lan-account]');
+      const id = block && block.dataset.lanAccount;
+      if (!id) return;
+      const resp = await api('POST', '/music/lan/accounts/' + encodeURIComponent(id), {enabled: !!input.checked});
+      toast(resp.code === 0 ? (input.checked ? '账号已启用' : '账号已停用') : lanErr(resp), resp.code === 0 ? 'ok' : 'error');
+      renderLan(host, root);
+    });
+  });
+  $$('[data-lan-reset-pass]', host).forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.lanResetPass;
+      const password = await promptDialog({title: '重置局域网账号密码', label: '新密码（至少 6 位）', value: '', placeholder: '输入新密码'});
+      if (!password) return;
+      const resp = await api('POST', '/music/lan/accounts/' + encodeURIComponent(id), {password: String(password)});
+      toast(resp.code === 0 ? '密码已重置' : lanErr(resp), resp.code === 0 ? 'ok' : 'error');
+      renderLan(host, root);
+    });
+  });
+  $$('[data-lan-delete-account]', host).forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.lanDeleteAccount;
+      const ok = await confirmDialog({title: '删除局域网账号', message: '删除后该账号的登录会话立即失效，远程客户端需要重新注册或使用其它账号。', okLabel: '删除', danger: true});
+      if (!ok) return;
+      const resp = await api('DELETE', '/music/lan/accounts/' + encodeURIComponent(id));
+      toast(resp.code === 0 ? '账号已删除' : lanErr(resp), resp.code === 0 ? 'ok' : 'error');
+      renderLan(host, root);
+    });
+  });
+  const createForm = $('#lan-account-create', host);
+  if (createForm) {
+    createForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const username = String($('#lan-new-username', host).value || '').trim();
+      const password = String($('#lan-new-password', host).value || '');
+      const display_name = String($('#lan-new-display', host).value || '').trim();
+      if (!username || password.length < 6) {
+        toast('请填写用户名和至少 6 位的密码', 'warn');
+        return;
+      }
+      const resp = await api('POST', '/music/lan/accounts', {
+        username, password, display_name,
+        scope: {library_query: true, library_download: false, library_lyric: true, library_cover: true, plugin_use: false, plugin_mode: 'none', plugin_ids: []}
+      });
+      toast(resp.code === 0 ? '局域网账号已创建' : lanErr(resp), resp.code === 0 ? 'ok' : 'error');
+      if (resp.code === 0) renderLan(host, root);
+    });
+  }
+
+  // ---- 记录 / 日志刷新
+  $$('[data-records-type]', host).forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      lanView.recordsType = btn.dataset.recordsType;
+      $$('[data-records-type]', host).forEach((b) => b.classList.toggle('active', b === btn));
+      const body = $('#lan-records-body', host);
+      if (body) body.innerHTML = '<p class="note" style="margin:0">加载中…</p>';
+      const resp = await api('GET', '/music/lan/records?type=' + encodeURIComponent(lanView.recordsType) + '&limit=100');
+      if (body) body.innerHTML = resp.code === 0 ? lanRecordsHtml((resp.data && resp.data.items) || []) : '<p class="note" style="margin:0">' + esc(lanErr(resp)) + '</p>';
+    });
+  });
+  const refreshRecords = $('#lan-refresh-records', host);
+  if (refreshRecords) {
+    refreshRecords.addEventListener('click', async () => {
+      const body = $('#lan-records-body', host);
+      const resp = await api('GET', '/music/lan/records?type=' + encodeURIComponent(lanView.recordsType) + '&limit=100');
+      if (body) body.innerHTML = resp.code === 0 ? lanRecordsHtml((resp.data && resp.data.items) || []) : '<p class="note" style="margin:0">' + esc(lanErr(resp)) + '</p>';
+    });
+  }
+  const refreshLogs = $('#lan-refresh-logs', host);
+  if (refreshLogs) {
+    refreshLogs.addEventListener('click', async () => {
+      const body = $('#lan-logs-body', host);
+      const resp = await api('GET', '/music/logs?lines=100');
+      if (body) body.innerHTML = resp.code === 0 ? lanLogsHtml((resp.data && resp.data.records) || []) : '<p class="note" style="margin:0">' + esc(lanErr(resp)) + '</p>';
+    });
+  }
+
+  // ---- 客户端：设备名 / 添加 / 操作
+  const saveDeviceName = $('#lan-save-device-name', host);
+  if (saveDeviceName) {
+    saveDeviceName.addEventListener('click', async () => {
+      const name = String($('#lan-device-name', host).value || '').trim();
+      const resp = await api('POST', '/music/lan/client/device-name', {name});
+      toast(resp.code === 0 ? '本机设备名称已保存' : lanErr(resp), resp.code === 0 ? 'ok' : 'error');
+    });
+  }
+  const addHostBtn = $('#lan-add-host', host);
+  if (addHostBtn) {
+    addHostBtn.addEventListener('click', async () => {
+      const rawAddress = String($('#lan-host-address', host).value || '').trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+      const name = String($('#lan-host-name', host).value || '').trim();
+      if (!rawAddress) {
+        toast('请填写对方设备的局域网地址', 'warn');
+        return;
+      }
+      let host = rawAddress;
+      let port = 8766;
+      const colon = rawAddress.lastIndexOf(':');
+      if (colon > 0 && rawAddress.indexOf(':') === colon) {
+        host = rawAddress.slice(0, colon);
+        port = Number(rawAddress.slice(colon + 1));
+      }
+      if (!host || !Number.isFinite(port) || port < 1 || port > 65535) {
+        toast('地址格式应为 IP:端口，例如 192.168.1.10:8766', 'warn');
+        return;
+      }
+      addHostBtn.disabled = true;
+      const resp = await api('POST', '/music/lan/client/hosts', {name, host, port});
+      addHostBtn.disabled = false;
+      if (resp.code !== 0) {
+        toast(lanErr(resp), 'error');
+        return;
+      }
+      const probe = resp.data && resp.data.probe ? resp.data.probe : {};
+      const hostInfo = (resp.data && resp.data.host) || {};
+      if (!lanView.selectedHostId) lanView.selectedHostId = hostInfo.id || '';
+      toast(probe.online ? '设备已添加，连接正常' + (probe.info && probe.info.name ? '：' + probe.info.name : '')
+        : '设备已添加，但暂时无法连接：' + (probe.message || '对方可能未开启局域网开放或不在同一网络'), probe.online ? 'ok' : 'warn');
+      renderLan(host, root);
+    });
+  }
+  const selectHost = (id) => {
+    lanView.selectedHostId = id;
+    lanView.library = null;
+    lanView.plugins = null;
+    lanView.invoke = null;
+    lanView.authMode = 'login';
+    renderLan(host, root);
+  };
+  $$('[data-lan-host-select]', host).forEach((btn) => btn.addEventListener('click', () => selectHost(btn.dataset.lanHostSelect)));
+  $$('[data-lan-host-remove]', host).forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.lanHostRemove;
+      const ok = await confirmDialog({title: '删除远程设备', message: '会同时清除保存的登录令牌与该设备的下载任务。', okLabel: '删除', danger: true});
+      if (!ok) return;
+      const resp = await api('DELETE', '/music/lan/client/hosts/' + encodeURIComponent(id));
+      toast(resp.code === 0 ? '设备已删除' : lanErr(resp), resp.code === 0 ? 'ok' : 'error');
+      renderLan(host, root);
+    });
+  });
+  $$('[data-lan-host-connect]', host).forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const resp = await api('POST', '/music/lan/client/connect', {host_id: btn.dataset.lanHostConnect});
+      toast(resp.code === 0 ? '连接正常' + (resp.data && resp.data.info && resp.data.info.name ? '：' + resp.data.info.name : '')
+        : lanErr(resp), resp.code === 0 ? 'ok' : 'error');
+      renderLan(host, root);
+    });
+  });
+  $$('[data-lan-host-status]', host).forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.lanHostStatus;
+      const resp = await api('POST', '/music/lan/client/status', {host_id: id});
+      if (resp.code === 0) {
+        if (!resp.data.online) toast(lanErr({message: resp.data.message || '设备已断连'}), 'error');
+        else if (!resp.data.authenticated && resp.data.message) toast(resp.data.message, 'warn');
+        else if (resp.data.authenticated) toast('设备在线，登录状态有效', 'ok');
+        else toast('设备在线，尚未登录', 'info');
+        renderLan(host, root);
+      } else {
+        toast(lanErr(resp), 'error');
+      }
+    });
+  });
+  $$('[data-lan-host-logout]', host).forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.lanHostLogout;
+      const resp = await api('POST', '/music/lan/client/logout', {host_id: id});
+      toast(resp.code === 0 ? '已退出该设备登录' : lanErr(resp), resp.code === 0 ? 'ok' : 'error');
+      renderLan(host, root);
+    });
+  });
+  lanViewUpdateJobs(host, jobs);
+  const refreshJobs = $('#lan-refresh-jobs', host);
+  if (refreshJobs) {
+    refreshJobs.addEventListener('click', async () => {
+      const resp = await api('GET', '/music/lan/client/downloads');
+      if (resp.code === 0) lanViewUpdateJobs(host, (resp.data && resp.data.items) || []);
+    });
+  }
+
+  // ---- 客户端面板（登录 / 曲库 / 插件）
+  $$('[data-lan-auth-mode] button', host).forEach((btn) => {
+    btn.addEventListener('click', () => {
+      lanView.authMode = btn.dataset.mode;
+      const panel = $('#lan-client-panel', host);
+      if (panel && selectedHost) {
+        panel.innerHTML = lanClientPanelHtml(selectedHost);
+        bindClientPanel(host, root, selectedHost);
+      }
+    });
+  });
+
+  const bindClientPanel = (hostEl, rootEl, targetHost) => {
+    const panel = $('#lan-client-panel', hostEl);
+    if (!panel || !targetHost) return;
+    const authBtn = $('#lan-auth-submit', panel);
+    if (authBtn) {
+      authBtn.addEventListener('click', async () => {
+        const mode = lanView.authMode || 'login';
+        const payload = {host_id: targetHost.id, mode};
+        if (mode !== 'guest') {
+          payload.username = String(($('#lan-auth-username', panel) || {}).value || '').trim();
+          payload.password = String(($('#lan-auth-password', panel) || {}).value || '');
+          if (!payload.username || !payload.password) {
+            const msg = $('#lan-auth-msg', panel);
+            if (msg) { msg.hidden = false; msg.textContent = '请填写用户名和密码'; }
+            return;
+          }
+          if (mode === 'register') payload.display_name = String(($('#lan-auth-display', panel) || {}).value || '').trim();
+        }
+        authBtn.disabled = true;
+        const resp = await api('POST', '/music/lan/client/auth', payload);
+        authBtn.disabled = false;
+        if (resp.code !== 0) {
+          const msg = $('#lan-auth-msg', panel);
+          if (msg) { msg.hidden = false; msg.textContent = lanErr(resp); }
+          toast(lanErr(resp), 'error');
+          return;
+        }
+        lanView.library = null;
+        lanView.plugins = null;
+        lanView.invoke = null;
+        toast(mode === 'guest' ? '已以访客身份访问该设备' : (mode === 'register' ? '注册并登录成功' : '登录成功'), 'ok');
+        renderLan(hostEl, rootEl);
+      });
+    }
+    const searchBtn = $('#lan-lib-search', panel);
+    if (searchBtn) {
+      const doSearch = async () => {
+        const q = String(($('#lan-lib-q', panel) || {}).value || '').trim();
+        searchBtn.disabled = true;
+        const resp = await api('POST', '/music/lan/client/library', {host_id: targetHost.id, q, offset: 0, limit: 50});
+        searchBtn.disabled = false;
+        if (resp.code !== 0) {
+          toast(lanErr(resp), 'error');
+          if (resp.data && resp.data.login_required) { renderLan(hostEl, rootEl); return; }
+          const results = $('#lan-lib-results', panel);
+          if (results && resp.code !== 1061) results.innerHTML = '<p class="note" style="margin:8px 0 0;color:var(--md-error)">' + esc(lanErr(resp)) + '</p>';
+          return;
+        }
+        lanView.library = {hostId: targetHost.id, q, data: resp.data || {}};
+        const results = $('#lan-lib-results', panel);
+        if (results) results.innerHTML = lanClientLibraryHtml();
+        bindDownloadButtons(panel, hostEl, rootEl, targetHost);
+      };
+      searchBtn.addEventListener('click', doSearch);
+      const qInput = $('#lan-lib-q', panel);
+      if (qInput) qInput.addEventListener('keydown', (event) => { if (event.key === 'Enter') { event.preventDefault(); doSearch(); } });
+      bindDownloadButtons(panel, hostEl, rootEl, targetHost);
+    }
+    const pluginLoad = $('#lan-plugin-load', panel);
+    if (pluginLoad) {
+      pluginLoad.addEventListener('click', async () => {
+        pluginLoad.disabled = true;
+        const resp = await api('POST', '/music/lan/client/plugins', {host_id: targetHost.id});
+        pluginLoad.disabled = false;
+        if (resp.code !== 0) {
+          toast(lanErr(resp), 'error');
+          if (resp.data && resp.data.login_required) { renderLan(hostEl, rootEl); return; }
+          const box = $('#lan-plugin-box', panel);
+          if (box) box.innerHTML = '<p class="note" style="margin:6px 0 0;color:var(--md-error)">' + esc(lanErr(resp)) + '</p>';
+          return;
+        }
+        lanView.plugins = {hostId: targetHost.id, items: (resp.data && resp.data.items) || []};
+        lanView.invoke = null;
+        const box = $('#lan-plugin-box', panel);
+        if (box) {
+          box.innerHTML = lanClientPluginHtml(targetHost);
+          bindInvokeButton(panel, hostEl, rootEl, targetHost);
+        }
+      });
+    }
+    bindInvokeButton(panel, hostEl, rootEl, targetHost);
+  };
+
+  const bindDownloadButtons = (panel, hostEl, rootEl, targetHost) => {
+    $$('[data-lan-download]', panel).forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const sha = btn.dataset.lanDownload;
+        const items = (lanView.library && lanView.library.data && lanView.library.data.items) || [];
+        const item = items.find((entry) => entry.sha === sha) || {};
+        btn.disabled = true;
+        const resp = await api('POST', '/music/lan/client/download', {
+          host_id: targetHost.id, sha, title: item.name || item.title || '', filename: item.download_filename || ''
+        });
+        btn.disabled = false;
+        if (resp.code !== 0) {
+          toast(lanErr(resp), 'error');
+          if (resp.data && resp.data.login_required) renderLan(hostEl, rootEl);
+          return;
+        }
+        toast('已开始下载：' + (item.name || sha), 'ok');
+        lanViewUpdateJobs(hostEl, (resp.data && resp.data.items) || []);
+        startLanPoll(hostEl, rootEl);
+      });
+    });
+  };
+
+  const bindInvokeButton = (panel, hostEl, rootEl, targetHost) => {
+    const invokeBtn = $('#lan-plugin-invoke', panel);
+    if (!invokeBtn) return;
+    invokeBtn.addEventListener('click', async () => {
+      const pluginId = ($('#lan-plugin-select', panel) || {}).value || '';
+      const op = String(($('#lan-plugin-op', panel) || {}).value || '').trim();
+      let params = {};
+      const rawParams = String(($('#lan-plugin-params', panel) || {}).value || '').trim();
+      if (rawParams) {
+        try {
+          params = JSON.parse(rawParams);
+          if (!params || typeof params !== 'object' || Array.isArray(params)) throw new Error('参数必须是 JSON 对象');
+        } catch (error) {
+          toast('参数不是合法 JSON 对象：' + error.message, 'warn');
+          return;
+        }
+      }
+      if (!pluginId || !op) {
+        toast('请选择插件并填写要调用的操作 op', 'warn');
+        return;
+      }
+      invokeBtn.disabled = true;
+      const resp = await api('POST', '/music/lan/client/invoke', {host_id: targetHost.id, plugin_id: pluginId, op, params});
+      invokeBtn.disabled = false;
+      if (resp.code !== 0) {
+        lanView.invoke = {ok: false, text: '调用失败：' + lanErr(resp)};
+        toast(lanErr(resp), 'error');
+        if (resp.data && resp.data.login_required) { renderLan(hostEl, rootEl); return; }
+      } else {
+        lanView.invoke = {ok: true, text: '调用成功（' + Number((resp.data && resp.data.duration_ms) || 0) + ' ms）\n' +
+          JSON.stringify((resp.data && resp.data.result) || {}, null, 2)};
+      }
+      const box = $('#lan-plugin-box', panel);
+      if (box) {
+        box.innerHTML = lanClientPluginHtml(targetHost);
+        bindInvokeButton(panel, hostEl, rootEl, targetHost);
+      }
+    });
+  };
+
+  if (selectedHost) bindClientPanel(host, root, selectedHost);
+
+  // ---- 自动刷新：设备列表 / 远程下载任务（只在局域网页可见时运行）
+  startLanPoll(host, root);
+}
+
+function LanServiceWindowHint() {
+  return '25 秒';
+}
+
+function lanViewUpdateJobs(hostEl, jobs) {
+  const body = $('#lan-jobs-body', hostEl);
+  if (!body) return;
+  body.innerHTML = lanJobsHtml(jobs);
+  $$('[data-lan-job-remove]', hostEl).forEach((btn) => {
+    if (btn.dataset.lanJobBound) return;
+    btn.dataset.lanJobBound = '1';
+    btn.addEventListener('click', async () => {
+      const resp = await api('DELETE', '/music/lan/client/downloads/' + encodeURIComponent(btn.dataset.lanJobRemove));
+      if (resp.code === 0) lanViewUpdateJobs(hostEl, (resp.data && resp.data.items) || []);
+      else toast(lanErr(resp), 'error');
+    });
+  });
+}
+
+function startLanPoll(hostEl, rootEl) {
+  stopLanPoll();
+  lanPollTimer = setInterval(async () => {
+    if (!document.body.contains(hostEl) || !$('#lan-devices-body', hostEl)) {
+      stopLanPoll();
+      return;
+    }
+    const [devicesResp, jobsResp] = await Promise.all([
+      api('GET', '/music/lan/devices', null, {skipAuthEvent: true}),
+      api('GET', '/music/lan/client/downloads', null, {skipAuthEvent: true})
+    ]);
+    if (devicesResp.code === 0) {
+      const body = $('#lan-devices-body', hostEl);
+      if (body) {
+        body.innerHTML = lanDevicesHtml((devicesResp.data && devicesResp.data.items) || []);
+        bindLanKickButtons(hostEl, rootEl);
+      }
+    }
+    if (jobsResp.code === 0) lanViewUpdateJobs(hostEl, (jobsResp.data && jobsResp.data.items) || []);
+  }, 3000);
+}
+
+
+// ---------------------------------------------------------------- 账号
+// 账号设置项：本地账户管理（宿主统一管理）+ 插件账号（宿主托管、可存多个、访问权限）
+// + 曲库归属与开放范围。所有接口都在 /music/accounts 系列（见 api.cpp h_accounts）。
+function accountRoleLabel(role) {
+  return role === 'owner' ? '所有者' : role === 'admin' ? '管理员' : '成员';
+}
+
+async function renderAccounts(host, root) {
+  host.innerHTML = '<div class="empty"><strong>加载中…</strong></div>';
+  const seq = pluginDetailSeq;
+  const [overviewResp, pluginsResp, sessionsResp] = await Promise.all([
+    api('GET', '/music/accounts'),
+    api('GET', '/music/accounts/plugins'),
+    api('GET', '/music/accounts/sessions')
+  ]);
+  if (seq !== pluginDetailSeq) return;
+  if (overviewResp.code !== 0) {
+    host.innerHTML = '<div class="set-card"><h4>打不开账号设置</h4>' +
+      '<p class="hint">' + esc(errText(overviewResp)) + '</p>' +
+      '<div class="row" style="margin-top:8px"><button class="btn" id="acc-retry">重试</button>' +
+      '<button class="btn ghost" id="acc-retry-login">重新登录</button></div></div>';
+    const retry = $('#acc-retry', host);
+    if (retry) retry.addEventListener('click', () => renderTab(root));
+    const relogin = $('#acc-retry-login', host);
+    if (relogin) relogin.addEventListener('click', () => { logoutLocalAccount(); });
+    return;
+  }
+  const data = overviewResp.data || {};
+  const current = data.current || {};
+  const accounts = Array.isArray(data.accounts) ? data.accounts : [];
+  const isAdmin = !!data.is_admin;
+  const library = data.library || {};
+  const pdata = pluginsResp.code === 0 ? (pluginsResp.data || {}) : {};
+  const pluginItems = Array.isArray(pdata.items) ? pdata.items : [];
+  const plugins = Array.isArray(pdata.plugins) ? pdata.plugins : [];
+  const others = accounts.filter((item) => item.id !== current.id);
+  const libShared = new Set(Array.isArray(library.shared_with) ? library.shared_with : []);
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const fmtEpoch = (epoch) => epoch ? new Date(epoch * 1000).toLocaleString() : '—';
+
+  // ---- 当前会话（本机登录永不失效；管理员可给任意会话设定固定失效日期）
+  const curSession = data.session || {};
+  const curSessionLine = curSession.local !== undefined
+    ? '<div class="field"><div class="field-info"><strong>当前会话</strong><span>' +
+      (curSession.local ? '本机登录 · 默认永不失效' : '远程登录 · 30 天未活跃自动失效') +
+      (curSession.expires_at > 0 ? ' · 管理员已设定失效日期 ' + fmtEpoch(curSession.expires_at) : '') +
+      '</span></div></div>'
+    : '';
+
+  // ---- 当前账户
+  const currentCard = card('当前账户', '本地账户保存在宿主数据目录；插件账号与曲库权限都归属于本地账户。',
+    curSessionLine +
+    '<div class="field"><div class="field-info"><strong>' + esc(current.display_name || current.username || '') +
+      ' <span class="md-chip primary">' + accountRoleLabel(current.role) + '</span></strong>' +
+      '<span>@' + esc(current.username || '') +
+        (current.id === library.owner ? ' · 曲库所有者' : '') + '</span></div>' +
+      '<div class="field-control"><button class="btn ghost" id="acc-logout">退出登录</button></div></div>' +
+    '<div class="field"><div class="field-info"><strong>显示名称</strong><span>只影响界面中显示的昵称</span></div>' +
+      '<div class="field-control"><input id="acc-display-input" class="acc-input" type="text" value="' +
+        esc(current.display_name || '') + '" placeholder="显示名称" />' +
+      '<button class="btn" id="acc-display-save">保存</button></div></div>' +
+    '<form id="acc-pass-form" autocomplete="off">' +
+      '<div class="field"><div class="field-info"><strong>修改密码</strong><span>至少 6 位；修改后下次登录使用新密码</span></div>' +
+        '<div class="field-control acc-pass-fields">' +
+          '<input id="acc-old-pass" class="acc-input" type="password" placeholder="原密码" autocomplete="current-password" />' +
+          '<input id="acc-new-pass" class="acc-input" type="password" placeholder="新密码（≥6 位）" autocomplete="new-password" />' +
+          '<input id="acc-new-pass2" class="acc-input" type="password" placeholder="确认新密码" autocomplete="new-password" />' +
+          '<button class="btn" type="submit">修改密码</button>' +
+        '</div></div>' +
+    '</form>');
+
+  // ---- 本地账户（宿主统一管理）
+  const accountRows = accounts.map((item) => {
+    const isSelf = item.id === current.id;
+    const chips = '<span class="md-chip' + (item.is_admin ? ' primary' : '') + '">' + accountRoleLabel(item.role) + '</span>' +
+      (isSelf ? '<span class="md-chip">当前</span>' : '') +
+      (item.is_library_owner ? '<span class="md-chip">曲库所有者</span>' : '');
+    let controls = '';
+    if (isAdmin && !isSelf) {
+      if (item.role !== 'owner') {
+        controls += '<select class="acc-role-select" data-acc-role="' + esc(item.id) + '">' +
+          '<option value="member"' + (item.role === 'member' ? ' selected' : '') + '>成员</option>' +
+          '<option value="admin"' + (item.role === 'admin' ? ' selected' : '') + '>管理员</option></select>';
+      }
+      controls += '<button class="btn ghost small" data-acc-reset="' + esc(item.id) + '" data-acc-name="' +
+        esc(item.username) + '">重置密码</button>';
+      controls += '<button class="btn ghost small danger" data-acc-delete="' + esc(item.id) + '" data-acc-name="' +
+        esc(item.username) + '">删除</button>';
+    }
+    return '<div class="field acc-row"><div class="field-info"><strong>' + esc(item.display_name || item.username) + ' ' + chips +
+      '</strong><span>@' + esc(item.username) + ' · 插件账户 ' + Number(item.plugin_accounts || 0) + ' 个' +
+      (item.created_at ? ' · 创建于 ' + esc(new Date(Number(item.created_at) * 1000).toLocaleDateString()) : '') + '</span></div>' +
+      (controls ? '<div class="field-control acc-row-actions">' + controls + '</div>' : '') + '</div>';
+  }).join('');
+  const createForm = isAdmin ? (
+    '<form id="acc-create-form" autocomplete="off">' +
+      '<div class="acc-subhead"><strong>新增本地账户</strong><span>新账户可用自己的用户名和密码登录，管理自己的插件账号</span></div>' +
+      '<div class="acc-create-grid">' +
+        '<input id="acc-new-username" class="acc-input" type="text" placeholder="用户名（2-48 个字符）" />' +
+        '<input id="acc-new-display" class="acc-input" type="text" placeholder="显示名称（可选）" />' +
+        '<input id="acc-new-password" class="acc-input" type="password" placeholder="初始密码（≥6 位）" autocomplete="new-password" />' +
+        '<select id="acc-new-role" class="acc-role-select"><option value="member">成员</option><option value="admin">管理员</option></select>' +
+        '<button class="btn primary" type="submit">新增账户</button>' +
+      '</div>' +
+    '</form>' +
+    '<div class="field"><div class="field-info"><strong>启动时要求登录</strong>' +
+      '<span>默认开启：每次启动后必须输入本地账户密码才能进入；关闭后直接进入最近使用的账户</span></div>' +
+      '<div class="field-control"><label class="switch"><input type="checkbox" id="acc-require-login"' +
+        (data.require_login ? ' checked' : '') + ' /><span></span></label></div></div>'
+  ) : '<p class="note" style="margin:10px 0 0">只有管理员可以新增、删除、重置密码或修改登录设置。</p>';
+  const localCard = card('本地账户', '宿主统一管理全部本地账户；账号仅保存在本机，密码使用 PBKDF2 加盐摘要存储。',
+    accountRows + createForm);
+
+  // ---- 插件账号（宿主托管，可保存多个）
+  const pluginBlocks = plugins.map((plugin) => {
+    const items = pluginItems.filter((item) => item.plugin_id === plugin.id);
+    const methods = plugin.login_methods || {};
+    const statusChips = !plugin.enabled
+      ? '<span class="md-chip danger">已禁用</span>'
+      : (!plugin.ready ? '<span class="md-chip">插件未就绪</span>' : '<span class="md-chip">已就绪</span>');
+    const itemRows = items.length ? items.map((item) => {
+      const profile = item.profile || {};
+      const nickname = profile.nickname || profile.uname || '';
+      const uid = profile.user_id || profile.mid || '';
+      const vip = profile.vip ? (profile.vip_label || '会员') : '';
+      const chips = (item.is_active ? '<span class="md-chip primary">当前使用</span>' : '') +
+        (item.shared ? '<span class="md-chip">来自 ' + esc(item.owner_display_name || item.owner_username) + ' 的共享</span>' : '') +
+        (profile.logged_in === false ? '<span class="md-chip danger">登录已失效</span>' : '') +
+        (vip ? '<span class="md-chip">' + esc(vip) + '</span>' : '');
+      const actions =
+        (!item.is_active ? '<button class="btn small" data-pa-action="activate" data-pa-id="' + esc(item.id) + '">设为当前</button>' : '') +
+        '<button class="btn ghost small" data-pa-action="check" data-pa-id="' + esc(item.id) + '">刷新状态</button>' +
+        (item.is_owner
+          ? '<button class="btn ghost small" data-pa-action="rename" data-pa-id="' + esc(item.id) + '" data-pa-label="' +
+              esc(item.label) + '">重命名</button>' +
+            '<button class="btn ghost small" data-pa-action="access" data-pa-id="' + esc(item.id) + '">访问权限</button>' +
+            '<button class="btn ghost small danger" data-pa-action="delete" data-pa-id="' + esc(item.id) + '" data-pa-label="' +
+              esc(item.label) + '">删除</button>'
+          : '');
+      let accessPanel = '';
+      if (item.is_owner) {
+        const mode = (item.access && item.access.mode) || 'private';
+        const sharedSet = new Set((item.access && item.access.shared_with) || []);
+        const othersForAccess = accounts.filter((account) => account.id !== item.owner);
+        accessPanel = '<div class="acc-access-panel" data-pa-access-panel="' + esc(item.id) + '" hidden>' +
+          '<p class="hint" style="margin:0 0 8px">访问权：私有 = 只有自己可用；共享 = 允许勾选的其它本地账户在播放时使用这个插件账号。</p>' +
+          '<div class="acc-access-mode">' +
+            '<label><input type="radio" name="pa-mode-' + esc(item.id) + '" value="private"' + (mode !== 'shared' ? ' checked' : '') + ' /> 私有</label>' +
+            '<label><input type="radio" name="pa-mode-' + esc(item.id) + '" value="shared"' + (mode === 'shared' ? ' checked' : '') + ' /> 共享</label>' +
+          '</div>' +
+          (othersForAccess.length
+            ? '<div class="acc-share-list">' + othersForAccess.map((account) =>
+                '<label class="acc-share-item"><input type="checkbox" data-pa-share-target="' + esc(account.id) + '"' +
+                (sharedSet.has(account.id) ? ' checked' : '') + ' /><span>' +
+                esc(account.display_name || account.username) + ' <em>@' + esc(account.username) + '</em></span></label>').join('') + '</div>'
+            : '<p class="note" style="margin:0">还没有其它本地账户可供共享。</p>') +
+          '<div class="row" style="margin-top:8px"><button class="btn primary small" data-pa-action="access-save" data-pa-id="' +
+            esc(item.id) + '">保存访问权限</button></div>' +
+        '</div>';
+      }
+      return '<div class="acc-plugin-row" data-pa-row="' + esc(item.id) + '">' +
+        '<div class="acc-plugin-main"><div class="acc-plugin-info"><strong>' + esc(item.label || '未命名账号') + '</strong>' +
+          '<span>' + (nickname ? esc(nickname) : '未获取到账号资料') + (uid ? ' · uid ' + esc(uid) : '') +
+            (item.is_owner ? '' : ' · 所有者 ' + esc(item.owner_display_name || item.owner_username)) + '</span></div>' +
+          '<div class="acc-plugin-chips">' + chips + '</div></div>' +
+        '<div class="row acc-plugin-actions">' + actions + '</div>' + accessPanel + '</div>';
+    }).join('') : '<p class="note" style="margin:6px 0 0">还没有保存的账号。' +
+      ((methods.qr || methods.cookie) ? '支持保存同一插件的多个账号，可随时切换当前使用。' : '') + '</p>';
+
+    let addForm = '';
+    if (plugin.enabled && plugin.ready) {
+      addForm = '<div class="acc-add-box" data-add-box="' + esc(plugin.id) + '">' +
+        '<div class="acc-subhead"><strong>添加账号</strong><span>凭据会加密保存在宿主，不会写入插件目录</span></div>' +
+        '<input class="acc-input acc-add-label" data-add-label type="text" placeholder="备注名称（可选，例如：主账号 / 小号）" />' +
+        (methods.cookie
+          ? '<textarea class="acc-textarea" data-add-cookie placeholder="粘贴 ' + esc(plugin.name) + ' 的 Cookie（如 ' +
+              (plugin.platform === 'netease' ? 'MUSIC_U' : plugin.platform === 'bilibili' ? 'SESSDATA' : 'Cookie') +
+              ' 或整段 Cookie）"></textarea>' +
+            '<div class="row" style="gap:8px;flex-wrap:wrap"><button class="btn primary small" data-add-cookie-btn="' +
+              esc(plugin.id) + '">使用 Cookie 登录并保存</button>' +
+            (methods.qr ? '<button class="btn ghost small" data-add-qr-btn="' + esc(plugin.id) + '">扫码登录</button>' : '') +
+            '</div>'
+          : (methods.qr ? '<div class="row"><button class="btn primary small" data-add-qr-btn="' + esc(plugin.id) +
+              '">扫码登录</button></div>' : '')) +
+        (methods.qr
+          ? '<div class="ps-qr acc-qr-box" data-qr-box hidden>' +
+              '<div class="ps-qr-canvas"><canvas data-qr-canvas width="180" height="180"></canvas></div>' +
+              '<div class="ps-qr-side"><strong>扫码登录</strong><div class="state" data-qr-state>正在获取二维码…</div></div>' +
+            '</div>'
+          : '') +
+        '<div class="state" data-add-msg></div>' +
+      '</div>';
+    } else {
+      addForm = '<p class="note" style="margin:8px 0 0">' +
+        (!plugin.enabled ? '插件已禁用，启用后才能添加账号。' : '插件进程未就绪，启动后才能添加账号。') + '</p>';
+    }
+    return '<div class="acc-plugin-block" data-plugin-block="' + esc(plugin.id) + '">' +
+      '<div class="acc-plugin-head"><strong>' + esc(plugin.name) + '</strong>' +
+        '<span class="note">' + esc(plugin.platform) + (plugin.version ? ' · v' + esc(plugin.version) : '') + '</span>' +
+        statusChips + '</div>' +
+      '<div class="acc-plugin-list">' + itemRows + '</div>' + addForm + '</div>';
+  }).join('');
+  const pluginCard = card('插件账号', '整合全部插件的账号功能：账号统一存储在宿主并归属于当前本地账户，可保存多个；' +
+    '所有者可以设置自己插件账户的访问权（私有 / 共享给指定本地账户）。',
+    pluginBlocks || '<p class="note" style="margin:0">当前没有支持账号登录的插件。');
+
+  // ---- 登录会话（管理员：查看 / 修改失效日期 / 下线）
+  // 本机（127.0.0.1）发起的会话默认永不失效；远程会话 30 天未活跃自动失效。
+  const sessions = sessionsResp.code === 0 && sessionsResp.data && Array.isArray(sessionsResp.data.items)
+    ? sessionsResp.data.items : [];
+  const expiryLabel = (item) => item.expires_at > 0
+    ? '固定失效日期 ' + fmtEpoch(item.expires_at)
+    : (item.local ? '本机登录 · 永不失效' : '30 天未活跃自动失效');
+  const epochToLocalInput = (epoch) => {
+    const d = new Date(epoch * 1000);
+    return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) +
+      'T' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  };
+  const sessionRows = sessions.map((item) => {
+    const chips =
+      '<span class="md-chip' + (item.local ? ' primary' : '') + '">' + (item.local ? '本机' : '远程') + '</span>' +
+      (item.current ? '<span class="md-chip primary">当前会话</span>' : '') +
+      (item.expires_at > 0 ? '<span class="md-chip">已设固定失效日期</span>' : '');
+    const controls = isAdmin
+      ? '<div class="row acc-session-actions">' +
+          '<input type="datetime-local" class="acc-input acc-expiry-input" data-ss-expiry-input="' + esc(item.token_prefix) +
+            '" value="' + epochToLocalInput(item.expires_at > 0 ? item.expires_at : Date.now() / 1000 + 86400) + '" />' +
+          '<button class="btn ghost small" data-ss-action="set-expiry" data-ss-token="' + esc(item.token_prefix) + '">设定失效日期</button>' +
+          (item.expires_at > 0 ? '<button class="btn ghost small" data-ss-action="default" data-ss-token="' + esc(item.token_prefix) + '">恢复默认</button>' : '') +
+          '<button class="btn ghost small danger" data-ss-action="revoke" data-ss-token="' + esc(item.token_prefix) + '">下线</button>' +
+        '</div>'
+      : '';
+    return '<div class="field acc-row"><div class="field-info"><strong>' +
+      esc(item.account_name || item.account_username || '未知账户') + ' ' + chips +
+      '</strong><span>' + esc(item.token_prefix) + '… · 登录于 ' + fmtEpoch(item.created_at) +
+      ' · 最近活跃 ' + fmtEpoch(item.last_seen) + ' · ' + expiryLabel(item) + '</span></div>' + controls + '</div>';
+  }).join('');
+  const sessionCard = isAdmin ? card('登录会话', '本机发起的登录默认永不失效；远程设备 30 天未活跃自动失效。' +
+    '可以给任意会话指定固定失效日期，或直接下线。',
+    sessionRows || '<p class="note" style="margin:0">当前没有活跃的登录会话。</p>') : '';
+
+  // ---- 曲库权限
+  const accessChip = library.access_level === 'owner'
+    ? '<span class="md-chip primary">所有者</span>'
+    : (library.has_access ? '<span class="md-chip primary">已向当前账户开放</span>'
+                          : '<span class="md-chip danger">未向当前账户开放</span>');
+  const libraryBody =
+    '<div class="field"><div class="field-info"><strong>曲库所有者</strong><span>' +
+      esc(library.owner_display_name || library.owner_username || '—') +
+      '（@' + esc(library.owner_username || '—') + '）</span></div>' +
+      '<div class="field-control">' + accessChip + '</div></div>' +
+    (library.can_manage
+      ? (others.length
+          ? '<p class="hint" style="margin:10px 0 6px">勾选允许访问本曲库的本地账户（未勾选 = 仅所有者可用）：</p>' +
+            '<div class="acc-share-list">' + others.map((account) =>
+              '<label class="acc-share-item"><input type="checkbox" data-lib-share="' + esc(account.id) + '"' +
+              (libShared.has(account.id) ? ' checked' : '') + ' /><span>' +
+              esc(account.display_name || account.username) + ' <em>@' + esc(account.username) + ' · ' +
+              accountRoleLabel(account.role) + '</em></span></label>').join('') + '</div>' +
+            '<div class="row" style="margin-top:10px"><button class="btn primary" id="acc-lib-save">保存曲库权限</button></div>'
+          : '<p class="note" style="margin:10px 0 0">还没有其它本地账户；新增本地账户后即可在这里把曲库开放给它。</p>')
+      : '<p class="hint" style="margin:10px 0 0">只有曲库所有者或管理员可以修改曲库开放范围。</p>');
+  const libraryCard = card('曲库权限', '曲库存储带有账户属性：曲库归属于所有者，可在下面开放给其它本地账户。', libraryBody);
+
+  host.innerHTML = currentCard + localCard + sessionCard + pluginCard + libraryCard;
+
+  // ---- 事件绑定
+  const reload = () => renderTab(root);
+  const say = async (resp, okText) => {
+    if (resp && resp.code === 0) { toast(okText, 'ok'); reload(); return true; }
+    toast(errText(resp || {code: 1011, message: '请求失败'}), 'error');
+    return false;
+  };
+
+  const logoutBtn = $('#acc-logout', host);
+  if (logoutBtn) logoutBtn.addEventListener('click', async () => {
+    if (!(await confirmDialog({title: '退出登录', message: '退出后需要重新输入密码才能进入，确定退出当前账户？',
+      okLabel: '退出登录', danger: true}))) return;
+    logoutLocalAccount();
+  });
+
+  const displaySave = $('#acc-display-save', host);
+  if (displaySave) displaySave.addEventListener('click', async () => {
+    const value = String($('#acc-display-input', host).value || '').trim();
+    if (!value) { toast('显示名称不能为空', 'warn'); return; }
+    displaySave.disabled = true;
+    const resp = await api('POST', '/music/accounts/update', {id: current.id, display_name: value});
+    displaySave.disabled = false;
+    say(resp, '显示名称已保存');
+  });
+
+  const passForm = $('#acc-pass-form', host);
+  if (passForm) passForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const oldPassword = String($('#acc-old-pass', host).value || '');
+    const newPassword = String($('#acc-new-pass', host).value || '');
+    const newPassword2 = String($('#acc-new-pass2', host).value || '');
+    if (!oldPassword) { toast('请输入原密码', 'warn'); return; }
+    if (newPassword.length < 6) { toast('新密码至少 6 位', 'warn'); return; }
+    if (newPassword !== newPassword2) { toast('两次输入的新密码不一致', 'warn'); return; }
+    const resp = await api('POST', '/music/accounts/password', {old_password: oldPassword, new_password: newPassword});
+    if (resp.code === 0) {
+      toast('密码已修改', 'ok');
+      $('#acc-old-pass', host).value = '';
+      $('#acc-new-pass', host).value = '';
+      $('#acc-new-pass2', host).value = '';
+    } else {
+      toast(errText(resp), 'error');
+    }
+  });
+
+  const createFormEl = $('#acc-create-form', host);
+  if (createFormEl) createFormEl.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const username = String($('#acc-new-username', host).value || '').trim();
+    const displayName = String($('#acc-new-display', host).value || '').trim();
+    const password = String($('#acc-new-password', host).value || '');
+    const role = $('#acc-new-role', host).value;
+    if (username.length < 2) { toast('用户名至少 2 个字符', 'warn'); return; }
+    if (password.length < 6) { toast('初始密码至少 6 位', 'warn'); return; }
+    const resp = await api('POST', '/music/accounts/create', {
+      username, display_name: displayName, password, role
+    });
+    say(resp, '已新增本地账户：' + username);
+  });
+
+  $$('[data-acc-role]', host).forEach((select) => {
+    select.addEventListener('change', async () => {
+      const resp = await api('POST', '/music/accounts/update', {id: select.dataset.accRole, role: select.value});
+      if (resp.code === 0) { toast('角色已更新', 'ok'); reload(); }
+      else { toast(errText(resp), 'error'); reload(); }
+    });
+  });
+
+  $$('[data-acc-reset]', host).forEach((button) => {
+    button.addEventListener('click', async () => {
+      const id = button.dataset.accReset;
+      const username = button.dataset.accName || id;
+      const password = await promptDialog({
+        title: '重置密码 · ' + username,
+        label: '为该账户设置新密码（至少 6 位）',
+        placeholder: '新密码'
+      });
+      if (password == null) return;
+      if (String(password).length < 6) { toast('新密码至少 6 位', 'warn'); return; }
+      const resp = await api('POST', '/music/accounts/reset-password', {id, new_password: String(password)});
+      say(resp, '已重置 ' + username + ' 的密码');
+    });
+  });
+
+  $$('[data-acc-delete]', host).forEach((button) => {
+    button.addEventListener('click', async () => {
+      const id = button.dataset.accDelete;
+      const name = button.dataset.accName || id;
+      if (!(await confirmDialog({
+        title: '删除本地账户',
+        message: '确定删除本地账户「' + name + '」？其名下的插件账户与共享记录会一并移除，不可恢复。',
+        okLabel: '删除', danger: true
+      }))) return;
+      const resp = await api('DELETE', '/music/accounts/' + encodeURIComponent(id));
+      say(resp, '已删除本地账户');
+    });
+  });
+
+  const requireToggle = $('#acc-require-login', host);
+  if (requireToggle) requireToggle.addEventListener('change', async () => {
+    const resp = await api('POST', '/music/accounts/settings', {require_login: requireToggle.checked});
+    if (resp.code === 0) toast(requireToggle.checked ? '已开启：启动时需要登录' : '已关闭：启动时不再要求登录', 'ok');
+    else { requireToggle.checked = !requireToggle.checked; toast(errText(resp), 'error'); }
+  });
+
+  // ---- 登录会话操作（设定失效日期 / 恢复默认 / 下线）
+  $$('[data-ss-action]', host).forEach((button) => {
+    button.addEventListener('click', async () => {
+      const action = button.dataset.ssAction;
+      const token = button.dataset.ssToken || '';
+      if (action === 'set-expiry') {
+        const input = $('[data-ss-expiry-input="' + token + '"]', host);
+        const value = input && input.value ? Math.floor(new Date(input.value).getTime() / 1000) : 0;
+        if (!value) { toast('请先选择失效日期', 'warn'); return; }
+        if (value * 1000 <= Date.now()) { toast('失效日期必须晚于当前时间', 'warn'); return; }
+        const resp = await api('POST', '/music/accounts/sessions/set-expiry', {token_prefix: token, expires_at: value});
+        say(resp, '会话失效日期已更新');
+      } else if (action === 'default') {
+        const resp = await api('POST', '/music/accounts/sessions/set-expiry', {token_prefix: token, expires_at: 0});
+        say(resp, '已恢复默认失效策略');
+      } else if (action === 'revoke') {
+        if (!(await confirmDialog({title: '下线登录会话',
+          message: '下线后该设备需要重新输入密码登录。确定下线该会话？',
+          okLabel: '下线', danger: true}))) return;
+        const resp = await api('POST', '/music/accounts/sessions/revoke', {token_prefix: token});
+        say(resp, '会话已下线');
+      }
+    });
+  });
+
+  // ---- 插件账号操作
+  const paAction = async (action, id, extra) => {
+    if (action === 'activate') {
+      const resp = await api('POST', '/music/accounts/plugins/' + encodeURIComponent(id) + '/activate', {});
+      return say(resp, '已切换当前使用的插件账户');
+    }
+    if (action === 'check') {
+      const resp = await api('POST', '/music/accounts/plugins/' + encodeURIComponent(id) + '/check', {});
+      if (resp.code === 0) {
+        const loginState = resp.data && resp.data.login ? resp.data.login : {};
+        toast(loginState.logged_in ? '登录状态有效' : '登录状态已失效，请重新登录该账号', loginState.logged_in ? 'ok' : 'warn');
+        reload();
+        return true;
+      }
+      toast(errText(resp), 'error');
+      return false;
+    }
+    if (action === 'rename') {
+      const label = await promptDialog({title: '重命名插件账户', label: '备注名称', value: extra.label || '', placeholder: '例如：主账号'});
+      if (label == null) return false;
+      const resp = await api('POST', '/music/accounts/plugins/' + encodeURIComponent(id) + '/update',
+        {label: String(label).trim()});
+      return say(resp, '已重命名');
+    }
+    if (action === 'delete') {
+      if (!(await confirmDialog({title: '删除插件账户',
+        message: '确定删除插件账户「' + (extra.label || id) + '」？宿主机密数据库里的凭据会一并删除。',
+        okLabel: '删除', danger: true}))) return false;
+      const resp = await api('DELETE', '/music/accounts/plugins/' + encodeURIComponent(id));
+      return say(resp, '已删除插件账户');
+    }
+    if (action === 'access-save') {
+      const panel = $('[data-pa-access-panel="' + id + '"]', host);
+      if (!panel) return false;
+      const modeInput = panel.querySelector('input[type="radio"][name="pa-mode-' + id + '"]:checked');
+      const mode = modeInput ? modeInput.value : 'private';
+      const shared = $$('[data-pa-share-target]', panel).filter((input) => input.checked)
+        .map((input) => input.dataset.paShareTarget);
+      const resp = await api('POST', '/music/accounts/plugins/' + encodeURIComponent(id) + '/access',
+        {mode, shared_with: shared});
+      return say(resp, mode === 'shared' ? '访问权限已保存（共享给 ' + shared.length + ' 个账户）' : '访问权限已设为私有');
+    }
+    return false;
+  };
+
+  $$('[data-pa-action]', host).forEach((button) => {
+    button.addEventListener('click', () => {
+      const action = button.dataset.paAction;
+      const id = button.dataset.paId;
+      if (action === 'access') {
+        const panel = $('[data-pa-access-panel="' + id + '"]', host);
+        if (panel) panel.hidden = !panel.hidden;
+        return;
+      }
+      paAction(action, id, {label: button.dataset.paLabel || ''});
+    });
+  });
+
+  // 添加账号：Cookie 登录
+  $$('[data-add-cookie-btn]', host).forEach((button) => {
+    button.addEventListener('click', async () => {
+      const pluginId = button.dataset.addCookieBtn;
+      const block = $('[data-plugin-block="' + pluginId + '"]', host);
+      if (!block) return;
+      const labelInput = $('[data-add-label]', block);
+      const cookieInput = $('[data-add-cookie]', block);
+      const msg = $('[data-add-msg]', block);
+      const cookie = String(cookieInput ? cookieInput.value : '').trim();
+      if (!cookie) { if (msg) { msg.textContent = '请先粘贴 Cookie'; msg.className = 'state warn'; } return; }
+      button.disabled = true;
+      if (msg) { msg.textContent = '正在验证并保存…'; msg.className = 'state'; }
+      const resp = await api('POST', '/music/accounts/plugins/login-cookie', {
+        plugin_id: pluginId,
+        label: labelInput ? String(labelInput.value || '').trim() : '',
+        cookie
+      });
+      button.disabled = false;
+      if (resp.code === 0) {
+        const acc = resp.data && resp.data.account ? resp.data.account : {};
+        const name = (acc.profile && (acc.profile.nickname || acc.profile.uname)) || acc.label || '';
+        toast('登录成功' + (name ? '：' + name : '') + '，账号已保存到当前本地账户', 'ok');
+        reload();
+      } else if (msg) {
+        msg.textContent = errText(resp);
+        msg.className = 'state err';
+      }
+    });
+  });
+
+  // 添加账号：扫码登录（多账号时每次扫码都会新增一个插件账户）
+  let accQrTimer = null;
+  const stopAccQr = () => {
+    if (accQrTimer) { clearInterval(accQrTimer); accQrTimer = null; }
+    if (pluginQrStop === stopAccQr) pluginQrStop = null;
+  };
+  pluginQrStop = stopAccQr;
+  const startAccountQr = async (pluginId, block, button) => {
+    stopAccQr();
+    if (seq !== pluginDetailSeq) return;
+    const box = $('[data-qr-box]', block);
+    const canvas = $('[data-qr-canvas]', block);
+    const stateEl = $('[data-qr-state]', block);
+    const msg = $('[data-add-msg]', block);
+    if (!box || !canvas) return;
+    box.hidden = false;
+    const setQr = (text, tone) => { if (stateEl) { stateEl.textContent = text || ''; stateEl.className = 'state' + (tone ? ' ' + tone : ''); } };
+    setQr('正在获取二维码…');
+    if (button) button.disabled = true;
+    const labelInput = $('[data-add-label]', block);
+    const label = labelInput ? String(labelInput.value || '').trim() : '';
+    const resp = await api('POST', '/music/accounts/plugins/qr-start', {plugin_id: pluginId});
+    if (button) button.disabled = false;
+    if (seq !== pluginDetailSeq) return;
+    if (resp.code !== 0) { setQr(errText(resp), 'err'); return; }
+    const info = resp.data || {};
+    const qrUrl = info.url || info.qr_url || '';
+    if (!qrUrl) { setQr('插件没有返回二维码内容', 'err'); return; }
+    try { drawQr(canvas, qrUrl, {size: 180}); }
+    catch (error) { setQr('二维码绘制失败：' + (error && error.message ? error.message : error), 'err'); return; }
+    setQr(info.hint || '请使用对应 App 扫码');
+    if (msg) { msg.textContent = ''; msg.className = 'state'; }
+    const key = info.key || '';
+    let busy = false;
+    let errors = 0;
+    accQrTimer = setInterval(async () => {
+      if (busy) return;
+      if (!canvas.isConnected || seq !== pluginDetailSeq) { stopAccQr(); return; }
+      busy = true;
+      const poll = await api('POST', '/music/accounts/plugins/qr-check', {plugin_id: pluginId, key, label});
+      busy = false;
+      if (!canvas.isConnected || seq !== pluginDetailSeq) { stopAccQr(); return; }
+      if (poll.code !== 0) {
+        errors += 1;
+        if (errors >= 3) { stopAccQr(); setQr(errText(poll), 'err'); }
+        else setQr(errText(poll) + '（重试中…）', 'warn');
+        return;
+      }
+      errors = 0;
+      const st = poll.data || {};
+      const status = st.status || st.state || '';
+      if (status === 'success') {
+        stopAccQr();
+        const acc = st.account;
+        const who = acc && acc.profile ? (acc.profile.nickname || acc.profile.uname || acc.label || '') : '';
+        toast('登录成功' + (who ? '：' + who : '') + '，账号已保存到当前本地账户', 'ok');
+        reload();
+        return;
+      }
+      if (status === 'scanned') { setQr(st.hint || '已扫码，请在手机上确认登录', 'warn'); return; }
+      if (status === 'expired') { stopAccQr(); setQr(st.hint || '二维码已过期，请重新点击扫码登录', 'warn'); return; }
+      if (status === 'blocked') { stopAccQr(); setQr(st.hint || '风控拒绝了扫码登录，请改用 Cookie 登录', 'err'); return; }
+      setQr(st.hint || '等待扫码…');
+    }, 2500);
+  };
+  $$('[data-add-qr-btn]', host).forEach((button) => {
+    button.addEventListener('click', () => {
+      const pluginId = button.dataset.addQrBtn;
+      const block = $('[data-plugin-block="' + pluginId + '"]', host);
+      if (block) startAccountQr(pluginId, block, button);
+    });
+  });
+
+  // 曲库权限保存
+  const libSave = $('#acc-lib-save', host);
+  if (libSave) libSave.addEventListener('click', async () => {
+    const shared = $$('[data-lib-share]', host).filter((input) => input.checked)
+      .map((input) => input.dataset.libShare);
+    const resp = await api('POST', '/music/accounts/library', {shared_with: shared});
+    say(resp, shared.length ? '曲库已开放给 ' + shared.length + ' 个本地账户' : '曲库已设为仅所有者可用');
+  });
+}
+
 async function renderPluginDetail(host, pluginId, root) {
   host.innerHTML = '<div class="empty"><strong>加载中…</strong></div>';
   const detailSeq = pluginDetailSeq;
@@ -4792,51 +6352,19 @@ async function renderPluginDetail(host, pluginId, root) {
         '这里可以随时改：允许 / 仅本次运行 / 拒绝。拒绝后插件的对应请求会返回 1053。', permissionRows)
     : card('权限授权', '', '<p class="note" style="margin:0">该插件没有声明任何受限权限。</p>');
 
-  const canQrLogin = capabilities.indexOf('login_qr_start') >= 0 &&
-                     capabilities.indexOf('login_qr_check') >= 0;
-  const accountName = login.nickname || login.uname || '';
-  const accountId = login.user_id || login.mid || '';
-
-  // 支持扫码的音源（安卓端 bilibili）优先给二维码；桌面端插件没有这两个能力，只显示 Cookie 表单
-  const qrBlock = canQrLogin ? (
-    '<div class="ps-qr">' +
-      '<div class="ps-qr-canvas"><canvas id="ps-qr-canvas"></canvas></div>' +
-      '<div class="ps-qr-side">' +
-        '<strong>扫码登录</strong>' +
-        '<div class="state" id="ps-qr-state">正在获取二维码…</div>' +
-        '<button type="button" class="btn ghost" id="ps-qr-refresh">刷新二维码</button>' +
-      '</div>' +
-    '</div>'
-  ) : '';
-
-  // 扫码块的文案与 Cookie 字段按音源区分：网易云是 MUSIC_U，哔哩哔哩是 SESSDATA。
-  // 之前这里一律写死 b 站，网易云插件一开就显示「复制 SESSDATA」，照着做必然登录失败。
-  const isNetease = platform === 'netease';
-  const qrAppName = isNetease ? '网易云音乐' : '哔哩哔哩';
-  const cookieField = isNetease ? 'MUSIC_U' : 'SESSDATA';
-  const cookieHint = canQrLogin
-    ? '扫码不方便时，也可以在电脑浏览器登录 ' + (isNetease ? 'music.163.com' : 'b 站') +
-      '，F12 → Application / 应用 → Cookies，复制 <b>' + cookieField + '</b>（或整段 Cookie）粘贴到下面。'
-    : '粘贴该音源的登录 Cookie 后点「验证并登录」：浏览器打开对应网站并登录，F12 → Application / 应用 → Cookies，复制 <b>' + cookieField + '</b>（或整段 Cookie）粘贴到下面。';
-
-  const loginStateBlock = canLogin ? (
-    '<div class="field"><div class="field-info"><strong>账号</strong><span id="ps-who">' + esc(accountName || (login.logged_in ? '已登录' : '未登录')) +
-      (accountId ? '（uid ' + esc(accountId) + '）' : '') + '</span></div></div>' +
-    '<div class="field"><div class="field-info"><strong>会员</strong><span id="ps-vip">' +
-      (login.vip ? '已开通' + (login.vip_label ? '·' + esc(login.vip_label) : '') : '未开通') + '</span></div></div>' +
-    '<div class="field"><div class="field-info"><strong>Cookie</strong><span id="ps-ck">' +
-      (login.cookie_present ? esc(login.cookie_masked || '已配置') : '未配置') + '</span></div></div>' +
-    qrBlock +
-    '<p class="hint" style="margin:12px 0 6px">' + cookieHint + '</p>' +
-    '<textarea id="ps-cookie" class="ps-cookie" placeholder="' +
-      esc(cookieField) + '=xxxxx（也可粘贴整段 Cookie）"></textarea>' +
-    '<div class="row" style="gap:8px;margin-top:10px;flex-wrap:wrap">' +
-      '<button type="button" class="btn primary" id="ps-login">验证并登录</button>' +
-      '<button type="button" class="btn ghost" id="ps-export">导出 Cookie</button>' +
-      '<button type="button" class="btn ghost" id="ps-logout">退出登录</button>' +
-    '</div>' +
-    '<div class="ps-export" id="ps-export-box" hidden></div>' +
-    '<div class="state" id="ps-login-msg"></div>'
+  const summary = data.account_summary || null;
+  const activePluginAccount = summary && summary.active ? summary.active : null;
+  const pluginAccountName = activePluginAccount && activePluginAccount.profile
+    ? (activePluginAccount.profile.nickname || activePluginAccount.profile.uname || '') : '';
+  const pluginAccountBlock = summary ? (
+    '<div class="field"><div class="field-info"><strong>当前插件账户</strong><span>' +
+      (activePluginAccount
+        ? esc(activePluginAccount.label) + (pluginAccountName ? '（' + esc(pluginAccountName) + '）' : '') +
+          (activePluginAccount.is_owner ? '' : ' · 来自 ' + esc(activePluginAccount.owner_display_name || activePluginAccount.owner_username) + ' 的共享')
+        : '未选择插件账户（未登录）') +
+      '</span></div><div class="field-control"><span class="md-chip">' + (summary.total || 0) + ' 个账号</span></div></div>' +
+    '<p class="hint" style="margin:8px 0 10px">插件账号统一保存在宿主账户系统里：可在「账号」设置中新增多个账号、切换当前使用、刷新登录态或设置访问权。</p>' +
+    '<button type="button" class="btn primary" data-pd-accounts>' + icon('user', 16) + '管理插件账号</button>'
   ) : '';
 
   const diagnostics =
@@ -4877,7 +6405,7 @@ async function renderPluginDetail(host, pluginId, root) {
     '<div class="settings-panel-body">' +
       warningBlock +
       permissionBlock +
-      (canLogin ? card('账号登录', '登录后可解锁会员音质 / 收藏夹等；凭据写入插件目录的 cookie.txt，修改后可能需要重启插件。', loginStateBlock) : '') +
+      (summary ? card('账号', '账号由宿主统一托管：插件不再把 Cookie 写入插件目录，登录 / 切换都在账号设置里完成。', pluginAccountBlock) : '') +
       (schema.length ? card('插件行为', '修改后保存到宿主 settings.json，下次启动插件时生效。',
         '<form id="plugin-settings-form" autocomplete="off">' + rows +
         '<div class="row" style="gap:8px;margin-top:14px;flex-wrap:wrap">' +
@@ -4982,152 +6510,8 @@ async function renderPluginDetail(host, pluginId, root) {
     else toast(errText(resp), 'error');
   });
 
-  // ---- 账号登录（Cookie / 扫码）
-  const sayLogin = (text, tone) => {
-    const el = $('#ps-login-msg', host);
-    if (!el) return;
-    el.textContent = text || '';
-    el.className = 'state' + (tone ? ' ' + tone : '');
-  };
-  const refreshLoginView = (st) => {
-    const who = $('#ps-who', host), vip = $('#ps-vip', host), ck = $('#ps-ck', host);
-    const name = st ? (st.nickname || st.uname || '') : '';
-    const uid = st ? (st.user_id || st.mid || '') : '';
-    if (who) who.textContent = (name || (st && st.logged_in ? '已登录' : '未登录')) +
-      (name && uid ? '（uid ' + uid + '）' : '');
-    if (vip) vip.textContent = (st && st.vip) ? ('已开通' + (st.vip_label ? '·' + st.vip_label : '')) : '未开通';
-    if (ck) ck.textContent = (st && st.cookie_present) ? (st.cookie_masked || '已配置') : '未配置';
-  };
-
-  if (canQrLogin) {
-    let qrTimer = null;
-    let qrBusy = false;
-    let qrErrors = 0;
-    const canvasSel = '#ps-qr-canvas';
-    const stopQrPoll = () => {
-      if (qrTimer) { clearInterval(qrTimer); qrTimer = null; }
-      if (pluginQrStop === stopQrPoll) pluginQrStop = null;
-    };
-    pluginQrStop = stopQrPoll;   // 交给 renderTab 统一收口，避免旧定时器继续打接口
-    const sayQr = (text, tone) => {
-      const el = $('#ps-qr-state', host);
-      if (!el) return;
-      el.textContent = text || '';
-      el.className = 'state' + (tone ? ' ' + tone : '');
-    };
-    const pollQr = async (key) => {
-      if (qrBusy) return;
-      if (!$(canvasSel, host)) { stopQrPoll(); return; }   // 已离开页面
-      qrBusy = true;
-      const resp = await api('POST', '/music/request', {source: platform, op: 'login_qr_check', params: {key}});
-      qrBusy = false;
-      if (!$(canvasSel, host)) { stopQrPoll(); return; }
-      if (resp.code !== 0) {
-        // 宿主单线程同步转发插件，偶发一次超时/限流很正常；一失败就停轮询的话，
-        // 手机那边扫了也永远不会被感知，用户看到的就是「扫码没反应」。
-        qrErrors += 1;
-        if (qrErrors < 3) { sayQr(errText(resp) + '（重试中…）', 'warn'); return; }
-        stopQrPoll(); sayQr(errText(resp), 'err'); return;
-      }
-      qrErrors = 0;
-      const st = (resp.data && resp.data.result) || {};
-      const status = st.status || st.state || '';
-      if (status === 'waiting') { sayQr(st.hint || '等待扫码…'); return; }
-      if (status === 'scanned') { sayQr(st.hint || '已扫码，请在手机上确认登录', 'warn'); return; }
-      if (status === 'expired') { stopQrPoll(); sayQr(st.hint || '二维码已过期，请刷新', 'warn'); return; }
-      if (status === 'blocked') {
-        // 8821：扫码链路通了（能看到「已扫码」），但网易云账号级风控拒绝签发凭据，
-        // 继续轮询也没有意义，直接引导改走 Cookie。
-        stopQrPoll();
-        sayQr(st.hint || '网易云风控拒绝了扫码登录，请改用下方的 Cookie 登录', 'err');
-        return;
-      }
-      if (status === 'success') {
-        stopQrPoll();
-        const loginState = st.login || st;
-        refreshLoginView(loginState);
-        sayQr(st.hint || '登录成功', 'ok');
-        toast('登录成功' + (loginState.uname || loginState.nickname ? '：' + (loginState.uname || loginState.nickname) : ''), 'ok');
-      }
-    };
-    const startQr = async () => {
-      if (detailSeq !== pluginDetailSeq) return;   // 页面已经切走，别再发请求
-      stopQrPoll();
-      const canvas = $(canvasSel, host);
-      if (!canvas) return;
-      sayQr('正在生成二维码…');
-      const resp = await api('POST', '/music/request', {source: platform, op: 'login_qr_start', params: {}});
-      if (detailSeq !== pluginDetailSeq) return;
-      if (resp.code !== 0) { sayQr(errText(resp), 'err'); return; }
-      const info = (resp.data && resp.data.result) || {};
-      const qrUrl = info.url || info.qr_url || '';
-      if (!qrUrl) { sayQr('插件没有返回二维码内容', 'err'); return; }
-      try {
-        drawQr(canvas, qrUrl, {size: 200});
-      } catch (error) {
-        sayQr('二维码绘制失败：' + (error && error.message ? error.message : error), 'err');
-        return;
-      }
-      sayQr(info.hint || (platform === 'netease' ? '用网易云音乐 App 扫码' : '用哔哩哔哩 App 扫码'));
-      const key = info.key || '';
-      qrErrors = 0;
-      qrTimer = setInterval(() => { pollQr(key); }, 2500);
-    };
-    const qrRefresh = $('#ps-qr-refresh', host);
-    if (qrRefresh) qrRefresh.addEventListener('click', startQr);
-    startQr();
-  }
-
-  const loginBtn = $('#ps-login', host);
-  if (loginBtn) loginBtn.addEventListener('click', async () => {
-    const cookie = String($('#ps-cookie', host).value || '').trim();
-    if (!cookie) { sayLogin('请先粘贴 Cookie 或 SESSDATA', 'warn'); return; }
-    loginBtn.disabled = true;
-    sayLogin('验证中…');
-    const resp = await api('POST', '/music/request', {source: platform, op: 'login_cookie', params: {cookie}});
-    loginBtn.disabled = false;
-    if (resp.code === 0) {
-      const st = (resp.data && resp.data.result) || {};
-      refreshLoginView(st);
-      $('#ps-cookie', host).value = '';
-      sayLogin('登录成功：' + (st.uname || '已登录'), 'ok');
-    } else {
-      sayLogin(errText(resp), 'err');
-    }
-  });
-  const logoutBtn = $('#ps-logout', host);
-  if (logoutBtn) logoutBtn.addEventListener('click', async () => {
-    logoutBtn.disabled = true;
-    const resp = await api('POST', '/music/request', {source: platform, op: 'logout', params: {}});
-    logoutBtn.disabled = false;
-    if (resp.code === 0) {
-      refreshLoginView({logged_in: false, cookie_present: false});
-      const box = $('#ps-export-box', host);
-      if (box) { box.hidden = true; box.innerHTML = ''; }
-      sayLogin('已退出登录', 'ok');
-    } else {
-      sayLogin(errText(resp), 'err');
-    }
-  });
-  const exportBtn = $('#ps-export', host);
-  if (exportBtn) exportBtn.addEventListener('click', async () => {
-    const box = $('#ps-export-box', host);
-    exportBtn.disabled = true;
-    exportBtn.textContent = '导出中…';
-    const resp = await api('POST', '/music/request', {source: platform, op: 'export_cookie', params: {}});
-    exportBtn.disabled = false;
-    exportBtn.textContent = '导出 Cookie';
-    if (resp.code !== 0) { sayLogin(errText(resp), 'err'); return; }
-    const data2 = (resp.data && resp.data.result) || {};
-    const text = String(data2.cookie || '');
-    if (!text) {
-      if (box) { box.hidden = true; box.innerHTML = ''; }
-      sayLogin('当前没有可导出的 Cookie（该音源尚未登录）', 'warn');
-      return;
-    }
-    sayLogin('已导出 ' + (data2.cookie_count || 0) + ' 个字段 · 来源 ' + (data2.cookie_source || '未知'), 'ok');
-    renderCookieExport(box, data2, text);
-  });
+  const accountsBtn = $('[data-pd-accounts]', host);
+  if (accountsBtn) accountsBtn.addEventListener('click', () => switchTab(root, 'accounts'));
 
   // 进入页面自动提示授权（只对「还没表过态」的权限，一次会话最多提醒一次）
   const pending = permissions.filter((item) => item.requires_consent || item.mode === 'ask');

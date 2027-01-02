@@ -692,6 +692,20 @@ final class BiliSource implements Source {
         return null;
     }
 
+    /**
+     * 默认播放会选的常规音轨（不含 WebView 多半解不了的 Hi-Res / 杜比）；
+     * 全部音轨只有这两档时才退回，保证「声明可播的档位」和 get_url 实际会返回的档位一致。
+     */
+    private static List<JSONObject> declaredAudios(List<JSONObject> audios) {
+        List<JSONObject> regular = new ArrayList<>();
+        for (JSONObject audio : audios) {
+            String quality = qualityOf(audio);
+            if ("hires".equals(quality) || "dolby".equals(quality)) continue;
+            regular.add(audio);
+        }
+        return regular.isEmpty() ? audios : regular;
+    }
+
     private JSONObject getQualities(JSONObject params) throws PluginError, JSONException {
         JSONObject video = video(idOf(params));
         List<JSONObject> audios = new ArrayList<>();
@@ -700,22 +714,25 @@ final class BiliSource implements Source {
         } catch (PluginError e) {
             if (e.code == 1004) throw e;
         }
-        JSONArray available = new JSONArray();
-        List<String> seen = new ArrayList<>();
-        for (JSONObject audio : audios) {
+        // 只声明真正可播（且默认播放会取到）的档位：以前把全部 5 档都塞进 qualities，
+        // 前端据此挑最高档当「自动」并挂上 Hi-Res 徽章，实际 get_url 拿到的却只是 192K。
+        java.util.Map<String, JSONObject> byQuality = new java.util.HashMap<>();
+        for (JSONObject audio : declaredAudios(audios)) {
             String id = qualityOf(audio);
-            if (seen.contains(id)) continue;
-            seen.add(id);
-            available.put(qualityJson(id, audio));
+            JSONObject existing = byQuality.get(id);
+            if (existing == null || audio.optLong("bandwidth", 0) > existing.optLong("bandwidth", 0)) {
+                byQuality.put(id, audio);
+            }
         }
-        JSONArray all = new JSONArray();
+        JSONArray available = new JSONArray();
         for (String id : new String[]{"hires", "dolby", "a192", "a132", "a64"}) {
-            all.put(qualityJson(id, null));
+            JSONObject audio = byQuality.get(id);
+            if (audio != null) available.put(qualityJson(id, audio));
         }
         JSONObject out = new JSONObject();
         out.put("id", video.optString("item_id"));
         out.put("platform", "bilibili");
-        out.put("qualities", all);
+        out.put("qualities", available);
         out.put("available_qualities", available);
         out.put("available", video.optBoolean("available", true) && available.length() > 0);
         out.put("max_quality", available.length() > 0 ? available.optJSONObject(0).optString("quality_id") : "");
@@ -1256,29 +1273,38 @@ final class BiliSource implements Source {
         return out;
     }
 
-    private JSONObject upVideos(String mid, int limit) throws JSONException, PluginError {
-        Map<String, String> query = new HashMap<>();
-        query.put("mid", mid);
-        query.put("ps", String.valueOf(Math.min(50, limit)));
-        query.put("pn", "1");
-        query.put("order", "pubdate");
-        JSONObject data;
-        try {
-            data = api("/x/space/wbi/arc/search", query, true);
-        } catch (PluginError e) {
-            if (e.code != 1014) throw e;
-            // wbi 版被风控时换非签名版再试一次
-            data = api("/x/space/arc/search", query, false);
-        }
-        JSONObject list = data.optJSONObject("list");
-        JSONArray vlist = list == null ? null : list.optJSONArray("vlist");
+    private JSONObject upVideos(String mid, int limit, int offset, String order) throws JSONException, PluginError {
+        int start = Math.max(0, offset);
+        int cap = limit > 0 ? start + limit : 20000;
+        String sort = "click".equalsIgnoreCase(order) ? "click" : "pubdate";
+        java.util.HashSet<String> seen = new java.util.HashSet<>();
         JSONArray tracks = new JSONArray();
-        if (vlist != null) {
+        int total = 0;
+        int page = 1;
+        while (tracks.length() < cap && page <= 400) {
+            Map<String, String> query = new HashMap<>();
+            query.put("mid", mid);
+            query.put("ps", "50");
+            query.put("pn", String.valueOf(page));
+            query.put("order", sort);
+            JSONObject data;
+            try {
+                data = api("/x/space/wbi/arc/search", query, true);
+            } catch (PluginError e) {
+                if (e.code != 1014) throw e;
+                // wbi 版被风控时换非签名版再试一次（两者限流策略不同）
+                data = api("/x/space/arc/search", query, false);
+            }
+            JSONObject pageInfo = data.optJSONObject("page");
+            if (pageInfo != null) total = pageInfo.optInt("count", total);
+            JSONObject list = data.optJSONObject("list");
+            JSONArray vlist = list == null ? null : list.optJSONArray("vlist");
+            if (vlist == null || vlist.length() == 0) break;
             for (int i = 0; i < vlist.length(); i++) {
                 JSONObject entry = vlist.optJSONObject(i);
                 if (entry == null) continue;
                 String bvid = entry.optString("bvid", "");
-                if (!bvid.startsWith("BV")) continue;
+                if (!bvid.startsWith("BV") || !seen.add(bvid)) continue;
                 JSONObject track = new JSONObject();
                 track.put("platform", "bilibili");
                 track.put("item_id", bvid);
@@ -1289,15 +1315,32 @@ final class BiliSource implements Source {
                 track.put("duration", parseDuration(entry.opt("length")));
                 track.put("group_key", "");
                 tracks.put(track);
+                if (tracks.length() >= cap) break;
             }
+            if (total > 0 && tracks.length() >= total) break;
+            page++;
+        }
+        int all = total > 0 ? Math.max(total, tracks.length()) : tracks.length();
+        JSONArray sliced = new JSONArray();
+        for (int i = start; i < tracks.length(); i++) {
+            if (limit > 0 && sliced.length() >= limit) break;
+            sliced.put(tracks.opt(i));
         }
         JSONObject out = new JSONObject();
         out.put("platform", "bilibili");
         out.put("id", "up:" + mid);
         out.put("name", "UP 主 " + mid + " 的投稿");
-        out.put("total", tracks.length());
-        out.put("tracks", tracks);
+        out.put("total", all);
+        out.put("tracks", sliced);
         return out;
+    }
+
+    private JSONObject upVideos(String mid, int limit) throws JSONException, PluginError {
+        return upVideos(mid, limit, 0, "pubdate");
+    }
+
+    private JSONObject upVideos(String mid, int limit, int offset) throws JSONException, PluginError {
+        return upVideos(mid, limit, offset, "pubdate");
     }
 
     private JSONObject seasonList(String mid, String seasonId, int limit) throws JSONException, PluginError {
@@ -1494,42 +1537,71 @@ final class BiliSource implements Source {
         String mid = bareId(params.optString("id", params.optString("item_id", "")).trim());
         if (!mid.matches("\\d+")) throw new PluginError(1007, "缺少 UP 主 mid（数字）");
         JSONObject info = accInfo(mid);
+        int offset = Math.max(0, params.optInt("song_offset", 0));
+        int limit = params.optInt("song_limit", 50);
+        if (limit <= 0) limit = 50;
+        limit = Math.min(200, limit);
+        String order = "time".equalsIgnoreCase(params.optString("song_order", "hot")) ? "time" : "hot";
+        String sort = "time".equals(order) ? "pubdate" : "click";
         JSONArray hot = new JSONArray();
+        int total = 0;
+        boolean failed = false;
+        JSONObject listing = null;
         try {
-            JSONObject listing = upVideos(mid, 30);
-            JSONArray tracks = listing.optJSONArray("tracks");
-            if (tracks != null) {
-                for (int i = 0; i < tracks.length(); i++) {
-                    JSONObject track = tracks.optJSONObject(i);
-                    if (track == null) continue;
-                    JSONObject song = new JSONObject();
-                    song.put("platform", "bilibili");
-                    song.put("item_id", track.optString("item_id"));
-                    song.put("id", track.optString("item_id"));
-                    song.put("sha", track.optString("sha"));
-                    song.put("name", track.optString("name"));
-                    song.put("author", track.optString("author"));
-                    song.put("album", "");
-                    int duration = track.optInt("duration", 0);
-                    song.put("duration", duration);
-                    song.put("duration_seconds", duration);
-                    song.put("pic", track.optString("pic", ""));
-                    song.put("artist_id", mid);
-                    song.put("bvid", track.optString("item_id"));
-                    song.put("available", true);
-                    song.put("reason", "");
-                    song.put("quality", qualityJson("a192", null));
-                    JSONArray qualities = new JSONArray();
-                    qualities.put(qualityJson("a192", null));
-                    qualities.put(qualityJson("a132", null));
-                    qualities.put(qualityJson("a64", null));
-                    song.put("qualities", qualities);
-                    hot.put(song);
+            listing = upVideos(mid, limit, offset, sort);
+        } catch (PluginError e) {
+            if ("click".equals(sort)) {
+                // 按播放量排序偶尔会被接口拒绝：退回按投稿时间
+                try {
+                    listing = upVideos(mid, limit, offset, "pubdate");
+                } catch (PluginError again) {
+                    failed = true;
+                }
+            } else {
+                failed = true;
+            }
+            if (failed) Http.log("UP " + mid + " 投稿列表获取失败（资料页仍展示）：" + e.getMessage());
+        }
+        try {
+            if (listing != null) {
+                total = listing.optInt("total", 0);
+                JSONArray tracks = listing.optJSONArray("tracks");
+                if (tracks != null) {
+                    for (int i = 0; i < tracks.length(); i++) {
+                        JSONObject track = tracks.optJSONObject(i);
+                        if (track == null) continue;
+                        JSONObject song = new JSONObject();
+                        song.put("platform", "bilibili");
+                        song.put("item_id", track.optString("item_id"));
+                        song.put("id", track.optString("item_id"));
+                        song.put("sha", track.optString("sha"));
+                        song.put("name", track.optString("name"));
+                        song.put("author", track.optString("author"));
+                        song.put("album", "");
+                        int duration = track.optInt("duration", 0);
+                        song.put("duration", duration);
+                        song.put("duration_seconds", duration);
+                        song.put("pic", track.optString("pic", ""));
+                        song.put("artist_id", mid);
+                        song.put("bvid", track.optString("item_id"));
+                        song.put("available", true);
+                        song.put("reason", "");
+                        song.put("quality", qualityJson("a192", null));
+                        JSONArray qualities = new JSONArray();
+                        qualities.put(qualityJson("a192", null));
+                        qualities.put(qualityJson("a132", null));
+                        qualities.put(qualityJson("a64", null));
+                        song.put("qualities", qualities);
+                        hot.put(song);
+                    }
                 }
             }
-        } catch (PluginError e) {
-            Http.log("UP " + mid + " 投稿列表获取失败（资料页仍展示）：" + e.getMessage());
+        } catch (JSONException e) {
+            Http.log("UP " + mid + " 投稿列表映射失败：" + e.getMessage());
         }
+        if (total <= 0 && !failed) total = offset + hot.length();
+        long videos = info.optLong("videos", 0);
+        if (total <= 0 && videos > 0) total = (int) videos;
         JSONObject out = new JSONObject();
         out.put("platform", "bilibili");
         out.put("source_id", "bilibili:" + mid);
@@ -1541,11 +1613,16 @@ final class BiliSource implements Source {
         out.put("alias", new JSONArray());
         out.put("brief_desc", info.optString("sign", ""));
         out.put("album_count", 0);
-        out.put("music_count", info.optLong("videos", 0));
-        out.put("mv_count", info.optLong("videos", 0));
+        out.put("music_count", videos);
+        out.put("mv_count", videos);
         out.put("fans", info.optLong("fans", 0));
-        out.put("videos", info.optLong("videos", 0));
+        out.put("videos", videos);
         out.put("hot_songs", hot);
+        out.put("hot_songs_total", total);
+        out.put("hot_songs_offset", offset);
+        out.put("hot_songs_limit", limit);
+        out.put("song_order", order);
+        out.put("has_more", total > 0 ? offset + hot.length() < total : hot.length() >= limit);
         return out;
     }
 

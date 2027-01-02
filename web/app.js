@@ -13,8 +13,12 @@ import { initMediaBridge } from './media.js';
 import { buildNavModel, CORE_NAV_ITEMS, SETTINGS_NAV_ID } from './core/nav-model.js';
 import { pluginIconMarkup, hydratePluginIcons } from './ui/plugin-icon.js';
 import { noteTrackStart, notePlayStarted, noteListenDelta } from './core/play-stats.js';
+import { initStatsSync } from './core/stats-sync.js';
 import { noteReportStarted, noteReportProgress, finishPlayReport } from './core/play-report.js';
 import { configureUpdateWatch, releaseNotesSummary } from './core/update-watch.js';
+import { configureDependencyWatch, fetchDependencies, installDependency, cancelDependencyInstall,
+  recheckDependencies } from './core/dependency-watch.js';
+import { ensureAuthenticated, getAccountStatus } from './auth.js';
 
 export const $ = (selector, root = document) => root.querySelector(selector);
 export const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
@@ -80,7 +84,9 @@ export const state = {
   playlists: [], albums: [], mvs: [], downloads: [], plugins: [],
   pluginsLoaded: false, mvPlatforms: [],
   cache: null, sources: [], platforms: [],
-  viewState: {}, pluginOrigin: null
+  viewState: {}, pluginOrigin: null,
+  // 本地账户（/music/accounts/status）：当前登录账户与曲库访问状态
+  account: null, libraryAccess: 'owner', libraryBlocked: false, libraryOwnerName: ''
 };
 
 // 播放页两种模式的偏好：cover = 壁纸 + 单句歌词；lyric = 歌词列表（记住上次选择）
@@ -106,6 +112,10 @@ export const player = {
   quality: 'auto',
   playing: false,
   loading: false,
+  // 用户意图：是否「应该」在播放。切歌解析期间 playing 是 false（旧音频已停），
+  // 但只要意图仍是播放，系统媒体面板就必须保持「播放中」—— 否则锁屏/通知会闪成暂停，
+  // 安卓端还会因此释放唤醒锁，锁屏时后续解析与起播直接被挂起。
+  wantPlaying: false,
   // 切歌解析途中用户按了暂停：解析完成后不要再自动播放
   pausedWhileLoading: false,
   position: 0,
@@ -189,7 +199,7 @@ function bindAudioListeners(audio) {
   audio.addEventListener('durationchange', onAudioProgress);
   audio.addEventListener('play', (event) => {
     if (!isCurrent(event)) return;
-    player.playing = true; renderPlayer(); syncControl('resume');
+    player.playing = true; player.wantPlaying = true; renderPlayer(); syncControl('resume');
     gaplessSync();
   });
   audio.addEventListener('pause', (event) => {
@@ -199,7 +209,7 @@ function bindAudioListeners(audio) {
     if (player.loading) return;
     if (player.audio && player.audio.ended) return;
     flushListenPending();
-    player.playing = false; renderPlayer();
+    player.playing = false; player.wantPlaying = false; renderPlayer();
     gaplessSync();
   });
   audio.addEventListener('ended', onAudioEnded);
@@ -2004,6 +2014,10 @@ function onAudioEnded(event) {
   if (event && event.currentTarget && event.currentTarget !== player.audio) return;
   if (Date.now() - lastEndedAt < 400) return;
   lastEndedAt = Date.now();
+  // 已经预取好下一首就直接接力：不要先渲染一遍「暂停」再接管（那一整轮重绘正是结尾那一顿）。
+  // loop=one / autoplay_next=false / 顺序播到最后一首 不参与接力。
+  const lastInOrder = player.loop === 'off' && !player.shuffle && player.index >= player.queue.length - 1;
+  if (player.loop !== 'one' && state.settings.autoplay_next !== false && !lastInOrder && gaplessTakeover()) return;
   try { finishPlayReport(); } catch (error) { /* 忽略 */ }
   player.playing = false;
   renderPlayer();
@@ -2012,12 +2026,14 @@ function onAudioEnded(event) {
     player.audio.play().catch(() => {});
     return;
   }
-  if (state.settings.autoplay_next === false) return;
-  if (player.loop === 'off' && !player.shuffle && player.index >= player.queue.length - 1) {
+  if (state.settings.autoplay_next === false) { player.wantPlaying = false; renderPlayer(); return; }
+  if (lastInOrder) {
     // 无限队列（私人 FM）正在续批：别在这里当成「最后一首」停掉
     if (requestQueueExtend('ended')) return;
+    player.wantPlaying = false;
     player.position = player.duration;
     renderProgress();
+    renderPlayer();
     return;
   }
   // 已经预取好下一首就直接接力（哪怕晚了一点，也比重新解析地址快得多）
@@ -2046,26 +2062,102 @@ function onAudioError(event) {
   renderPlayer();
 }
 
-async function onlineUrlFor(item, qualityId) {
-  if (!qualityId || qualityId === 'auto') return '';
+// 起播一个 <audio>：后台切歌时偶发 AbortError（刚换 src / 播放权切换瞬间），
+// 隔一拍重试一次，别让一次瞬时失败把播放器留在「暂停」上。
+async function startAudioElement(audio) {
+  try {
+    await audio.play();
+  } catch (error) {
+    if (error && (error.name === 'AbortError' || error.name === 'NotAllowedError')) {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      await audio.play();
+      return;
+    }
+    throw error;
+  }
+}
+
+// 音质代号 → 前端展示结构（插件只回 quality_id 字符串时用）
+const QUALITY_LEVEL_BY_ID = {
+  hires: 'hires', lossless: 'lossless', exhigh: 'high', higher: 'medium', standard: 'low',
+  a192: 'high', a132: 'medium', a64: 'low', dolby: 'high'
+};
+function qualityObjectFor(id) {
+  const key = String(id || '');
+  return {id: key, quality_id: key, level: QUALITY_LEVEL_BY_ID[key] || 'unknown', label: ''};
+}
+
+// 在线音质探测（按 音源:id 缓存 10 分钟）：插件返回的是「当前账号真实可播」的档位清单。
+// 搜索 / 歌单条目里自带的 quality / qualities 只是保守声明（安卓 Java 插件过去一律写标准档），
+// 拿它去挑播放档位就会出现「界面声明最高音质、实际请求的却是标准档」。
+const qualityProbeCache = new Map();
+const QUALITY_PROBE_TTL = 10 * 60 * 1000;
+// 播放时已经拿到插件回报的真实音质（可能与声明档不同）：徽章以它为准，别再被声明档改高
+const actualQualityItems = new WeakSet();
+
+export async function probeQualities(item, {force = false} = {}) {
+  if (!item || !item.platform || item.platform === 'local' || !item.itemId) return [];
+  const key = item.platform + ':' + item.itemId;
+  const cached = qualityProbeCache.get(key);
+  if (!force && cached && Date.now() - cached.at < QUALITY_PROBE_TTL) return cached.list;
+  try {
+    const result = await api('POST', '/music/request', {
+      source: item.platform, op: 'get_qualities', params: {id: item.itemId, item_id: item.itemId}
+    });
+    if (result.code !== 0) return cached ? cached.list : [];
+    const value = result.data && result.data.result;
+    let list = [];
+    if (Array.isArray(value)) list = value.slice();
+    else if (value && typeof value === 'object') {
+      const primary = Array.isArray(value.qualities) ? value.qualities : [];
+      const fallback = Array.isArray(value.available_qualities) ? value.available_qualities : [];
+      list = (primary.length ? primary : fallback).slice();
+    }
+    list = list.filter((entry) => entry && typeof entry === 'object' &&
+      (entry.quality_id || entry.id || entry.level));
+    qualityProbeCache.set(key, {at: Date.now(), list});
+    return list;
+  } catch (error) {
+    return cached ? cached.list : [];
+  }
+}
+
+// 真正要请求的档位：用户显式选定就用它；「自动」取探测到的最高可用档（不是列表里的保守声明）
+async function targetQualityFor(item, quality) {
+  if (quality && quality !== 'auto') return quality;
+  const probed = await probeQualities(item);
+  if (probed.length) item.qualities = probed;
+  return bestQualityId(item) || '';
+}
+
+async function onlinePlaybackFor(item, qualityId) {
+  if (!qualityId || qualityId === 'auto') return null;
   const result = await api('POST', '/music/request', {
     source: item.platform,
     op: 'get_url',
     params: {id: item.itemId, item_id: item.itemId, quality: qualityId}
   });
-  if (result.code !== 0) return '';
+  if (result.code !== 0) return null;
   const value = result.data && result.data.result;
-  if (!value) return '';
-  if (typeof value === 'string') return value;
+  if (!value) return null;
+  if (typeof value === 'string') return {url: value, qualityId: '', quality: null};
   const url = value.url || value.location || value.play_url || value.src || '';
-  return typeof url === 'string' ? url : '';
+  if (typeof url !== 'string' || !url) return null;
+  let actual = '';
+  if (value.quality_id) actual = String(value.quality_id);
+  else if (value.quality && typeof value.quality === 'object') {
+    actual = String(value.quality.quality_id || value.quality.id || value.quality.level || '');
+  }
+  const quality = (value.quality && typeof value.quality === 'object' && (value.quality.level || value.quality.label))
+    ? value.quality : (actual ? qualityObjectFor(actual) : null);
+  return {url, qualityId: actual, quality};
 }
 
 // 解析曲目的可播放地址（本地 → 服务端文件；在线 → /music/load + get_url）。
 // silent=true 表示只是为「无缝播放」预热下一首：不改服务端记录的「正在载入 / 开始播放」状态，
 // 避免预取把播放页和统计里的当前曲目改掉。
 async function resolveItemPlayback(item, quality, {silent = false} = {}) {
-  const result = {url: '', base: null, serverLoaded: false};
+  const result = {url: '', base: null, serverLoaded: false, qualityId: '', quality: null};
   // 歌单 / 队列里的条目可能是很早以前写入的，没带封面；播放页的壁纸就是跟着
   // current.pic 走的，缺图时只会显示渐变。先按 sha / 音源 id 回曲库里找同一条补上。
   if (!item.pic || !item.album || !item.quality) {
@@ -2085,6 +2177,9 @@ async function resolveItemPlayback(item, quality, {silent = false} = {}) {
     if (!silent) syncLoad({sha: item.sha});
     return result;
   }
+  // 「自动」音质先在后台探一次真实档位清单：/music/load 内部只会按 get_song 的声明档取地址
+  // （旧版安卓插件一律声明 standard），不主动按最高可用档再取一次就会「声明最高、实际标准」。
+  const probePromise = targetQualityFor(item, quality).catch(() => '');
   const loaded = await api('POST', '/music/load', {platform: item.platform, id: item.itemId});
   if (loaded.code === 0) {
     result.serverLoaded = true;
@@ -2098,8 +2193,22 @@ async function resolveItemPlayback(item, quality, {silent = false} = {}) {
       if (loaded.data.base.quality && !item.quality) item.quality = loaded.data.base.quality;
     }
   }
-  const remote = await onlineUrlFor(item, quality);
-  if (remote) result.url = remote;
+  const targetQuality = await probePromise;
+  const remote = await onlinePlaybackFor(item, targetQuality);
+  if (remote) {
+    result.url = remote.url;
+    if (remote.quality) {
+      // 以插件回报的真实音质为准（账号拿不到高音质时会被降级，不能继续挂最高档徽章）
+      item.quality = remote.quality;
+      actualQualityItems.add(item);
+      result.quality = remote.quality;
+      result.qualityId = remote.qualityId || String(remote.quality.quality_id || remote.quality.id || '');
+    } else if (remote.qualityId) {
+      item.quality = qualityObjectFor(remote.qualityId);
+      actualQualityItems.add(item);
+      result.qualityId = remote.qualityId;
+    }
+  }
   if (!result.url) throw new Error(loaded.code !== 0 ? errText(loaded) : '该音源没有返回可播放地址');
   if (!silent) syncControl('start');
   return result;
@@ -2133,6 +2242,8 @@ export async function playItem(item, {quality = undefined, autoplay = true} = {}
   const token = ++player.token;
   player.loading = true;
   player.pausedWhileLoading = false;
+  // 记住「用户想播放」：系统媒体面板在解析期间保持播放中，安卓端也不会释放唤醒锁
+  player.wantPlaying = !!autoplay;
   // 先把上一首停掉，再去解析新地址。在线音源要等 /music/load + get_url，解析慢或失败时
   // 旧音频会一直在响，而界面 / 系统媒体面板已经显示新歌 —— 就是「只换了信息，歌没换」。
   // 标记 loading 之后再暂停：下面的 pause 监听看到 loading 会跳过，避免把切换过程误判成用户暂停。
@@ -2147,6 +2258,7 @@ export async function playItem(item, {quality = undefined, autoplay = true} = {}
   try { noteTrackStart(item); notePlayStarted(item); } catch (error) { /* 统计失败不影响播放 */ }
   player.base = null;
   player.quality = quality === undefined ? defaultQualityFor(item) : quality;
+  player.variants = [];
   player.lyric = [];
   player.lyricActive = -1;
   player.position = 0;
@@ -2166,6 +2278,7 @@ export async function playItem(item, {quality = undefined, autoplay = true} = {}
       try { audio.removeAttribute('src'); audio.load(); } catch (error) { /* 忽略 */ }
     }
     player.playing = false;
+    player.wantPlaying = false;
     player.position = 0;
     player.duration = 0;
     renderPlayer();
@@ -2176,6 +2289,7 @@ export async function playItem(item, {quality = undefined, autoplay = true} = {}
 
   let url = '';
   let corsSafe = true;
+  let variantsPromise = null;
   try {
     const resolved = await resolveItemPlayback(item, player.quality);
     if (token !== player.token) return false;
@@ -2183,11 +2297,9 @@ export async function playItem(item, {quality = undefined, autoplay = true} = {}
     if (resolved.base) player.base = resolved.base;
     if (resolved.serverLoaded) player.serverLoaded = true;
     // 音质档位列表只影响播放页的徽章 / 菜单，拿不到不该挡住播放。
-    // 注意先校验代号再写入：快速连续切歌时上一首的 variants 可能晚回来，
-    // 直接赋值会让音质徽章停在上一首。
-    const variants = await variantsFor(item).catch(() => []);
-    if (token !== player.token) return false;
-    player.variants = variants;
+    // 不 await：get_qualities 又是一次网络往返，歌单批量播放时会把起播拖出明显停顿。
+    // 先起播，回来后再校验代号写回（快速切歌时上一首的结果直接丢弃）。
+    variantsPromise = variantsFor(item).catch(() => []);
     const normalized = await normalizePlayableUrl(url);
     if (token !== player.token) return false;
     url = normalized.url;
@@ -2209,11 +2321,15 @@ export async function playItem(item, {quality = undefined, autoplay = true} = {}
   if (autoplay) {
     // 解析途中用户按过暂停：地址已经就绪，但不要自动播放（按播放键直接接着放）
     if (player.pausedWhileLoading) {
+      player.wantPlaying = false;
       setAudioGain(targetGain());
     } else {
       try {
-        await audio.play();
+        await startAudioElement(audio);
         player.playing = true;
+        player.wantPlaying = true;
+        player.loading = false;
+        renderPlayer();
         try { noteReportStarted(item, state.settings.play_record_upload !== false); } catch (error) { /* 忽略 */ }
         if (fadeIn) {
           // 后台不做淡入：定时器 / rAF 都可能被节流，音量会卡在 0（听不到声音）。
@@ -2225,6 +2341,7 @@ export async function playItem(item, {quality = undefined, autoplay = true} = {}
         }
       } catch (error) {
         player.playing = false;
+        player.wantPlaying = false;
         setAudioGain(targetGain());
         // NotSupportedError 的真实含义是「这个地址给不出可解码的音频」：文件被删、音源没授权、
         // 或者代理回了一段 JSON/HTML。浏览器原文只有一句 no supported sources，对用户毫无信息量。
@@ -2240,6 +2357,14 @@ export async function playItem(item, {quality = undefined, autoplay = true} = {}
   player.loading = false;
   renderPlayer();
   renderQualityRow();
+  if (variantsPromise) {
+    variantsPromise.then((variants) => {
+      if (token !== player.token) return;
+      player.variants = variants;
+      renderQualityRow();
+      renderQualityButton();
+    }).catch(() => {});
+  }
   loadLyric(item);
   gaplessSync();   // 队列里还有下一首就盯住结尾：进入预取窗口时解析并缓冲
   requestQueueExtend('play');   // 私人 FM：快播到队尾时提前续下一批
@@ -2291,16 +2416,10 @@ export async function variantsFor(item) {
   // 才知道该视频有没有、当前账号能不能放），所以在线音源总是要一次真实列表
   if (item.platform && item.platform !== 'local' && item.itemId) {
     try {
-      const result = await api('POST', '/music/request', {
-        source: item.platform, op: 'get_qualities', params: {id: item.itemId, item_id: item.itemId}
-      });
-      if (result.code === 0) {
-        const value = result.data && result.data.result;
-        const list = Array.isArray(value) ? value : (value && value.qualities) || [];
-        if (Array.isArray(list) && list.length) {
-          qualities = list;
-          item.qualities = list;
-        }
+      const probed = await probeQualities(item);
+      if (probed.length) {
+        qualities = probed.slice();
+        item.qualities = probed;
       }
     } catch { /* 音质探测失败不影响播放，沿用已有清单 */ }
   }
@@ -2319,8 +2438,10 @@ export async function variantsFor(item) {
     });
   }
   variants.sort((a, b) => qualityRank(b.quality && b.quality.level) - qualityRank(a.quality && a.quality.level));
-  // 「自动」播放的其实是该源最高可用档：把徽章对齐到它，避免标着 192K 实际放的是 Hi-Res
-  if (player.quality === 'auto' && item.platform && item.platform !== 'local') {
+  // 「自动」播放的其实是该源最高可用档：把徽章对齐到它，避免标着 192K 实际放的是 Hi-Res。
+  // 但播放时插件已经回报了真实音质（可能因账号权限被降级）时，不能用声明档把徽章改高。
+  if (player.quality === 'auto' && item.platform && item.platform !== 'local' &&
+      !actualQualityItems.has(item)) {
     const best = variants.find((entry) => entry.platform === item.platform &&
       entry.available !== false && entry.quality);
     if (best && best.quality) item.quality = best.quality;
@@ -2509,6 +2630,11 @@ export async function loadLibrary(force = false) {
   if (result.code === 0) {
     state.library = (result.data && result.data.tracks) || [];
     state.libraryLoaded = true;
+    state.libraryBlocked = false;
+  } else if (result.code === 1053) {
+    // 曲库未向当前账户开放：由拥有者在 设置 → 账号 → 曲库权限 里开放
+    state.libraryBlocked = true;
+    state.library = [];
   } else if (!state.library.length) {
     state.library = [];
   }
@@ -2731,6 +2857,79 @@ export function togglePlayerMode() {
   setPlayerMode(player.pageMode === 'cover' ? 'lyric' : 'cover');
 }
 
+// 队列面板分页渲染的步长：上千首的歌单一次性 innerHTML 会卡住整页（切歌 / 打开播放页都卡）
+const QUEUE_RENDER_CHUNK = 200;
+
+// 上一次渲染的队列快照：队列没变、只是切了当前曲目时只移动高亮行，不重建整份 DOM
+const queueView = {
+  host: null,
+  queue: null,
+  count: -1,
+  windowEnd: 0,
+  activeIndex: -1,
+  current: null
+};
+
+function queueRowMarkup(item, index) {
+  const active = index === player.index;
+  return '<div class="track-row' + (active ? ' playing' : '') + '" data-queue="' + index + '">' +
+    '<div class="track-index">' + (active ? icon('play', 12) : (index + 1)) + '</div>' +
+    '<div class="track-main"><div class="track-title-line"><span class="track-name">' + esc(item.title) + '</span></div>' +
+    '<div class="track-sub"><span>' + esc(item.artist) + '</span></div></div>' +
+    (item.quality ? qualityBadge(item.quality) : '') +
+    '<div class="track-duration">' + fmtDuration(item.duration) + '</div></div>';
+}
+
+function setQueueRowActive(host, index, active) {
+  if (!host || index < 0) return;
+  const row = host.querySelector('[data-queue="' + index + '"]');
+  if (!row) return;
+  row.classList.toggle('playing', active);
+  const seat = row.querySelector('.track-index');
+  if (seat) seat.innerHTML = active ? icon('play', 12) : String(index + 1);
+}
+
+function playQueueAt(index) {
+  if (index < 0 || index >= player.queue.length) return;
+  player.queueIndex = index;
+  player.index = index;
+  playItem(player.queue[index]);
+}
+
+// 队列面板的点击用事件委托绑定一次：每次重绘 innerHTML 不用再逐个行挂监听
+function bindQueueHost(host) {
+  if (host.dataset.queueBound === '1') return;
+  host.dataset.queueBound = '1';
+  host.addEventListener('click', (event) => {
+    const more = event.target.closest('[data-queue-more]');
+    if (more) {
+      queueView.windowEnd = Math.min(player.queue.length, queueView.windowEnd + QUEUE_RENDER_CHUNK * 2);
+      queueView.count = -1;   // 强制重绘
+      renderQueue();
+      return;
+    }
+    const closeBtn = event.target.closest('[data-queue-close]');
+    if (closeBtn) {
+      if (isHandheld()) { closeQueueDrawer(); return; }
+      player.pageTab = 'lyric';
+      renderQueue();
+      renderPlayerPage();
+      return;
+    }
+    const row = event.target.closest('[data-queue]');
+    if (!row) return;
+    // 竖屏抽屉里单击即播放并收起抽屉；桌面保留双击（避免和单击选中/滚动冲突）
+    if (!isHandheld()) return;
+    playQueueAt(Number(row.dataset.queue));
+    closeQueueDrawer();
+  });
+  host.addEventListener('dblclick', (event) => {
+    const row = event.target.closest('[data-queue]');
+    if (!row) return;
+    playQueueAt(Number(row.dataset.queue));
+  });
+}
+
 export function renderQueue() {
   const host = $('#pp-queue');
   if (!host) return;
@@ -2747,41 +2946,54 @@ export function renderQueue() {
   const backdrop = $('#pp-queue-backdrop');
   if (backdrop) backdrop.hidden = !(narrow && showQueue);
   if (!showQueue) return;
-  if (!player.queue.length) {
+  bindQueueHost(host);
+  const total = player.queue.length;
+  if (!total) {
     host.innerHTML = '<div class="lyric-placeholder">播放队列为空</div>';
+    queueView.host = null;
+    queueView.queue = null;
+    queueView.count = -1;
+    queueView.windowEnd = 0;
+    queueView.activeIndex = -1;
+    queueView.current = null;
     return;
   }
-  host.innerHTML = '<div class="pp-queue-head"><h3>播放队列（' + player.queue.length + '）</h3>' +
-    '<button class="icon-btn sm" data-queue-close title="收起队列">' + icon('chevronDown', 18) + '</button></div>' +
-    player.queue.map((item, index) =>
-      '<div class="track-row' + (index === player.index ? ' playing' : '') + '" data-queue="' + index + '">' +
-      '<div class="track-index">' + (index === player.index ? icon('play', 12) : (index + 1)) + '</div>' +
-      '<div class="track-main"><div class="track-title-line"><span class="track-name">' + esc(item.title) + '</span></div>' +
-      '<div class="track-sub"><span>' + esc(item.artist) + '</span></div></div>' +
-      (item.quality ? qualityBadge(item.quality) : '') +
-      '<div class="track-duration">' + fmtDuration(item.duration) + '</div></div>').join('');
-  const playAt = (index) => {
-    player.queueIndex = index;
-    player.index = index;
-    playItem(player.queue[index]);
-  };
-  const closeBtn = $('[data-queue-close]', host);
-  if (closeBtn) closeBtn.addEventListener('click', () => {
-    if (isHandheld()) { closeQueueDrawer(); return; }
-    player.pageTab = 'lyric';
-    renderQueue();
-    renderPlayerPage();
-  });
-  $$('[data-queue]', host).forEach((row) => {
-    const index = () => Number(row.dataset.queue);
-    // 竖屏抽屉里单击即播放并收起抽屉；桌面保留双击（避免和单击选中/滚动冲突）
-    row.addEventListener('click', () => {
-      if (!isHandheld()) return;
-      playAt(index());
-      closeQueueDrawer();
-    });
-    row.addEventListener('dblclick', () => playAt(index()));
-  });
+  const sameQueue = queueView.host === host && queueView.queue === player.queue &&
+    queueView.count === total && queueView.current === player.current &&
+    queueView.activeIndex >= 0 && player.index >= 0 && player.index < queueView.windowEnd;
+  if (sameQueue) {
+    // 只是当前曲目换了：原地挪高亮，别重建整份列表
+    if (queueView.activeIndex !== player.index) {
+      setQueueRowActive(host, queueView.activeIndex, false);
+      setQueueRowActive(host, player.index, true);
+      queueView.activeIndex = player.index;
+    }
+    return;
+  }
+  if (queueView.host !== host || queueView.queue !== player.queue || queueView.count !== total) {
+    queueView.windowEnd = Math.min(total, Math.max(QUEUE_RENDER_CHUNK, Math.max(0, player.index) + 60));
+  }
+  if (player.index >= queueView.windowEnd) {
+    queueView.windowEnd = Math.min(total, player.index + 60);
+  }
+  const end = Math.min(total, Math.max(1, queueView.windowEnd));
+  let html = '<div class="pp-queue-head"><h3>播放队列（' + total + '）</h3>' +
+    '<button class="icon-btn sm" data-queue-close title="收起队列">' + icon('chevronDown', 18) + '</button></div>';
+  for (let index = 0; index < end; index += 1) {
+    const item = player.queue[index];
+    if (item) html += queueRowMarkup(item, index);
+  }
+  if (end < total) {
+    html += '<div class="row" style="justify-content:center;padding:10px 0">' +
+      '<button class="btn" data-queue-more>显示更多（已显示 ' + end + ' / ' + total + ' 首）</button></div>';
+  }
+  host.innerHTML = html;
+  queueView.host = host;
+  queueView.queue = player.queue;
+  queueView.count = total;
+  queueView.windowEnd = end;
+  queueView.activeIndex = player.index;
+  queueView.current = player.current;
 }
 
 let playerPageCloseTimer = null;
@@ -3138,13 +3350,14 @@ export function togglePlay() {
 
 export function resume() {
   if (!player.current) { togglePlay(); return; }
+  player.wantPlaying = true;
   // 解析途中按的播放：交给还在这轮 playItem 里等地址的流程去放，
   // 这里不要拿旧 src 先响一下（那会放出上一首）
-  if (player.loading) { player.pausedWhileLoading = false; return; }
+  if (player.loading) { player.pausedWhileLoading = false; renderPlayer(); return; }
   const audio = audioEl();
   if (!audio.src) { playItem(player.current); return; }
-  audio.play().then(() => {
-    player.playing = true; renderPlayer(); syncControl('resume');
+  startAudioElement(audio).then(() => {
+    player.playing = true; player.wantPlaying = true; renderPlayer(); syncControl('resume');
     const dur = fadeDurationMs();
     // 后台不做淡入（定时器被节流时音量会卡在 0），直接给目标音量
     if (dur > 0 && !isPageHidden()) fadeGainTo(targetGain(), dur, null);
@@ -3153,12 +3366,16 @@ export function resume() {
     // 播放没起来：把状态和系统媒体面板一起拉回「暂停」，
     // 否则通知栏 / 锁屏会一直显示正在播放，按钮也就跟着发错指令。
     player.playing = false;
+    player.wantPlaying = false;
     renderPlayer();
     toast('播放失败：' + String(error && error.message || error), 'error');
   });
 }
 
 export function pause() {
+  // 先落「用户意图 = 暂停」：切歌解析途中按的暂停由 pausedWhileLoading 接管，
+  // 系统媒体面板立刻显示暂停，而不是继续停在播放中。
+  player.wantPlaying = false;
   const dur = fadeDurationMs();
   const audio = player.audio;
   // 切歌解析途中按暂停：记住这个意图，playItem 解析完不要又把歌放起来
@@ -3183,6 +3400,7 @@ export function pause() {
 
 export function stop() {
   const audio = player.audio;
+  player.wantPlaying = false;
   gaplessCancel();
   const finish = () => {
     if (audio) { audio.pause(); audio.removeAttribute('src'); audio.load(); }
@@ -3787,10 +4005,14 @@ async function gaplessResolveUrl(item, quality) {
     if (!item.sha) throw new Error('缺少本地曲目 sha');
     return {url: audioUrl(item.sha), base: null};
   }
-  const qid = quality && quality !== 'auto' ? quality : bestQualityId(item);
+  const qid = await targetQualityFor(item, quality);
   if (qid) {
-    const url = await onlineUrlFor(item, qid);
-    if (url) return {url, base: null};
+    const remote = await onlinePlaybackFor(item, qid);
+    if (remote) {
+      if (remote.quality) { item.quality = remote.quality; actualQualityItems.add(item); }
+      else if (remote.qualityId) { item.quality = qualityObjectFor(remote.qualityId); actualQualityItems.add(item); }
+      return {url: remote.url, base: null};
+    }
   }
   const resolved = await resolveItemPlayback(item, quality, {silent: true});
   return {url: resolved.url, base: resolved.base};
@@ -3836,8 +4058,8 @@ async function gaplessPrefetch() {
   }
 }
 
-// 把预取好的下一首接上来：换元素、同步状态、停旧曲、再接着预取新的下一首。
-// 全程不重新解析地址，所以听感上两首是连着的。
+// 把预取好的下一首接上来：换元素、起播、同步状态、停旧曲、再接着预取新的下一首。
+// 全程不重新解析地址，所以听感上两首是连着的；重活（渲染 / 歌词 / 音质清单）全部挪到起播之后。
 async function gaplessAdvance() {
   const audio = gapless.audio;
   const item = gapless.item;
@@ -3852,13 +4074,13 @@ async function gaplessAdvance() {
   gapless.audio = null;   // 交接出去，别在 cancel 里被销毁
   gaplessCancel();
   const token = ++player.token;
-  try { finishPlayReport(); } catch (error) { /* 忽略 */ }
   player.index = index;
   player.current = item;
-  try { noteTrackStart(item); notePlayStarted(item); } catch (error) { /* 统计失败不影响播放 */ }
+  player.wantPlaying = true;
   player.base = base;
   player.serverLoaded = !!base;
   player.quality = quality;
+  player.variants = [];
   player.lyric = [];
   player.lyricActive = -1;
   player.position = 0;
@@ -3867,12 +4089,12 @@ async function gaplessAdvance() {
   audio.volume = targetGain();
   player.audio = audio;
   eqHandoff(audio, corsSafe);   // EQ 图还给新元素接一路输入
-  renderPlayer();
-  renderProgress();
-  renderLyrics();
-  renderQueue();
+  // 先同步发起 play()：起播不被后面的 DOM 渲染 / 歌词渲染拖慢
+  const playPromise = startAudioElement(audio);
+  try { finishPlayReport(); } catch (error) { /* 忽略 */ }
+  try { noteTrackStart(item); notePlayStarted(item); } catch (error) { /* 统计失败不影响播放 */ }
   try {
-    await audio.play();
+    await playPromise;
   } catch (error) {
     // 浏览器不放行（例如临时元素没拿到播放权限）：退回完整切歌流程，宁可停顿也要有声音。
     // 注意先把旧元素停掉：它在 gaplessAdvance 里已经被 player.audio 顶替，
@@ -3885,19 +4107,27 @@ async function gaplessAdvance() {
   }
   if (token !== player.token) return false;
   player.playing = true;
+  player.wantPlaying = true;
   player.loading = false;
+  // 旧曲延后销毁：立刻 pause + 清 src + load() 会和新曲抢解码资源，开头几十毫秒会卡一下
+  if (old && old !== audio) setTimeout(() => { gaplessDispose(old); }, 1500);
   try { noteReportStarted(item, state.settings.play_record_upload !== false); } catch (error) { /* 忽略 */ }
   renderPlayer();
+  renderProgress();
+  renderLyrics();
+  renderQueue();
   if (item.platform !== 'local') syncControl('start');
-  loadLyric(item);
-  // 音质徽章 / 菜单跟着新曲目更新：预取阶段没解析过这首的档位清单
+  // 歌词 / 音质清单都是网络往返：错开一拍再拉，别堵在接力这一刻
+  setTimeout(() => {
+    if (token !== player.token) return;
+    loadLyric(item);
+  }, 350);
   variantsFor(item).then((list) => {
     if (token !== player.token) return;
     player.variants = list;
     renderQualityRow();
+    renderQualityButton();
   }).catch(() => {});
-  // 新曲已经出声，再停掉旧曲：重叠只有几十毫秒，比留一段静音自然
-  if (old && old !== audio) gaplessDispose(old);
   gaplessSync();
   gaplessTick();
   return true;
@@ -3922,8 +4152,10 @@ function gaplessTick() {
     gaplessPrefetch();
     return;
   }
-  if (gapless.audio && gapless.audio.readyState >= 2 && remain <= gaplessLead()) {
-    gaplessAdvance();
+  if (gapless.audio && remain <= gaplessLead()) {
+    if (gapless.audio.error) { gaplessCancel(); return; }
+    // 有当前可播数据就接力；完全没数据（readyState 0/1）时等 ended 兜底，避免提前静音
+    if (gapless.audio.readyState >= 2 || remain <= 0.05) gaplessAdvance();
   }
 }
 
@@ -3948,8 +4180,9 @@ async function restartCurrent() {
     player.position = 0;
     renderProgress();
     try {
-      await audio.play();
+      await startAudioElement(audio);
       player.playing = true;
+      player.wantPlaying = true;
       renderPlayer();
       syncControl('resume');
       const dur = fadeDurationMs();
@@ -4591,6 +4824,11 @@ function showUpdateBanner(data) {
     if ((localStorage.getItem(UPDATE_DISMISS_KEY) || '') === version) return;
   } catch (error) { /* 隐私模式忽略 */ }
   if (updateDialog && updateDialogVersion === version) return;
+  // 依赖安装提示优先：依赖弹窗还开着时先压住更新提醒，关掉后再弹
+  if (dependencyDialog) {
+    deferredUpdateData = data;
+    return;
+  }
   if (updateDialog) hideUpdateBanner();
   const names = {release: '正式稳定版', dev: '开发版', canary: '金丝雀版'};
   const channelName = names[data.channel] || '新版本';
@@ -4646,8 +4884,255 @@ function showUpdateBanner(data) {
   updateDialog = layer;
 }
 
+// ---------------------------------------------------------------- 运行依赖（插件所需的 Python 3）
+// 打开应用时宿主先检测依赖，缺失时不拉起 Python 插件（/music/dependencies 查状态）。
+// 这里弹出提示：是否自动下载依赖；安装期间轮询进度，失败给手动安装兜底与「重新检测」。
+let dependencyDialog = null;
+let dependencyPollTimer = null;
+let deferredUpdateData = null;   // 依赖弹窗期间压住的更新提醒，关掉后再弹
+
+function stopDependencyPoll() {
+  if (dependencyPollTimer) {
+    clearTimeout(dependencyPollTimer);
+    dependencyPollTimer = null;
+  }
+}
+
+function fmtDependencySize(bytes) {
+  const value = Number(bytes) || 0;
+  if (value >= 1024 * 1024) return (value / 1024 / 1024).toFixed(1) + ' MB';
+  return Math.max(0, Math.round(value / 1024)) + ' KB';
+}
+
+function dependencyDialogContent(data) {
+  const dep = safeArray(data && data.dependencies)[0] || {};
+  const inst = dep.install || {};
+  const manual = dep.manual || {};
+  const state = dep.state || 'missing';
+  const names = safeArray(data && data.required_by).map((item) => item.name || item.id).filter(Boolean);
+  const requiredText = names.length
+    ? '被 ' + names.length + ' 个插件需要：' + names.join('、')
+    : '部分插件需要它才能启动';
+  const manualHtml =
+    '<details class="md-details dep-manual"' + (state === 'failed' ? ' open' : '') + '>' +
+      '<summary>' + icon('info', 16) + '<span>手动安装方式</span></summary>' +
+      '<div class="md-details-body dep-manual-body">' +
+        '<ol>' + safeArray(manual.steps).map((step) => '<li>' + esc(step) + '</li>').join('') + '</ol>' +
+        (manual.url
+          ? '<p class="note" style="margin:8px 0 0">下载页：<a href="' + esc(manual.url) +
+            '" target="_blank" rel="noopener">' + esc(manual.url) + '</a></p>'
+          : '') +
+      '</div>' +
+    '</details>';
+
+  if (state === 'installing' || inst.running) {
+    const percent = Math.max(0, Math.min(100, Number(inst.percent) || 0));
+    const total = Number(inst.total) || 0;
+    const received = Number(inst.received) || 0;
+    const meta = [];
+    if (total > 0) meta.push(fmtDependencySize(received) + ' / ' + fmtDependencySize(total));
+    if (Number(inst.attempts) > 0) meta.push('下载源 ' + (Number(inst.attempt) || 1) + ' / ' + inst.attempts);
+    return {
+      body:
+        '<div class="dep-dialog">' +
+          '<div class="dep-head">' +
+            '<span class="dep-ico">' + icon('download', 22) + '</span>' +
+            '<div class="dep-title"><strong>正在安装 Python 3 运行时</strong>' +
+              '<span>下载完成后自动解压到应用数据目录，并用它启动插件</span></div>' +
+          '</div>' +
+          '<div class="dep-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' +
+            Math.round(percent) + '"><i style="width:' + percent.toFixed(1) + '%"></i></div>' +
+          '<div class="dep-bar-meta"><span>' + esc(inst.message || '正在下载…') + '</span>' +
+            '<span>' + Math.round(percent) + '%</span></div>' +
+          (meta.length ? '<p class="note" style="margin:0">' + esc(meta.join(' · ')) + '</p>' : '') +
+        '</div>',
+      footer: '<button class="btn ghost" data-dep-action="cancel" type="button">取消下载</button>',
+    };
+  }
+
+  if (state === 'failed') {
+    return {
+      body:
+        '<div class="dep-dialog">' +
+          '<div class="dep-head">' +
+            '<span class="dep-ico danger">' + icon('warning', 22) + '</span>' +
+            '<div class="dep-title"><strong>依赖安装失败</strong>' +
+              '<span>' + esc(inst.error || '下载或解压失败，请重试或手动安装') + '</span></div>' +
+          '</div>' +
+          '<p class="dep-lead">可以重试自动下载，或按下面的方式手动安装后点「重新检测」（无需重启应用）。</p>' +
+          manualHtml +
+        '</div>',
+      footer:
+        '<button class="btn ghost" data-dep-action="later" type="button">稍后</button>' +
+        '<button class="btn ghost" data-dep-action="recheck" type="button">' + icon('refresh', 16) + '重新检测</button>' +
+        '<button class="btn primary" data-dep-action="install" type="button">' + icon('download', 16) + '重试下载</button>',
+    };
+  }
+
+  return {
+    body:
+      '<div class="dep-dialog">' +
+        '<p class="dep-lead">检测到缺少插件运行所需的依赖，相关插件已暂停启动：</p>' +
+        '<div class="dep-card">' +
+          '<span class="dep-ico">' + icon('plugin', 22) + '</span>' +
+          '<div class="dep-card-text">' +
+            '<strong>' + esc(dep.name || 'Python 3 运行时') + '</strong>' +
+            '<span>' + esc(requiredText) + '</span>' +
+            '<span>自动下载官方精简包（约 10.6 MB，仅标准库），解压到应用数据目录，不改动系统环境。</span>' +
+          '</div>' +
+        '</div>' +
+        manualHtml +
+      '</div>',
+    footer:
+      '<button class="btn ghost" data-dep-action="later" type="button">稍后</button>' +
+      '<button class="btn ghost" data-dep-action="recheck" type="button">' + icon('refresh', 16) + '重新检测</button>' +
+      '<button class="btn primary" data-dep-action="install" type="button">' + icon('download', 16) + '自动下载安装</button>',
+  };
+}
+
+function renderDependencyDialog(layer, data) {
+  const content = dependencyDialogContent(data);
+  const body = layer.box.querySelector('.modal-body');
+  const foot = layer.box.querySelector('.modal-foot');
+  if (body) body.innerHTML = content.body;
+  if (foot) {
+    foot.innerHTML = content.footer || '';
+    foot.style.display = content.footer ? '' : 'none';
+  }
+}
+
+function scheduleDependencyPoll() {
+  if (dependencyPollTimer) return;
+  dependencyPollTimer = setTimeout(async () => {
+    dependencyPollTimer = null;
+    if (!dependencyDialog) return;
+    const data = await fetchDependencies();
+    if (!dependencyDialog || !data) return;
+    applyDependencyStatus(data);
+  }, 600);
+}
+
+function applyDependencyStatus(data) {
+  if (!dependencyDialog || !data) return;
+  const dep = safeArray(data.dependencies)[0] || {};
+  renderDependencyDialog(dependencyDialog, data);
+  if (dep.state === 'installing') {
+    scheduleDependencyPoll();
+    return;
+  }
+  stopDependencyPoll();
+  if (dep.ready || dep.state === 'ok') {
+    const version = dep.version ? ' v' + dep.version : '';
+    toast('Python' + version + ' 已就绪，插件正在启动', 'ok');
+    refreshNavPlugins(true);
+    const layer = dependencyDialog;
+    setTimeout(() => { if (dependencyDialog === layer) layer.close('done'); }, 900);
+    return;
+  }
+  if (dep.state === 'failed') {
+    toast('依赖安装失败：' + (((dep.install || {}).error) || '请重试或手动安装'), 'error');
+  }
+}
+
+export async function openDependencyDialog(initialData = null) {
+  if (dependencyDialog) {
+    if (initialData) renderDependencyDialog(dependencyDialog, initialData);
+    return dependencyDialog;
+  }
+  const data = initialData || await fetchDependencies();
+  if (!data) { toast('无法获取依赖状态', 'error'); return null; }
+  if (data.ready) {
+    toast('插件运行依赖已就绪', 'ok');
+    refreshNavPlugins(true);
+    return null;
+  }
+  let layer = null;
+  layer = openDialogLayer({
+    title: '安装插件依赖',
+    body: '',
+    footer: '<span></span>',
+    onMount(box, currentLayer) {
+      box.addEventListener('click', async (event) => {
+        const button = event.target && event.target.closest ? event.target.closest('[data-dep-action]') : null;
+        if (!button) return;
+        const action = button.getAttribute('data-dep-action');
+        if (action === 'later') {
+          currentLayer.close('later');
+          return;
+        }
+        if (action === 'cancel') {
+          button.disabled = true;
+          const result = await cancelDependencyInstall();
+          stopDependencyPoll();
+          const next = (result && result.code === 0 && result.data) || await fetchDependencies();
+          if (next) renderDependencyDialog(currentLayer, next);
+          toast('已取消下载', 'ok');
+          return;
+        }
+        if (action === 'recheck') {
+          button.disabled = true;
+          const result = await recheckDependencies();
+          const next = result && result.code === 0 ? result.data : null;
+          if (!next) {
+            toast(result && result.message ? result.message : '重新检测失败', 'error');
+            renderDependencyDialog(currentLayer, data);
+            return;
+          }
+          const dep = safeArray(next.dependencies)[0] || {};
+          renderDependencyDialog(currentLayer, next);
+          if (dep.ready || dep.state === 'ok') {
+            stopDependencyPoll();
+            const version = dep.version ? ' v' + dep.version : '';
+            toast('已检测到 Python' + version + '，插件正在启动', 'ok');
+            refreshNavPlugins(true);
+            setTimeout(() => { if (dependencyDialog === currentLayer) currentLayer.close('done'); }, 900);
+          } else {
+            toast('仍未检测到可用的 Python 3', 'error');
+          }
+          return;
+        }
+        if (action === 'install') {
+          button.disabled = true;
+          const result = await installDependency();
+          if (!result || result.code !== 0) {
+            toast(result && result.message ? result.message : '无法开始下载依赖', 'error');
+            const fresh = await fetchDependencies();
+            if (fresh) renderDependencyDialog(currentLayer, fresh);
+            return;
+          }
+          renderDependencyDialog(currentLayer, result.data);
+          scheduleDependencyPoll();
+        }
+      });
+    },
+    onClose() {
+      stopDependencyPoll();
+      if (dependencyDialog === layer) dependencyDialog = null;
+      refreshNavPlugins(true);
+      // 被压住的更新提醒：依赖弹窗关掉后再补弹
+      if (deferredUpdateData) {
+        const pending = deferredUpdateData;
+        deferredUpdateData = null;
+        setTimeout(() => showUpdateBanner(pending), 400);
+      }
+    },
+  });
+  dependencyDialog = layer;
+  renderDependencyDialog(layer, data);
+  const dep = safeArray(data.dependencies)[0] || {};
+  if (dep.state === 'installing') scheduleDependencyPoll();
+  return layer;
+}
+
 // ---------------------------------------------------------------- 启动
 async function init() {
+  // 本地账户登录门：默认启动后要求注册账户 / 输入密码，未通过前不渲染应用
+  if (!(await ensureAuthenticated())) return;
+  const accountStatus = getAccountStatus() || {};
+  state.account = accountStatus.account || null;
+  state.libraryAccess = accountStatus.library_access || 'owner';
+  state.libraryBlocked = state.libraryAccess === 'none';
+  state.libraryOwnerName = accountStatus.library_owner_name || '';
   // 多语言：先把语言装好（本地缓存能同步命中），再渲染任何界面，避免先闪一帧中文
   try { await initI18n(); } catch (error) { /* 语言包坏了也不能挡住启动 */ }
   // 切语言后整页重渲染：有些文案是代码里拼出来的（音质标签、错误码说明等），
@@ -4699,6 +5184,10 @@ async function init() {
   });
   refreshConnection();
   setInterval(refreshConnection, 15000);
+  // 听歌统计跨设备同步：手机连上电脑后自动互推，两端统计页看到同一份听歌报告
+  initStatsSync();
+  // 启动依赖检测：插件所需的 Python 3 未安装时提示是否自动下载（先检测再拉起插件由宿主负责）
+  configureDependencyWatch({onMissing: (data) => openDependencyDialog(data)});
   const parsed = parseHash();
   navigate(parsed.route, parsed.params);
   window.addEventListener('hashchange', () => {

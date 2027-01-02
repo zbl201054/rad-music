@@ -1,8 +1,12 @@
-// HTTP 传输层测试（请求解析 / 响应构造 / 真实 socket 往返）
+// HTTP 传输层测试（请求解析 / 响应构造 / 真实 socket 往返 / 多线程服务）
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "radmusic/cache.hpp"
 #include "radmusic/crypto.hpp"
@@ -87,6 +91,15 @@ struct HttpFixture {
         api->set_cache(cache.get());
         api->set_downloads(downloads.get());
         api->set_importer(importer.get());
+    }
+
+    // serve_forever 运行中的实时请求（连接线程池处理）
+    static std::string live_request(HttpServer& server, const std::string& raw_request) {
+        HttpClient client;
+        if (!client.connect_to("127.0.0.1", server.port(), 2000).ok()) return std::string();
+        if (!client.send(raw_request).ok()) return std::string();
+        auto response = client.read_response(5000);
+        return response.ok() ? response.value() : std::string();
     }
 
     // 客户端发送 → 服务端处理一次 → 客户端读取
@@ -421,4 +434,120 @@ TEST_CASE(test_http_server_download_and_import_routes) {
         response_body(HttpFixture::roundtrip(server, "GET /music/import/imp_9999 HTTP/1.1\r\n\r\n")));
     CHECK_EQ(status_json.get_int("code"), 1020);
     server.stop();
+}
+
+
+// ============================ MetaCache 内存索引 ============================
+
+TEST_CASE(test_http_metacache_lookup_index) {
+    HttpFixture fixture("metacache_index");
+    auto make_entry = [](const std::string& sha, const std::string& name, const std::string& platform,
+                         const std::string& item_id) {
+        BaseInfo base;
+        base.platform = platform;
+        base.version = "1.0.0";
+        base.sha = sha;
+        base.location = "tracks/" + sha + "/audio.flac";
+        base.name = name;
+        base.author = "A";
+        base.duration_seconds = 120;
+        base.item_id = item_id;
+        base.quality = lossless_quality();
+        return base;
+    };
+
+    const std::string sha1(64, '1');
+    const BaseInfo first = make_entry(sha1, "Song A", "local", "");
+    const auto put1 = fixture.meta->put(first);
+    CHECK(put1.ok());
+    // 写入后索引立即可查（不再全盘扫描）
+    auto found = fixture.meta->find_by_sha(sha1);
+    CHECK(found.has_value());
+    CHECK_EQ(found->quality_key, fixture.meta->path_for(first).quality_key);
+
+    // 在线条目：platform + item_id 查找
+    const std::string sha2(64, '2');
+    const BaseInfo online = make_entry(sha2, "Online Song", "netease", "998877");
+    CHECK(fixture.meta->put(online).ok());
+    auto by_pid = fixture.meta->find_by_platform_id("netease", "998877");
+    CHECK(by_pid.has_value());
+    CHECK_EQ(by_pid->quality_key, fixture.meta->path_for(online).quality_key);
+    CHECK_FALSE(fixture.meta->find_by_platform_id("netease", "000000").has_value());
+
+    // 同一路径被不同 sha 覆写（同歌同质换版本）：旧 sha 不再命中，新 sha 命中
+    const std::string sha3(64, '3');
+    const BaseInfo replacement = make_entry(sha3, "Song A", "local", "");
+    CHECK(fixture.meta->put(replacement, ConflictPolicy::Overwrite).ok());
+    CHECK_FALSE(fixture.meta->find_by_sha(sha1).has_value());
+    auto found3 = fixture.meta->find_by_sha(sha3);
+    CHECK(found3.has_value());
+
+    // 删除后索引同步失效
+    CHECK(fixture.meta->erase(*found3).ok());
+    CHECK_FALSE(fixture.meta->find_by_sha(sha3).has_value());
+}
+
+// ============================ 多线程服务端 ============================
+
+TEST_CASE(test_http_server_threaded_concurrent) {
+    HttpFixture fixture("threaded");
+    HttpServer server("127.0.0.1", 0, *fixture.api);
+    server.set_io_timeout_ms(800);
+    CHECK(server.start().ok());
+    std::atomic<int> ticks{0};
+    server.set_idle_hook([&ticks]() { ticks.fetch_add(1); }, 20);
+    std::thread loop([&server]() { server.serve_forever(50); });
+
+    // 半开慢连接占住一个连接线程：其它请求不能被它拖住（旧单线程模型会整段卡住）
+    HttpClient slow;
+    CHECK(slow.connect_to("127.0.0.1", server.port(), 2000).ok());
+    CHECK(slow.send("GET /music/status HTTP/1.1\r\nHost: 127.0.0.1\r\n").ok());
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+
+    const auto begin = std::chrono::steady_clock::now();
+    const std::string fast = HttpFixture::live_request(server, "GET /music/status HTTP/1.1\r\n\r\n");
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - begin)
+                             .count();
+    CHECK_EQ(response_status(fast), 200);
+    CHECK_EQ(json::Value::parse(response_body(fast)).get_int("code"), 0);
+    CHECK(elapsed < 500);
+
+    // 多个客户端并发请求：全部成功，互不干扰
+    std::atomic<int> ok_count{0};
+    std::vector<std::thread> clients;
+    for (int i = 0; i < 6; ++i) {
+        clients.emplace_back([&fixture, &server, &ok_count]() {
+            for (int j = 0; j < 5; ++j) {
+                const std::string reply =
+                    HttpFixture::live_request(server, "GET /music/status HTTP/1.1\r\n\r\n");
+                if (response_status(reply) == 200 &&
+                    json::Value::parse(response_body(reply)).get_int("code") == 0) {
+                    ok_count.fetch_add(1);
+                }
+            }
+        });
+    }
+    for (auto& client : clients) client.join();
+    CHECK_EQ(ok_count.load(), 30);
+
+    // 空闲钩子在 core 线程上持续运行（插件 drain / 下载队列靠它驱动）
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    CHECK(ticks.load() > 0);
+
+    server.stop();
+    loop.join();
+    CHECK(!server.running());
+    // 1 个慢连接（408）+ 1 次快请求 + 30 次并发请求
+    CHECK(server.served_requests() >= size_t{31});
+}
+
+TEST_CASE(test_http_server_idle_hook_stop) {
+    HttpFixture fixture("idle_stop");
+    HttpServer server("127.0.0.1", 0, *fixture.api);
+    CHECK(server.start().ok());
+    // 宿主在空闲钩子里请求退出（/music/shutdown、重启）：不能和 core 线程互相等待
+    server.set_idle_hook([&server]() { server.stop(); }, 20);
+    server.serve_forever(30);
+    CHECK(!server.running());
 }

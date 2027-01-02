@@ -43,7 +43,15 @@ export const CODE_MESSAGES = {
   1029: 'meta 路径不一致',
   1030: '歌单不存在',
   1031: '专辑不存在',
-  1032: 'MV 不存在'
+  1032: 'MV 不存在',
+  1051: '未授权访问',
+  1052: '会话已失效',
+  1053: '权限不足',
+  1054: '当前模式不支持',
+  1055: '插件未就绪',
+  1060: '局域网账号已停用',
+  1061: '设备已断连',
+  1062: '访问范围不允许'
 };
 
 // 安卓 WebView 只认标准 MIME：.rsk / .rdm / .rdl / .rlan 这类自定义扩展会被 accept 过滤掉，
@@ -117,6 +125,21 @@ export function saveText(filename, text, mime = 'application/json;charset=utf-8'
   return saveBlob(new Blob([text], {type: mime}), filename);
 }
 
+// ---------------- 本地账户会话令牌 ----------------
+// 宿主默认要求先注册 / 登录本地账户；令牌只存在本机 localStorage，随每个请求走
+// X-Rad-Account-Token 请求头（宿主会话仅存内存，服务重启后需要重新登录）。
+const ACCOUNT_TOKEN_KEY = 'radmusic.account-token';
+export function getAccountToken() {
+  try { return localStorage.getItem(ACCOUNT_TOKEN_KEY) || ''; } catch (error) { return ''; }
+}
+export function setAccountToken(token) {
+  try {
+    if (token) localStorage.setItem(ACCOUNT_TOKEN_KEY, String(token));
+    else localStorage.removeItem(ACCOUNT_TOKEN_KEY);
+  } catch (error) { /* 隐私模式禁用 storage 时忽略 */ }
+}
+export function clearAccountToken() { setAccountToken(''); }
+
 export async function api(method, path, body, options = {}) {
   // 服务端是单线程的：播放 / 代理音频期间，普通接口可能排队很久。
   // GET 默认 12 秒超时，避免「设置页一直转圈」被当成功能缺失；上传（POST）不设超时。
@@ -128,6 +151,8 @@ export async function api(method, path, body, options = {}) {
   let timer = null;
   try {
     const request = {method: verb, headers: {}};
+    const accountToken = getAccountToken();
+    if (accountToken) request.headers['X-Rad-Account-Token'] = accountToken;
     if (body instanceof Uint8Array || body instanceof Blob) {
       request.body = body;
       request.headers['Content-Type'] = 'application/octet-stream';
@@ -143,7 +168,12 @@ export async function api(method, path, body, options = {}) {
     const text = await response.text();
     if (!text) return {code: 1011, message: `空响应 (${response.status})`, data: {}};
     try {
-      return JSON.parse(text);
+      const parsed = JSON.parse(text);
+      // 1051 = 未登录 / 会话过期（宿主重启后内存会话清空）：通知前端弹出登录门
+      if (parsed && parsed.code === 1051 && !(options && options.skipAuthEvent)) {
+        try { window.dispatchEvent(new CustomEvent('radmusic:unauthorized', {detail: parsed})); } catch (error) { /* 忽略 */ }
+      }
+      return parsed;
     } catch {
       return {code: 1011, message: `响应不是 JSON (${response.status})`, data: {}};
     }

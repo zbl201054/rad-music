@@ -54,5 +54,18 @@
             android:name=".PlaybackService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
+
+        <!-- 桌面小部件：控制按钮直接指向 PlaybackService，和通知栏按钮共用同一条指令链路 -->
+        <receiver
+            android:name=".PlaybackWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_description">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/playback_widget_info" />
+        </receiver>
     </application>
 </manifest>

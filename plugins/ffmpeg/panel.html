@@ -286,6 +286,12 @@ async function call(method, path, body) {
     request.headers['Content-Type'] = 'application/json';
     request.body = JSON.stringify(body);
   }
+  // 会话跟随宿主：面板 iframe 与宿主同源，宿主开启登录锁后所有 /music/* 请求都要带
+  // X-Rad-Account-Token（token 由主界面写入同源 localStorage）；未开登录锁时为空，直发即可。
+  try {
+    const token = localStorage.getItem('radmusic.account-token') || '';
+    if (token) request.headers['X-Rad-Account-Token'] = token;
+  } catch (error) { /* 脱离宿主单独打开面板时读不到，忽略 */ }
   const response = await fetch(API + path, request);
   const text = await response.text();
   let data = null;

@@ -58,6 +58,7 @@
   - [2.24 动态壁纸 API（wallpaper）](#224-动态壁纸-apiwallpaper)
   - [2.25 用户数据备份 / 迁移 API（backup）](#225-用户数据备份--迁移-apibackup)
   - [2.26 格式转换 API（convert）](#226-格式转换-apiconvert)
+  - [2.27 账号 API（accounts）](#227-账号-apiaccounts)
 - [3. 错误码](#3-错误码补充)
 - [4. 文件与目录约定](#4-文件与目录约定补充)
 - [5. Function 插件标准](#5-function-插件标准补充)
@@ -1755,6 +1756,22 @@ Content-Type: application/json
 
 **远程封面代理**（2.5 补海报 / 前端兜底用）：`GET /music/img?u=<url-encoded>` —— 服务端带浏览器 UA 取图（跟随 3xx），按魔数回 `image/jpeg|png|gif|webp|bmp|avif`，`Cache-Control: public, max-age=86400`；只允许公网 http(s)（拒绝回环 / `10.` / `192.168.` / `172.16-31.`），单张上限 12 MiB，非图片内容直接 502。
 
+### 2.26 局域网开放 API（LAN）（补充） ###
+
+局域网远程接口挂在独立监听端口（默认 8766，`/music/lan/config` 可改），只接受 `/lan/` 前缀，返回结构仍是 `{code, message, data}`；错误时 HTTP 状态码同步映射（401 / 403 / 404 / 409）。令牌通过 `X-Rad-Lan-Token`、`Authorization: Bearer` 或下载地址的 `?token=` 传递。
+
+| 分类 | 方法与路径 | 说明 |
+| --- | --- | --- |
+| 信息 | `GET /lan/v1/info` | 免登录：主机名称、版本、是否允许访客 / 自助注册、能力列表 |
+| 账号 | `POST /lan/v1/auth/register`、`/login`、`/guest`、`/logout`，`GET /lan/v1/auth/me` | 注册 / 登录 / 访客登录返回 `{token, account, scope}`；登录成功会写入账号登录记录（失败也记录原因） |
+| 心跳 | `POST /lan/v1/ping` | 刷新设备 `last_seen`；超过 25 秒无请求由宿主判定设备断连并记录事件 |
+| 曲库 | `GET /lan/v1/library?q=&offset=&limit=`、`GET /lan/v1/library/{sha}` | 曲目元数据查询（默认对账号/访客开放），返回 `downloadable`、`download_url`、`cover_url`、`lyric_url` 等能力标记 |
+| 下载 | `GET /lan/v1/library/{sha}/download` | 需账号范围 `library_download`；流式发送文件并支持 `Range`，返回 `Content-Disposition` 附件名；文件丢失 / 加密曲目返回 `1018` 并记录失败 |
+| 其他资源 | `GET /lan/v1/library/{sha}/lyric`、`.../cover` | 分别受 `library_lyric` / `library_cover` 控制 |
+| 插件 | `GET /lan/v1/plugins`、`POST /lan/v1/plugins/{id}/invoke` | 仅主机 `open_plugins` ∩ 账号插件范围可调用；请求体 `{op, params}`；登录 / 导出凭据 / 改设置等敏感 op 禁止；调用不携带主机插件账户凭据；成功与失败都写入插件访问记录 |
+
+本机管理接口（`/music/lan*`，走本地账户登录态，写操作需管理员）：`GET /music/lan` 总览、`POST /music/lan/config` 配置、`GET /music/lan/devices`、`POST /music/lan/devices/{id}/disconnect`、`GET /music/lan/records?type=login|plugin|download|device`、`GET|POST /music/lan/accounts`、`POST|DELETE /music/lan/accounts/{id}`（`guest` 只改范围）、`/music/lan/client/*`（添加 / 删除 / 探测远程主机、登录注册访客、代理曲库与插件、开始 / 查看 / 移除远程下载任务并导入本机曲库）。
+
 ---
 
 ## 3. 错误码（补充） ##
@@ -1794,6 +1811,9 @@ Content-Type: application/json
 | 1030 | `playlist not found` | 歌单不存在 | 检查 id 或先创建歌单 |
 | 1031 | `album not found` | 专辑不存在 | 检查 id 或先创建专辑 |
 | 1032 | `mv not found` | MV 不存在 | 检查 sha，或先用 `mv_put` 登记 |
+| 1060 | `lan account disabled` | 局域网账号已被主机停用 | 联系主机管理员启用账号 |
+| 1061 | `device offline` | 远程设备已断连 / 被主机断开 / 无法连接 | 检查对方是否在线、是否开启局域网开放与端口是否正确，或重新登录 |
+| 1062 | `lan access denied` | 当前账号的访问范围不允许该资源（元数据 / 下载 / 歌词 / 封面 / 插件） | 让主机管理员在「局域网账号与访问范围」中开放对应权限 |
 
 ---
 
@@ -2153,3 +2173,82 @@ ffmpeg 的安装（缺失时自动下载静态版）、调用与输出全部由�
 ```
 
 | v0.23 | 2026-12-06 | 新增**格式转换 API（2.26）**：`/music/convert/{status,formats,install,start,cancel,settings,open-dir}` 把曲目 `sha` 解析成本地路径后转发给 `ffmpeg.tools` 功能插件，ffmpeg 缺失时由插件自动下载；功能插件支持 `transport: http` + `command` 自动拉起；`get_playlist` / `get_album` / `get_artist` 的插件 RPC 超时放宽到 180 秒（超大歌单不再超时）；歌单曲目数不再受 1000 首限制（bilibili 收藏夹 / 合集 / UP 投稿改为分页拉全量，安卓端网易云按 `trackIds` 补齐详情）。 |
+| v0.24 | 2027-01-02 | 新增**账号 API（2.27）**：本地账户（PBKDF2 摘要、owner/admin/member、首个注册者为所有者）+ 会话（`X-Rad-Account-Token`，本机不过期 / 远程 30 天，管理员可 `sessions/{set-expiry,revoke}`）+ 插件账号宿主托管（AES-256-GCM 加密、多账号、私有 / 共享访问权、调用注入 `_host_account`）+ 曲库归属 / 开放（未授权返回 `1053`）；登录门开启时业务接口缺令牌返回 `1051`。新增**运行依赖 API**：`GET /music/dependencies`、`POST /music/dependencies/{install,cancel,recheck}`（Python 3 探测 / 多镜像下载 / 受管安装）。新增**局域网开放 API（LAN）**：独立端口 `/lan/v1/*`（信息 / 注册登录访客 / 心跳 / 曲库查询下载 / 插件调用 / 统计）与 `/music/lan*` 本机管理；错误码新增 1051–1055、1060–1062。新增**听歌统计同步 API**：`GET /music/listen-stats`、`POST /music/listen-stats/{sync,clear}`、`GET|POST /lan/v1/stats[/sync]`、`GET|POST /music/lan/client/stats[/sync]`（按 device_id 分桶幂等合并）。版本号推进到 `0.22.0-canary`。 |
+
+
+### 2.27 账号 API（accounts） ###
+
+**对应模块**：`src/accounts.cpp`（`AccountStore`）+ `ApiDispatcher::h_accounts`，前端页面在 设置 → 账号（`web/auth.js` 负责启动登录门，`web/settings.js:renderAccounts` 负责管理界面）。账号统一由宿主托管：本地账户与插件凭据都保存在 `<root>/accounts/`，插件不再自行写 `cookie.txt`。
+
+**本地账户与会话**
+
+| 接口 | HTTP | 说明 |
+| --- | --- | --- |
+| 状态 | `GET /music/accounts/status` | 公开：`initialized` / `require_login` / `authenticated` / 当前 `account` / `library_access` / `library_owner_name` |
+| 首次注册 | `POST /music/accounts/register` | `{username, password, display_name?}`；仅在未初始化时公开，首个账户成为 `owner` 并直接返回会话 `token`，同时迁移旧插件 `cookie.txt` 为宿主插件账户 |
+| 登录 / 退出 | `POST /music/accounts/login`、`POST /music/accounts/logout` | 校验密码创建 / 销毁内存会话，返回 `token` 与 `library` 信息 |
+| 总览 | `GET /music/accounts` | `current` / `accounts[]` / `require_login` / `is_admin` / `library`（需登录） |
+| 新增账户 | `POST /music/accounts/create` | 管理员：`{username, password, display_name?, role: member|admin}` |
+| 修改账户 | `POST /music/accounts/update` | 修改显示名；管理员可改角色（`owner` 不可改） |
+| 修改 / 重置密码 | `POST /music/accounts/password`、`POST /music/accounts/reset-password` | 本人凭旧密码改密 / 管理员为指定账户设置新密码 |
+| 删除账户 | `DELETE /music/accounts/{id}` | 管理员；不能删除当前账户与所有者，删除时清理其插件账户与共享记录 |
+| 登录设置 | `POST /music/accounts/settings` | 管理员：`{require_login}`，关闭后启动不再要求输入密码，直接回退到最近账户 / 所有者 |
+| 会话总览 | `GET /music/accounts/sessions` | 管理员：活跃登录会话列表（只下发 8 位令牌前缀，不泄露完整令牌） |
+| 修改失效日期 | `POST /music/accounts/sessions/set-expiry` | 管理员：`{token_prefix, expires_at}`；`expires_at=0` 恢复默认策略，过去时间拒绝（吊销请用下线） |
+| 下线会话 | `POST /music/accounts/sessions/revoke` | 管理员：`{token_prefix}`，被下线设备需重新登录 |
+
+- 密码：PBKDF2-HMAC-SHA256（120000 次迭代）加盐摘要，`accounts.json` 不含明文。
+- 会话有效期：**本机（127.0.0.1 / ::1）发起的会话默认永不失效**；远程会话按最近活跃起 30 天有效。管理员可在 设置 → 账号 → 登录会话 给单个会话指定固定失效日期（或恢复默认）。会话持久化到 `<root>/accounts/sessions.json`，宿主重启后凭令牌自动登录；HTTP 请求用 `X-Rad-Account-Token` 头或 `?token=` 传递。启用登录锁时所有非 `accounts` 接口缺令牌返回 `1051`。
+- 首次启动（未注册任何本地账户）时业务接口同样返回 `1051`，前端显示注册页要求设定密码。
+
+**曲库权限**
+
+| 接口 | HTTP | 说明 |
+| --- | --- | --- |
+| 曲库归属 | `GET /music/accounts/library`、`POST /music/accounts/library` | 曲库所有者属性保存在 `<root>/library/account.json`（`owner`、`shared_with`）。GET 返回 `owner_*` / `shared_with` / `shared_accounts` / `access_level`（`owner` / `shared` / `none`）/ `can_manage`；POST 传 `{shared_with:[本地账户 id]}`，仅所有者或管理员可改 |
+
+- 曲库类接口组（`library` / `playlist` / `album` / `mv` / `import` / `identify` / `download` / `share` / `backup` / `convert`）在访问级别为 `none` 时返回 `1053`；原始字节上传同样校验。
+
+**插件账户（宿主托管，可保存多个）**
+
+| 接口 | HTTP | 说明 |
+| --- | --- | --- |
+| 新增账号 | `POST /music/accounts/plugins/login-cookie`、`qr-start`、`qr-check` | `{plugin_id, label?, cookie?/key?}`；宿主调用插件登录 op 并把回传的 `credential` 加密入库；可附带 `account_id` 覆盖重登已有账号 |
+| 列表 | `GET /music/accounts/plugins` | 当前账户可见的插件账户 `items`、支持登录的插件 `plugins`（`login_methods: {cookie, qr, phone}`）、当前选择 `active` |
+| 切换 / 访问权 | `POST /music/accounts/plugins/{id}/activate`、`/access` | `access`: `{mode: private|shared, shared_with:[本地账户 id]}`，仅所有者可改 |
+| 刷新 / 更新 / 退出 | `POST /music/accounts/plugins/{id}/check`、`/update`、`/logout` | 刷新登录态（强制使用指定插件账户凭据）/ 重命名或重登 / 让插件清理内存态 |
+| 删除 | `DELETE /music/accounts/plugins/{id}` | 仅所有者；同时清理本地账户的当前选择引用 |
+
+- 凭据加密：AES-256-GCM（`enc1:` + base64(nonce||密文||tag)），密钥存于 `<root>/accounts/key.bin`，永不回传前端（宿主剥离 `credential` 字段并由 `strip_account_secrets` 清理）。
+- 插件调用时由 `AccountStore::augment_plugin_params` 通过 `params._host_account` 注入当前账户选中的（或共享给自己的）插件账户凭据，详见 `api/pluginapi.md` 9.9。
+
+### 2.28 运行依赖 API（dependencies） ###
+
+**对应模块**：`src/dependency.cpp`（`DependencyManager`），前端在 启动弹窗 与 设置 → 插件 →「运行依赖」。用于探测并自动安装插件所需的外部运行时（当前只有 **Python 3**：网易云 / 哔哩哔哩 / 智能推荐 / 格式转换四个插件）。
+
+| 接口 | HTTP | 说明 |
+| --- | --- | --- |
+| 状态 | `GET /music/dependencies` | `required`（需要的运行时列表）、`ready`（是否全部就绪）、`required_by`（哪些插件需要）、`dependencies[]`（每项含 `name` / `state`: `ok` \| `missing` \| `installing` \| `failed`、`version`、`path`、`progress`、`hint` 手动安装指引） |
+| 安装 | `POST /music/dependencies/install` | 可带 `{"url": "..."}` 指定下载源，否则依次尝试内置镜像（华为云 → python.org → npmmirror）；分片下载 → 解压校验 → 落到 `<root>/deps/python` → 探针通过置 `source=managed` |
+| 取消 | `POST /music/dependencies/cancel` | 取消下载 / 解压并清理临时文件 |
+| 重新探测 | `POST /music/dependencies/recheck` | 重新探测，无需重启 |
+
+- 探测顺序：`python` → `python3` → `py -3` → `<root>/deps/python`（探针输出 `版本|可执行路径`）；状态机由 idle hook 的 `step()` 推进，与更新 / 下载队列并列。
+- 插件拉起联动：`command_uses_python` 的插件在 Python 未就绪时暂缓（不占启动队列），就绪后把 `command[0]` 换成受管解释器绝对路径再拉起。
+- 安全软件拦截写出 `vcruntime140.dll` 等系统 DLL 同名文件时，内置解压自动回退系统 `%SystemRoot%\System32\tar.exe`。
+- 下载源不支持断点续传（Range-less 镜像）时直接报错并删半截文件、同镜像整包重下，不再静默卡进度。
+
+### 2.29 听歌统计同步 API（listen-stats） ###
+
+**对应模块**：`src/listen_stats.cpp`（`ListenStatsStore`，落盘 `<root>/listen-stats.json`），前端 `web/core/play-stats.js`（贡献账本）+ `web/core/stats-sync.js`（同步调度）。手机连接电脑（LAN client）后两端统计页 / 主页卡片 / 推荐口味看到同一份听歌报告。
+
+| 接口 | HTTP | 说明 |
+| --- | --- | --- |
+| 查询 | `GET /music/listen-stats` | 返回合并后的全量统计（本机直连） |
+| 推送 | `POST /music/listen-stats/sync` | body 带 `device_id` 与本设备「贡献账本」（days / tracks / artists / sources / recent）；按设备分桶**幂等合并**（重复推送不翻倍），返回合并全量供本地整体回填 |
+| 清空 | `POST /music/listen-stats/clear` | `{reset: true, device_id}`：先移除该设备的全部历史贡献再写入（本端「清空统计」时用） |
+| 远程 | `GET\|POST /lan/v1/stats[/sync]` | 局域网端口同族接口，令牌鉴权（`X-Rad-Lan-Token` / Bearer） |
+| 客户端代理 | `GET\|POST /music/lan/client/stats[/sync]` | 手机端经代理通道与主机同步（body 带 `host_id`） |
+
+- 合并规则：days / tracks / artists / sources 的每设备分桶**求和**；`recent` 按 `playedAt` 去重合并。旧数据兼容：首次同步前前端把已有本地统计迁移为本设备贡献。
+- 同步时机：启动 2.5 秒拉取 + 每分钟脏检查 + 5 分钟兜底 + `pagehide` keepalive 补推；成功后派发 `radmusic-stats-synced` 事件驱动界面重绘。

@@ -59,6 +59,11 @@ enum class ErrorCode : int {
     PermissionDenied = 1053,       // 未声明权限或用户拒绝
     UnsupportedInMode = 1054,      // 当前运行模式不支持（如服务器模式无文件选择器）
     NotReady = 1055,               // 插件进程未就绪
+
+    // 局域网开放（LAN）与远程设备（v0.22）
+    LanAccountDisabled = 1060,     // 局域网账号已被主机停用
+    DeviceOffline = 1061,          // 远程设备已断连 / 无法连接
+    LanAccessDenied = 1062,        // 账号访问范围不允许该资源（插件/下载/元数据）
 };
 
 // base.json / API 中的历史错误字符串（如 "platform error"）

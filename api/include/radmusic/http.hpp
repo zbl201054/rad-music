@@ -5,7 +5,10 @@
 //    业务结果仍在 JSON 里：{ "code": 0|1001…, "message": …, "data": … }（Readme 2.2）。
 //  * 只实现必要子集：GET/POST/DELETE、Content-Length 定长 body、每个连接只服务一次请求
 //    （响应固定带 Connection: close）。不支持 chunked 传输（返回 411）；不做 TLS（应由反向代理终止）。
-//  * 单线程 poll 模型：`poll_once()` 便于测试，`serve_forever()` 供独立进程使用。
+//  * 并发模型：`poll_once()` 是同步单次处理（便于测试逐次驱动）；`serve_forever()` 使用
+//    连接线程池 + 单线程 core 通道 —— accept 线程只收连接，worker 线程读请求 / 流式回响应
+//    （本地音频、封面、静态网页等长连接各自占一个线程，互不阻塞），访问 ApiDispatcher 与
+//    各状态模块的调用统一排队到 core 线程执行，保持「状态模块单线程无锁」的既有约定。
 #pragma once
 
 #include <cstdint>
@@ -111,9 +114,10 @@ public:
     uint16_t port() const;
     std::string bound_address() const;
 
-    // 处理至多一个连接：返回 true 表示处理了连接（超时返回 false）
+    // 处理至多一个连接：返回 true 表示处理了连接（超时返回 false）。在当前线程同步处理完整个请求。
     bool poll_once(int timeout_ms = 1000);
-    // 阻塞循环，直到 stop()
+    // 阻塞循环，直到 stop()：accept → 连接线程池（worker 并发处理 socket I/O），
+    // 状态相关调用由内部 core 线程串行执行；空闲回调同样由 core 线程按节拍驱动。
     void serve_forever(int poll_timeout_ms = 1000);
     // 空闲回调：serve_forever 每轮循环最多按 interval_ms 触发一次（用于驱动下载队列等后台任务）
     void set_idle_hook(std::function<void()> hook, int interval_ms = 300);
@@ -129,6 +133,15 @@ public:
 
     size_t served_requests() const;
     uint16_t last_status() const;
+
+    // ---------------- 局域网独立监听（/lan/ 专用端口） ----------------
+    // 在 host:port 上再开一个监听 socket，只接受 /lan/ 开头的局域网接口请求
+    // （本机 /music 管理接口、静态页面在该端口上会被拒绝）。
+    // port = 0 由系统分配临时端口（测试用）；bind 失败时保持原有监听不变并返回具体原因。
+    Status bind_lan_listener(const std::string& host, uint16_t port);
+    void close_lan_listener();
+    bool lan_listening() const;
+    uint16_t lan_port() const;
 
 private:
     struct Impl;
